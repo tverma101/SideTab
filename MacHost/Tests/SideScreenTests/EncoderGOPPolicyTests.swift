@@ -2,7 +2,7 @@ import XCTest
 @testable import SideScreen
 
 final class EncoderGOPPolicyTests: XCTestCase {
-    func testLegacyUSBThirtyAndSixtyKeepOneSecondSafetyGOP() {
+    func testUSBThirtyKeepsOneSecondSafetyGOP() {
         XCTAssertEqual(
             EncoderGOPPolicy.safetySeconds(
                 isWireless: false,
@@ -11,14 +11,19 @@ final class EncoderGOPPolicyTests: XCTestCase {
             ),
             1
         )
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 60,
-                adaptiveUSBEnabled: true
-            ),
-            1
-        )
+    }
+
+    func testUSBSixtyUsesThreeSecondSafetyGOP() {
+        for adaptive in [false, true] {
+            XCTAssertEqual(
+                EncoderGOPPolicy.safetySeconds(
+                    isWireless: false,
+                    frameRate: 60,
+                    adaptiveUSBEnabled: adaptive
+                ),
+                3
+            )
+        }
     }
 
     func testAdaptiveHighRefreshUSBUsesFiveSecondSafetyGOP() {
@@ -51,14 +56,14 @@ final class EncoderGOPPolicyTests: XCTestCase {
         )
     }
 
-    func testWirelessKeepsExistingFiveSecondSafetyGOP() {
+    func testWirelessUsesThirtySecondSafetyGOP() {
         XCTAssertEqual(
             EncoderGOPPolicy.safetySeconds(
                 isWireless: true,
                 frameRate: 60,
                 adaptiveUSBEnabled: false
             ),
-            5
+            30
         )
     }
 }

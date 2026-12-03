@@ -21,8 +21,12 @@ enum WirelessFreshnessPolicy {
     static let averageBitrateMbps = 40
     static let peakBitrateMbps = 60
 
-    static let minimumSendBufferHeadroomBytes = 32 * 1024
+    /// On the measured macOS wireless path the TCP metadata sample rises as
+    /// bytes queue and drops to zero on an empty socket. Allow room for a
+    /// normal frame already draining before pausing further routine encodes.
+    static let maxQueuedBacklogBytes = 64 * 1024
     static let sendBufferPauseNs: UInt64 = 20_000_000
+    static let sendStallTimeoutNs: UInt64 = 8_000_000_000
 
     static func shouldRender(decodedLatencyNs: UInt64, isFirstFrame: Bool) -> Bool {
         isFirstFrame || decodedLatencyNs <= maxDecodedFrameAgeNs

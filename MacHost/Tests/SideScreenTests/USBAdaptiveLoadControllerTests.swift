@@ -48,6 +48,20 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
         XCTAssertEqual(controller.snapshotForTest().mildPressureStrikes, 0)
     }
 
+    func testUnreportedSendHeadroomDoesNotReduceWiredFrameRate() {
+        let controller = USBAdaptiveLoadController()
+        controller.reset(generation: 22, maxFPS: 120)
+
+        for offset in [100, 110, 400] as [UInt64] {
+            controller.observeSendBuffer(
+                generation: 22, availableBytes: 0, frameBytes: 1_000_000, nowNs: offset * ms
+            )
+        }
+
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 400 * ms), 120)
+        XCTAssertEqual(controller.snapshotForTest().mildPressureStrikes, 0)
+    }
+
     func testCriticalHeadroomIsOnlyMildAndHealthyCompletionDecaysIt() {
         let controller = USBAdaptiveLoadController()
         controller.reset(generation: 21, maxFPS: 120)

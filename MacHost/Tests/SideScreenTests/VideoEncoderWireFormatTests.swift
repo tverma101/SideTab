@@ -169,6 +169,17 @@ final class VideoEncoderWireFormatTests: XCTestCase {
 
     // MARK: - Session rebuild failure keeps the working session
 
+    func testOversizedWiredFrameReducesBitrateWithCooldown() throws {
+        let width = 320, height = 192
+        try XCTSkipUnless(Self.hasHardwareEncoder(width: width, height: height), "no hardware H.264 encoder")
+        let encoder = VideoEncoder(width: width, height: height, codec: .h264, bitrateMbps: 2_000)
+        XCTAssertEqual(encoder.reduceBitrateForOversizedFrame(nowNs: 1_000_000_000), 100)
+        XCTAssertNil(encoder.reduceBitrateForOversizedFrame(nowNs: 1_500_000_000))
+        XCTAssertEqual(encoder.reduceBitrateForOversizedFrame(nowNs: 2_000_000_000), 50)
+        encoder.updateSettings(bitrateMbps: 300, quality: "ultralow", gamingBoost: false)
+        XCTAssertEqual(encoder.reduceBitrateForOversizedFrame(nowNs: 2_000_000_000), 100)
+    }
+
     /// A settings change rebuilds the compression session. When that rebuild
     /// could not be allocated, the old code published nil over the working
     /// session and then invalidated it, so every later encode took the

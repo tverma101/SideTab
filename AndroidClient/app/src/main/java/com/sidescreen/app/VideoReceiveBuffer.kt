@@ -7,6 +7,10 @@ package com.sidescreen.app
 internal class VideoReceiveBuffer {
     private var reusable = ByteArray(0)
 
+    fun clear() {
+        reusable = ByteArray(0)
+    }
+
     fun acquire(size: Int): ByteArray {
         // Large keyframes still fit the wire protocol. A burst should never
         // inflate the storage retained for the rest of an idle session.

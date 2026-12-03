@@ -87,6 +87,26 @@ private enum SampleBufferFactory {
 
 final class ScreenCaptureTests: XCTestCase {
 
+    func testWiredNativeCadenceHasCaptureTimingHeadroom() {
+        for fps in [30, 60, 90, 120] {
+            XCTAssertEqual(
+                ScreenCapture.minimumFrameInterval(targetFPS: fps, displayFPS: fps, connectionMode: .usb),
+                CMTime(value: 1, timescale: CMTimeScale(fps * 2))
+            )
+        }
+    }
+
+    func testCapturePreservesExplicitRateCapsAndWirelessCadence() {
+        XCTAssertEqual(
+            ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb),
+            CMTime(value: 1, timescale: 60)
+        )
+        XCTAssertEqual(
+            ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless),
+            CMTime(value: 1, timescale: 120)
+        )
+    }
+
     // MARK: - Bounded timeout (SCShareableContent / startCapture / stopCapture)
 
     func testBoundedTimeoutReturnsCompletedWork() async throws {
@@ -212,6 +232,22 @@ final class ScreenCaptureTests: XCTestCase {
         XCTAssertFalse(capture.idlePaused, "pause must not latch with no live stream")
         capture.resumeFromIdle()
         XCTAssertFalse(capture.idlePaused)
+    }
+
+    @MainActor
+    func testStandbyPreventsClientResumeUntilCleared() async throws {
+        let capture = try await ScreenCapture()
+        capture.markSessionLiveForTests()
+        capture.setStandby(true)
+        capture.resumeFromIdle()
+        XCTAssertTrue(capture.idlePaused)
+        XCTAssertFalse(capture.restartDebugState.inFlight)
+
+        capture.setStandby(false, resumeCapture: false)
+        XCTAssertTrue(capture.idlePaused)
+        capture.resumeFromIdle()
+        XCTAssertFalse(capture.idlePaused)
+        capture.stopStreaming()
     }
 
     func testStopIsIdempotentWithoutASession() async throws {

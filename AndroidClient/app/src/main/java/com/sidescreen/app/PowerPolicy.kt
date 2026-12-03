@@ -10,6 +10,7 @@ internal data class PowerPolicyInput(
     val maxRefreshRateHz: Float,
     /** Wireless streams are bounded at [WirelessFreshnessPolicy.TARGET_FRAME_RATE]. */
     val wireless: Boolean = false,
+    val hostIdle: Boolean = false,
 )
 
 /** The display and keep-awake requests that SideTab is allowed to make. */
@@ -23,6 +24,15 @@ internal data class PowerPolicyDecision(
      * allowed to force the mode change.
      */
     val seamlessOnly: Boolean = false,
+    /**
+     * Hold Android's low-latency Wi-Fi lock. Without it the tablet's radio
+     * stays in 802.11 power save between beacons, which measured 10-170 ms
+     * round trips on the home LAN instead of single digits. Android only
+     * honours the lock for a foreground app with the screen on, so it is
+     * requested for exactly that wireless state.
+     */
+    val wifiLowLatency: Boolean = false,
+    val dimWindow: Boolean = false,
 ) {
     val requestsHighRefreshRate: Boolean
         get() = requestedRefreshRateHz >= PowerPolicy.HIGH_REFRESH_RATE_HZ
@@ -65,6 +75,15 @@ internal object PowerPolicy {
             )
         }
 
+        if (input.hostIdle) {
+            return PowerPolicyDecision(
+                requestedRefreshRateHz = 0f,
+                keepScreenOn = false,
+                reason = "host-idle",
+                dimWindow = true,
+            )
+        }
+
         val maxRefreshRate =
             input.maxRefreshRateHz
                 .takeIf { it.isFinite() && it > 0f }
@@ -77,6 +96,7 @@ internal object PowerPolicy {
                 keepScreenOn = true,
                 reason = "wireless",
                 seamlessOnly = true,
+                wifiLowLatency = true,
             )
         }
 

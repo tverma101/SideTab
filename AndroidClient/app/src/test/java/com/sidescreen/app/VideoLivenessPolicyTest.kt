@@ -11,6 +11,16 @@ import org.junit.Test
  * These tests pin the replacement: corroborated, read-path-aware retirement.
  */
 class VideoLivenessPolicyTest {
+    @Test
+    fun initialVideoDeadlineDoesNotRetireAStillDesktopAfterItsFirstFrame() {
+        val started = 1_000_000_000L
+        val deadline = started + 12_000_000_000L
+        assertFalse(VideoLivenessPolicy.initialVideoTimedOut(started, 0, deadline - 1))
+        assertTrue(VideoLivenessPolicy.initialVideoTimedOut(started, 0, deadline))
+        assertFalse(VideoLivenessPolicy.initialVideoTimedOut(started, started + 1, deadline * 100))
+        assertFalse(VideoLivenessPolicy.initialVideoTimedOut(0, 0, deadline))
+    }
+
     private val probeTimeout = VideoLivenessPolicy.PROBE_TIMEOUT_NS
     private val intervalNs = 3_000_000_000L
 

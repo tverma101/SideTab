@@ -37,6 +37,19 @@ enum SessionLifetimePolicy {
         return Double(seconds) + Double(attoseconds) / 1e18
     }
 
+    /// How long the host keeps a session alive after an observed client
+    /// disconnect. This outlives the Android wired resume budget (60 s) and
+    /// the wireless retry budget (~23 s), but still releases capture, encode,
+    /// and the virtual display instead of leaving a phantom session powered
+    /// forever after a cable unplug or tablet shutdown.
+    static let defaultDisconnectGrace: Duration = .seconds(90)
+
+    /// Pure decision for the no-client deadline: once the full grace has
+    /// elapsed without a reconnect, the host ends the whole streaming session.
+    static func shouldEndHostWithoutClient(graceElapsed: Duration) -> Bool {
+        graceElapsed >= defaultDisconnectGrace
+    }
+
     /// Silence is measured from the last byte the *client* sent us, never from
     /// our own sends. The frame sender emits a keepalive encode on a fixed
     /// cadence regardless of whether the peer is reading, so a send-side clock

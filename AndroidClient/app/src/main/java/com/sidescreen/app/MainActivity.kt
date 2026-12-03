@@ -73,7 +73,6 @@ private const val CODEC_NEGOTIATION_GRACE_MS = 1_500L
  * `adb reverse` bridge, which takes about two seconds; dialing sooner can just
  * reproduce the same failure.
  */
-private const val USB_RESUME_GRACE_MS = 2_500L
 
 class MainActivity : AppCompatActivity() {
     private lateinit var wirelessController: WirelessTabController
@@ -98,7 +97,9 @@ class MainActivity : AppCompatActivity() {
     // All callbacks from an old StreamClient become inert as soon as a newer
     // connect starts. Without this generation fence, a sender restart can
     // leave several clients reconnecting at once and starve the decoder.
-    @Volatile private var activeConnectionGeneration = 0L
+    private val connectionGenerationFence = ConnectionGenerationFence()
+    private val activeConnectionGeneration: Long
+        get() = connectionGenerationFence.currentGeneration
 
     /**
      * Fence for the asynchronous video-pipeline build. Every path that retires
@@ -204,6 +205,8 @@ class MainActivity : AppCompatActivity() {
     private val checklistHandler = Handler(Looper.getMainLooper())
     private var checklistRunnable: Runnable? = null
     private var isConnected = false // Track connection state to prevent checklist conflicts
+    private var hostIdle = false // Main-thread state for the current connection
+    private var settingsDialog: Dialog? = null
     // A server status is only learned from an explicit stream attempt. Keeping
     // this as a local last-known value prevents the idle checklist from opening
     // a socket every few seconds and looking like a reconnect loop.
@@ -229,6 +232,30 @@ class MainActivity : AppCompatActivity() {
     private var externallyPowered = false
     private var powerSaveMode = false
     private var lastPowerPolicySignature: String? = null
+    private val wifiLowLatencyLock by lazy { WifiLowLatencyLock(applicationContext) }
+
+    // The low-latency Wi-Fi lock disables 802.11 power save, which is only
+    // worth its battery cost while the desktop is moving. The base request
+    // comes from PowerPolicy; this gate adds the idle window and is refreshed
+    // from the socket thread on every frame without posting to the UI thread.
+    @Volatile
+    private var wifiLockRequested = false
+    @Volatile
+    private var lastWifiActivityNs = 0L
+    @Volatile
+    private var wifiIdleTickerRunning = false
+    private val wifiIdleHandler = Handler(Looper.getMainLooper())
+    private val wifiIdleTicker =
+        object : Runnable {
+            override fun run() {
+                updateWifiLowLatencyLock()
+                if (wifiLockRequested && isConnected) {
+                    wifiIdleHandler.postDelayed(this, WifiIdlePolicy.TICK_MS)
+                } else {
+                    wifiIdleTickerRunning = false
+                }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -434,7 +461,17 @@ class MainActivity : AppCompatActivity() {
         powerSaveMode = powerManager.isPowerSaveMode
         applyPowerPolicy()
 
-        if (!isConnected) return
+        // Screen-off is terminal for automatic wired recovery. Otherwise a
+        // resume timer can fire in the dark, consume budget, and leave no job
+        // pending when the user turns the screen back on.
+        if (!powerManager.isInteractive && usbReconnectJob != null) {
+            usbReconnectJob?.cancel()
+            usbReconnectJob = null
+            usbReconnectPolicy.onSessionEnded()
+            lastUsbSession?.everConnected = false
+        }
+
+        if (!isConnected || hostIdle) return
         if (!powerManager.isInteractive) {
             // A screen-off broadcast does not always stop a fullscreen
             // activity. Stop latency pings now and arm the same bounded idle
@@ -446,6 +483,7 @@ class MainActivity : AppCompatActivity() {
             cancelAutoDisconnect()
             streamClient?.setLivenessPaused(false)
             startPingTimer()
+            initializeDecoderForCurrentSurface()
         }
         // Plugging in or unplugging changes the idle budget of a countdown
         // already running; the idle start time is kept.
@@ -500,6 +538,7 @@ class MainActivity : AppCompatActivity() {
                     powerSaveMode = powerSaveMode,
                     maxRefreshRateHz = panelMax,
                     wireless = streamClient?.isWirelessSession == true,
+                    hostIdle = hostIdle,
                 ),
             )
 
@@ -518,8 +557,12 @@ class MainActivity : AppCompatActivity() {
                 windowRateFor(displayObj, decision.requestedRefreshRateHz)
             }
         val attributes = window.attributes
-        if (attributes.preferredRefreshRate != preferredWindowRate) {
+        val brightness =
+            if (decision.dimWindow) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+            else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (attributes.preferredRefreshRate != preferredWindowRate || attributes.screenBrightness != brightness) {
             attributes.preferredRefreshRate = preferredWindowRate
+            attributes.screenBrightness = brightness
             window.attributes = attributes
         }
 
@@ -527,6 +570,10 @@ class MainActivity : AppCompatActivity() {
             currentSurfaceHolder?.surface?.takeIf { it.isValid },
             currentTextureSurface?.takeIf { it.isValid },
         ).forEach { applyFrameRateRequest(it, decision) }
+
+        wifiLockRequested = decision.wifiLowLatency
+        updateWifiLowLatencyLock()
+        if (decision.wifiLowLatency) scheduleWifiIdleTicker()
 
         val signature =
             "${decision.reason}:${decision.requestedRefreshRateHz}:powered=$externallyPowered," +
@@ -760,9 +807,9 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return@runOnUiThread
             android.app.AlertDialog
                 .Builder(this)
-                .setTitle("Connection Error")
+                .setTitle(getString(R.string.connection_error_title))
                 .setMessage(message)
-                .setPositiveButton("OK", null)
+                .setPositiveButton(R.string.connection_error_ok, null)
                     .show()
         }
     }
@@ -783,6 +830,25 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatus(status: String) {
         runOnUiThread {
             binding.statusText.text = status
+        }
+    }
+
+    /**
+     * Surface an in-progress reconnect in the panel status text and the
+     * overlay's link cell. During an in-client wireless retry the tablet shows
+     * a frozen frame with no other signal, so the overlay is force-shown for
+     * the duration even when the stats overlay preference is off; the
+     * connected branch restores the preference via updateOverlayVisibility.
+     */
+    private fun showReconnectProgress(message: String, attempt: Int, maxAttempts: Int) {
+        updateStatus(message)
+        binding.streamStatusBarBinding.linkStateText.text =
+            getString(R.string.link_state_reconnecting, attempt, maxAttempts)
+        binding.streamStatusBarBinding.linkStateText.setTextColor(
+            ContextCompat.getColor(this, R.color.ss_warning),
+        )
+        if (streamClient != null) {
+            binding.streamStatusBarBinding.statusBar.visibility = View.VISIBLE
         }
     }
 
@@ -864,7 +930,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateOverlayVisibility(show: Boolean) {
-        if (streamClient != null && show) {
+        if (streamClient != null && show && !hostIdle) {
             binding.streamStatusBarBinding.statusBar.visibility = View.VISIBLE
             // Restore position when showing
             val x = prefs.overlayX
@@ -882,6 +948,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("InflateParams", "SetTextI18n")
     private fun showSettingsDialog() {
+        if (hostIdle) return
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setContentView(R.layout.dialog_settings)
@@ -1137,6 +1204,10 @@ class MainActivity : AppCompatActivity() {
             dialog.dismiss()
         }
 
+        settingsDialog = dialog
+        dialog.setOnDismissListener {
+            if (settingsDialog === dialog) settingsDialog = null
+        }
         dialog.show()
 
         // Cap dialog height to 85% of screen so content scrolls on smaller screens / landscape
@@ -1164,7 +1235,7 @@ class MainActivity : AppCompatActivity() {
             this,
             object : androidx.activity.OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (isConnected && prefs.hideSettingsButton &&
+                    if (!hostIdle && isConnected && prefs.hideSettingsButton &&
                         binding.settingsButton.visibility != View.VISIBLE
                     ) {
                         revealSettingsButtonTemporarily()
@@ -1181,7 +1252,7 @@ class MainActivity : AppCompatActivity() {
     /** Streaming-time visibility of the settings icon, honoring the hide preference. */
     private fun applySettingsButtonVisibility() {
         binding.settingsButton.visibility =
-            if (prefs.hideSettingsButton) View.GONE else View.VISIBLE
+            if (prefs.hideSettingsButton || hostIdle) View.GONE else View.VISIBLE
     }
 
     private val revealHandler = Handler(Looper.getMainLooper())
@@ -1377,23 +1448,27 @@ class MainActivity : AppCompatActivity() {
      * HEVC mime keeps consuming the H.264 stream and never outputs a frame —
      * a permanent black screen on AVC-only devices (e.g. Unisoc tablets).
      */
-    private fun onStreamCodecSelected(isHevc: Boolean) {
-        val expectedMime =
-            if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        codecNegotiationJob?.cancel()
-        codecNegotiationJob = null
+    private fun onStreamCodecSelected(client: StreamClient, generation: Long, isHevc: Boolean) {
         runOnUiThread {
-            val dec = videoDecoder
-            when {
-                dec == null -> {
-                    mainDiag("Codec selected ($expectedMime) — initializing deferred decoder")
-                    initializeDecoderForCurrentSurface()
-                }
-                dec.mime != expectedMime -> {
-                    mainDiag("Stream codec is $expectedMime but decoder is ${dec.mime} — recreating")
-                    dec.release()
-                    videoDecoder = null
-                    initializeDecoderForCurrentSurface()
+            connectionGenerationFence.runIfCurrent(
+                generation,
+                predicate = { streamClient === client },
+            ) {
+                val expectedMime =
+                    if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+                codecNegotiationJob?.cancel()
+                codecNegotiationJob = null
+                val dec = videoDecoder
+                when {
+                    dec == null -> {
+                        mainDiag("Codec selected ($expectedMime) — initializing deferred decoder")
+                        initializeDecoderForCurrentSurface()
+                    }
+                    dec.mime != expectedMime -> {
+                        mainDiag("Stream codec is $expectedMime but decoder is ${dec.mime} — recreating")
+                        releaseVideoPipeline()
+                        initializeDecoderForCurrentSurface()
+                    }
                 }
             }
         }
@@ -1521,6 +1596,9 @@ class MainActivity : AppCompatActivity() {
      * while it ran is released instead of published.
      */
     private fun initializeDecoderForCurrentSurface() {
+        if (streamClient == null || hostIdle || !activityInForeground ||
+            !(getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        ) return
         if (displayWidth <= 0 || displayHeight <= 0) {
             mainDiag("initializeDecoder skipped — no display config yet")
             return
@@ -1969,20 +2047,33 @@ class MainActivity : AppCompatActivity() {
         timestamp: Long,
         isKeyframe: Boolean,
     ) {
-        if (!isCurrentConnection(client, generation)) {
-            return
-        }
+        // Frames are the strongest activity signal there is, and this runs on
+        // the socket thread: only the idle clock and possibly the Wi-Fi lock
+        // are touched, never the UI.
+        noteWifiActivity()
 
-        val decoder = videoDecoder?.takeIf { it.isReady }
-        if (decoder != null) {
-            decoder.decode(frameData, frameSize, timestamp, isKeyframe)
-            return
+        var decoder: VideoDecoder? = null
+        var shouldRequestKeyframe = false
+        val current = connectionGenerationFence.runIfCurrent(
+            generation,
+            predicate = { streamClient === client },
+        ) {
+            decoder = videoDecoder?.takeIf { it.isReady }
+            shouldRequestKeyframe = decoder == null && displayWidth > 0 && displayHeight > 0
         }
-
-        if (displayWidth > 0 && displayHeight > 0) {
-            client.requestKeyframe(reason = "decoder not ready")
+        if (!current) return
+        val readyDecoder = decoder
+        if (readyDecoder != null) {
+            // MediaCodec input-slot waits can last tens of milliseconds. They
+            // must not hold the global connection fence: disconnect and
+            // replacement-connect paths need that monitor on the UI thread.
+            // VideoDecoder generations/isRunning make a concurrent release
+            // inert for this handoff.
+            readyDecoder.decode(frameData, frameSize, timestamp, isKeyframe)
+        } else {
+            if (shouldRequestKeyframe) client.requestKeyframe(reason = "decoder not ready")
+            mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
         }
-        mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
     }
 
     /** Wire all stream callbacks through the same client and generation fence. */
@@ -2007,9 +2098,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        client.onHostIdle = { idle ->
+            runOnUiThread {
+                if (isCurrentConnection(client, generation) && isConnected) applyHostIdle(idle)
+            }
+        }
+
         // Real panel backlight from the host (BRIGHT over control channel).
         client.onBrightness = { v ->
-            if (isCurrentConnection(client, generation)) applyBacklight(v)
+            connectionGenerationFence.runIfCurrent(
+                generation,
+                predicate = { streamClient === client },
+            ) {
+                applyBacklight(v)
+            }
+        }
+
+        client.onWirelessRetry = { attempt, maxAttempts ->
+            runOnUiThread {
+                if (isCurrentConnection(client, generation)) {
+                    showReconnectProgress(
+                        getString(R.string.reconnect_wireless_progress, attempt, maxAttempts),
+                        attempt,
+                        maxAttempts,
+                    )
+                }
+            }
         }
 
         client.onConnectionStatus = { connected ->
@@ -2022,6 +2136,12 @@ class MainActivity : AppCompatActivity() {
                 isConnected = connected
                 macServerKnownAvailable = connected
                 updateStatus(if (connected) "Connected - Streaming active" else "Disconnected")
+                if (connected) {
+                    binding.streamStatusBarBinding.linkStateText.text = getString(R.string.link_state_live)
+                    binding.streamStatusBarBinding.linkStateText.setTextColor(
+                        ContextCompat.getColor(this, R.color.ss_accent),
+                    )
+                }
                 binding.connectButton.isEnabled = !connected
                 binding.disconnectButton.isEnabled = connected
                 binding.statusIndicator.setBackgroundResource(
@@ -2059,13 +2179,18 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 } else {
+                    clearHostIdle()
                     applyPowerPolicy()
                     // Captured before the field is cleared: the resume path has to
                     // prove this drop belongs to the client that just died, and
                     // isCurrentConnection only holds while the field still
                     // points at that client.
-                    val dropBelongsToCurrentSession = isCurrentConnection(client, generation)
-                    streamClient = null
+                    val dropBelongsToCurrentSession = connectionGenerationFence.runIfCurrent(
+                        generation,
+                        predicate = { streamClient === client },
+                    ) {
+                        streamClient = null
+                    }
                     stopPingTimer()
                     releaseVideoPipeline()
                     displayWidth = 0
@@ -2093,21 +2218,32 @@ class MainActivity : AppCompatActivity() {
         }
 
         client.onCodecSelected = { isHevc ->
-            if (isCurrentConnection(client, generation)) onStreamCodecSelected(isHevc)
+            if (isCurrentConnection(client, generation)) onStreamCodecSelected(client, generation, isHevc)
         }
 
         client.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
-            if (isCurrentConnection(client, generation)) {
-                mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
-                warnIfAvcOnlyWithoutNegotiation()
+            val accepted = connectionGenerationFence.runIfCurrent(
+                generation,
+                predicate = { streamClient === client },
+            ) {
+                // Commit dimensions while this client still owns the current
+                // generation, so a retired callback cannot overwrite the next
+                // session's display configuration.
                 displayWidth = width
                 displayHeight = height
                 displayRotation = rotation
                 displayFlipHorizontal = flipHorizontal
                 displayFlipVertical = flipVertical
                 displayConfigReceivedAtMs = System.currentTimeMillis()
+            }
+            if (accepted) {
+                mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
+                warnIfAvcOnlyWithoutNegotiation()
                 runOnUiThread {
-                    if (isCurrentConnection(client, generation)) {
+                    connectionGenerationFence.runIfCurrent(
+                        generation,
+                        predicate = { streamClient === client },
+                    ) {
                         binding.streamStatusBarBinding.resolutionText.text = getString(R.string.stream_resolution, width, height)
                         applyPowerPolicy()
                         applyRotation(rotation, flipHorizontal, flipVertical)
@@ -2177,7 +2313,7 @@ class MainActivity : AppCompatActivity() {
             if (eligible && usbReconnectPolicy.spent()) {
                 usbReconnectPolicy.onSessionEnded()
                 session.everConnected = false
-                showError(getString(R.string.usb_fail_mac_server_not_running))
+                showError(getString(R.string.usb_fail_bridge_not_ready))
             }
             return
         }
@@ -2198,9 +2334,11 @@ class MainActivity : AppCompatActivity() {
         val session = lastUsbSession?.takeIf { it.everConnected } ?: return
         usbReconnectJob =
             lifecycleScope.launch {
-                // Let the Mac finish repairing adb reverse before dialing again.
-                delay(USB_RESUME_GRACE_MS)
-                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
+                // Let the Mac finish repairing adb reverse or relaunching;
+                // fast local accept/close failures back off instead of burning
+                // the whole recovery budget in the first seconds of the outage.
+                val graceMs = usbReconnectPolicy.nextDelayMs()
+                delay(graceMs)
                 val stillEligible =
                     dropBelongsToCurrentSession &&
                         activeConnectionGeneration == expectedGeneration &&
@@ -2209,11 +2347,20 @@ class MainActivity : AppCompatActivity() {
                         prefs.connectionMode == ConnectionMode.USB &&
                         streamClient == null
                 if (!stillEligible) return@launch
+                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
                 mainDiag(
                     "USB session resume attempt ${usbReconnectPolicy.attemptCount} " +
-                        "(grace ${USB_RESUME_GRACE_MS}ms)",
+                        "(grace ${graceMs}ms)",
                 )
-                updateStatus("Connection lost — reconnecting to the Mac…")
+                showReconnectProgress(
+                    getString(
+                        R.string.reconnect_usb_progress,
+                        usbReconnectPolicy.attemptCount,
+                        usbReconnectPolicy.maxAttempts,
+                    ),
+                    usbReconnectPolicy.attemptCount,
+                    usbReconnectPolicy.maxAttempts,
+                )
                 connectUsb(session)
             }
     }
@@ -2227,16 +2374,16 @@ class MainActivity : AppCompatActivity() {
     private fun connectUsb(
         session: UsbSession,
     ) {
-        val generation = activeConnectionGeneration + 1
-        activeConnectionGeneration = generation
+        val (generation, retiredClient) = retireCurrentStreamForNewGeneration()
         // session.everConnected stays true on purpose: this IS the resume of a
         // previously live session, so if this attempt also fails to establish, the
         // resulting status(false) drop must still be eligible for the next
         // bounded attempt. The recovery budget is intentionally not reset here.
-        streamClient?.disconnect()
-        streamClient = null
+        retiredClient?.disconnect()
         releaseVideoPipeline()
         isConnected = false
+        clearHostIdle()
+        applyPowerPolicy()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2250,13 +2397,21 @@ class MainActivity : AppCompatActivity() {
                 controlHost = session.controlHost,
                 controlPort = session.controlPort,
             )
-        streamClient = client
+        if (!connectionGenerationFence.runIfCurrent(generation) { streamClient = client }) {
+            client.disconnect()
+            return
+        }
         setupStreamClientCallbacks(client, generation, session.host)
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                log("Resuming USB session to ${session.host}:${session.port}...")
+                log("Resuming USB session to ${EndpointFormat.of(session.host, session.port)}...")
                 client.connect()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Lifecycle teardown cancels this coroutine; swallowing the
+                // cancellation would count as a clean completion of structured
+                // concurrency work that was asked to stop.
+                throw e
             } catch (e: Exception) {
                 // Recovery is owned by the onConnectionStatus(false) callback
                 // above, which StreamClient emits from its `finally` even for a
@@ -2278,18 +2433,18 @@ class MainActivity : AppCompatActivity() {
     ) {
         videoRecoveryPolicy.reset()
         videoFailureNotified = false
-        val generation = activeConnectionGeneration + 1
-        activeConnectionGeneration = generation
+        val (generation, retiredClient) = retireCurrentStreamForNewGeneration()
         // Switching to a wireless session retires the remembered wired endpoint
         // so a later wireless drop can never resume a stale USB session.
         lastUsbSession?.everConnected = false
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
-        streamClient?.disconnect()
-        streamClient = null
+        retiredClient?.disconnect()
         releaseVideoPipeline()
         isConnected = false
+        clearHostIdle()
+        applyPowerPolicy()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2304,12 +2459,15 @@ class MainActivity : AppCompatActivity() {
                 controlPort = controlPort ?: port + 1,
                 alternateHosts = alternateHosts,
             )
-        streamClient = client
+        if (!connectionGenerationFence.runIfCurrent(generation) { streamClient = client }) {
+            client.disconnect()
+            return
+        }
         setupStreamClientCallbacks(client, generation, host)
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                log("Connecting wirelessly to $host:$port...")
+                log("Connecting wirelessly to ${EndpointFormat.of(host, port)}...")
                 client.connectWireless(token, deviceName)
                 // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
                 // listener (above) right after handshake OK — not here. This line
@@ -2320,6 +2478,8 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (isCurrentConnection(client, generation)) wirelessController.onConnectError(e)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!isCurrentConnection(client, generation)) return@launch
                 log("Wireless connect failed: ${e.message}")
@@ -2343,12 +2503,12 @@ class MainActivity : AppCompatActivity() {
         usbReconnectPolicy.onSessionEnded()
         videoRecoveryPolicy.reset()
         videoFailureNotified = false
-        val generation = activeConnectionGeneration + 1
-        activeConnectionGeneration = generation
-        streamClient?.disconnect()
-        streamClient = null
+        val (generation, retiredClient) = retireCurrentStreamForNewGeneration()
+        retiredClient?.disconnect()
         releaseVideoPipeline()
         isConnected = false
+        clearHostIdle()
+        applyPowerPolicy()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2369,7 +2529,10 @@ class MainActivity : AppCompatActivity() {
                 controlHost = controlHost,
                 controlPort = controlPort,
             )
-        streamClient = client
+        if (!connectionGenerationFence.runIfCurrent(generation) { streamClient = client }) {
+            client.disconnect()
+            return
+        }
         // Remember the wired endpoint while the user is asking for it, so a drop
         // of a session that actually reached "connected" can be resumed without
         // requiring the connection card to be visible again.
@@ -2378,33 +2541,32 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                log("Connecting to $host:$port...")
+                log("Connecting to ${EndpointFormat.of(host, port)}...")
                 client.connect()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (activeConnectionGeneration != generation) return@launch
+                log("USB connect failed: ${e.javaClass.simpleName}: ${e.message}")
                 // The Mac app owns adb reverse and repairs the bridge on its
                 // own; these messages must never send a tablet user to a
                 // Mac Terminal.
                 val errorMessage =
                     when (UsbConnectFailure.from(e)) {
-                        UsbConnectFailure.MAC_SERVER_NOT_RUNNING ->
-                            getString(R.string.usb_fail_mac_server_not_running)
+                        UsbConnectFailure.USB_BRIDGE_NOT_READY ->
+                            getString(R.string.usb_fail_bridge_not_ready)
 
-                        UsbConnectFailure.CANNOT_REACH_MAC ->
-                            getString(R.string.usb_fail_cannot_reach_mac)
+                        UsbConnectFailure.USB_BRIDGE_UNREACHABLE ->
+                            getString(R.string.usb_fail_bridge_unreachable)
 
                         UsbConnectFailure.TIMED_OUT ->
-                            getString(R.string.usb_fail_timed_out, port)
+                            getString(R.string.usb_fail_timed_out)
 
-                        UsbConnectFailure.OTHER ->
-                            getString(
-                                R.string.usb_fail_generic,
-                                e.message ?: e.javaClass.simpleName,
-                            )
+                        UsbConnectFailure.OTHER -> getString(R.string.usb_fail_generic)
                     }
                 runOnUiThread {
                     if (activeConnectionGeneration != generation) return@runOnUiThread
-                    updateStatus("Connection failed")
+                    updateStatus(getString(R.string.connection_failed_status))
                     showError(errorMessage)
                 }
             }
@@ -2414,10 +2576,63 @@ class MainActivity : AppCompatActivity() {
     private fun isCurrentConnection(
         client: StreamClient,
         generation: Long,
-    ): Boolean = activeConnectionGeneration == generation && streamClient === client
+    ): Boolean = connectionGenerationFence.runIfCurrent(
+        generation,
+        predicate = { streamClient === client },
+    ) {}
+
+    private fun retireCurrentStreamForNewGeneration(): Pair<Long, StreamClient?> =
+        connectionGenerationFence.withLock {
+            val generation = connectionGenerationFence.advance()
+            val retiredClient = streamClient
+            streamClient = null
+            generation to retiredClient
+        }
+
+    private fun applyHostIdle(idle: Boolean) {
+        if (hostIdle == idle) return
+        hostIdle = idle
+        if (idle) settingsDialog?.dismiss()
+        binding.hostIdleOverlay.visibility = if (idle) View.VISIBLE else View.GONE
+        updateVideoSurfaceVisibility()
+        applySettingsButtonVisibility()
+        updateOverlayVisibility(prefs.showStatsOverlay)
+        applyPowerPolicy()
+        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        val active = !idle && activityInForeground && interactive
+        streamClient?.setLivenessPaused(!active)
+        if (idle) {
+            stopPingTimer()
+            cancelAutoDisconnect()
+            releaseVideoPipeline()
+            activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+            regularTouchActive = false
+            inputPredictor.reset()
+        } else if (active) {
+            startPingTimer()
+            initializeDecoderForCurrentSurface()
+        } else {
+            scheduleAutoDisconnect(if (interactive) "backgrounded" else "screen-off")
+        }
+    }
+
+    private fun clearHostIdle() {
+        if (!hostIdle) return
+        hostIdle = false
+        binding.hostIdleOverlay.visibility = View.GONE
+        updateVideoSurfaceVisibility()
+    }
+
+    private fun updateVideoSurfaceVisibility() {
+        binding.surfaceView.visibility = if (hostIdle) View.INVISIBLE else View.VISIBLE
+        binding.textureView.visibility = if (!hostIdle && shouldUseTextureView()) View.VISIBLE else View.GONE
+    }
 
     private fun disconnect(restoreUi: Boolean = true) {
-        activeConnectionGeneration += 1
+        val retiredClient = connectionGenerationFence.withLock {
+            connectionGenerationFence.advance()
+            streamClient.also { streamClient = null }
+        }
         // An explicit Disconnect (or teardown) ends automatic USB recovery. The
         // generation bump below makes the dropped client's status callback inert,
         // so this is the single place that has to cancel the pending resume.
@@ -2429,10 +2644,10 @@ class MainActivity : AppCompatActivity() {
         // undone by a backgrounded status callback from the dead client.
         lastUsbSession?.everConnected = false
         stopPingTimer()
-        streamClient?.disconnect()
-        streamClient = null
+        retiredClient?.disconnect()
         releaseVideoPipeline()
         isConnected = false
+        clearHostIdle()
         cancelAutoDisconnect()
         applyPowerPolicy()
         // The server was reachable for this session; a user-initiated local
@@ -2801,6 +3016,9 @@ class MainActivity : AppCompatActivity() {
             )
 
         val client = streamClient ?: return
+        // Hover is still user interaction: the Mac may redraw the cursor or a
+        // hover state, so the radio should already be out of power save.
+        noteWifiActivity()
         // Recorded before the send so applyInputMode() can terminate a stroke at
         // the position the Mac last actually saw.
         lastSentStylusX = x
@@ -2813,6 +3031,48 @@ class MainActivity : AppCompatActivity() {
             lastSentTouchX = x
             lastSentTouchY = y
             client.sendTouch(x, y, action.coerceAtMost(2), 1)
+        }
+    }
+
+    /**
+     * Any frame or user input proves the stream is active. Called on the socket
+     * thread for frames, so this deliberately does no UI work and only touches
+     * volatile state plus the thread-safe Wi-Fi lock.
+     */
+    private fun noteWifiActivity() {
+        lastWifiActivityNs = System.nanoTime()
+        if (!wifiLockRequested) return
+        wifiLowLatencyLock.set(true)
+        scheduleWifiIdleTicker()
+    }
+
+    /**
+     * Apply the idle gate to the policy's base request. Called from the power
+     * policy (lifecycle changes) and from the 500 ms ticker, so the lock is
+     * released exactly once after the idle window and reacquired by the next
+     * frame or input event.
+     */
+    private fun updateWifiLowLatencyLock() {
+        val hold =
+            wifiLockRequested &&
+                WifiIdlePolicy.shouldHold(
+                    nowNs = System.nanoTime(),
+                    lastActivityNs = lastWifiActivityNs,
+                    requested = true,
+                )
+        if (wifiLowLatencyLock.set(hold)) {
+            mainDiag("Wi-Fi low-latency lock ${if (hold) "acquired" else "released (idle)"}")
+        }
+    }
+
+    private fun scheduleWifiIdleTicker() {
+        // Frames arrive on the socket thread. Marshal the check-and-set onto
+        // the main loop so two callers cannot both start a self-rescheduling
+        // ticker instance.
+        wifiIdleHandler.post {
+            if (wifiIdleTickerRunning) return@post
+            wifiIdleTickerRunning = true
+            wifiIdleHandler.postDelayed(wifiIdleTicker, WifiIdlePolicy.TICK_MS)
         }
     }
 
@@ -2830,6 +3090,10 @@ class MainActivity : AppCompatActivity() {
     ) {
         lastSentTouchX = x
         lastSentTouchY = y
+        // Wake the radio before the Mac answers: a static desktop has had the
+        // low-latency lock released, and the input-driven frame arrives within
+        // a frame or two of this call.
+        noteWifiActivity()
         streamClient?.sendTouch(x, y, action, pointerCount, x2, y2)
     }
 
@@ -2847,8 +3111,7 @@ class MainActivity : AppCompatActivity() {
             }
 
         binding.surfaceView.rotation = 0f
-        binding.surfaceView.visibility = View.VISIBLE
-        binding.textureView.visibility = if (flipHorizontal || flipVertical) View.VISIBLE else View.GONE
+        updateVideoSurfaceVisibility()
         applyTextureTransform()
 
         log(
@@ -2900,7 +3163,8 @@ class MainActivity : AppCompatActivity() {
             "onStart connected=$isConnected display=${displayWidth}x$displayHeight " +
                 "client=${streamClient != null}",
         )
-        if ((getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
+        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        if (interactive) {
             // Back in the foreground with the screen on — cancel any pending
             // background/screen-off auto-disconnect.
             cancelAutoDisconnect()
@@ -2908,12 +3172,12 @@ class MainActivity : AppCompatActivity() {
             // A fullscreen activity can restart while the screen is still off.
             scheduleAutoDisconnect("screen-off")
         }
-        if (isConnected) {
+        if (isConnected && !hostIdle) {
             // Samsung firmware can defer background socket delivery. Do not
             // queue pings while stopped; resume fresh RTT samples only after
             // the activity and decoder surface are visible again.
-            streamClient?.setLivenessPaused(false)
-            startPingTimer()
+            streamClient?.setLivenessPaused(!interactive)
+            if (interactive) startPingTimer()
             // Some Android builds recreate the SurfaceView without delivering a
             // second display-config packet. Rebind the decoder to the new
             // surface using the last negotiated stream dimensions.
@@ -2955,7 +3219,7 @@ class MainActivity : AppCompatActivity() {
      * restarting the clock.
      */
     private fun scheduleAutoDisconnect(reason: String) {
-        if (!isConnected) return
+        if (!isConnected || hostIdle) return
         if (backgroundedAtMs == 0L) backgroundedAtMs = System.currentTimeMillis()
         val idleSinceMs = backgroundedAtMs
         autoDisconnectReason = reason
@@ -3008,6 +3272,11 @@ class MainActivity : AppCompatActivity() {
             vsrCmdReceiver = null
         }
         wirelessController.close()
+        wifiLockRequested = false
+        lastWifiActivityNs = 0L
+        wifiIdleTickerRunning = false
+        wifiIdleHandler.removeCallbacks(wifiIdleTicker)
+        wifiLowLatencyLock.set(false)
         super.onDestroy()
         stopChecklistUpdates()
         cleanup()

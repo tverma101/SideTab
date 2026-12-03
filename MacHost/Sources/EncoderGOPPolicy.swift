@@ -8,7 +8,12 @@ enum EncoderGOPPolicy {
         frameRate: Int,
         adaptiveUSBEnabled: Bool
     ) -> Int {
-        if isWireless { return 5 }
+        // TCP preserves the reference chain. A long fallback interval avoids
+        // large IDR bursts during motion; decoder recovery still forces one.
+        if isWireless { return 30 }
+        // Large periodic USB IDRs can briefly stall presentation even when
+        // the sender is current. Spread them out at the default 60 Hz rate.
+        if frameRate == 60 { return 3 }
         if adaptiveUSBEnabled && frameRate > 60 { return 5 }
         return 1
     }

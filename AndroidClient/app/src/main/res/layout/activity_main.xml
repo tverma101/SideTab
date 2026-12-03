@@ -25,6 +25,21 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <TextView
+        android:id="@+id/hostIdleOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@android:color/black"
+        android:gravity="center"
+        android:text="@string/host_idle_message"
+        android:textColor="#B3FFFFFF"
+        android:textSize="16sp"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
     <include
         android:id="@+id/streamStatusBarBinding"
         layout="@layout/view_stream_status_bar" />
@@ -113,7 +128,7 @@
                 android:id="@+id/modeToggleGroup"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="20dp"
+                android:layout_marginBottom="6dp"
                 app:selectionRequired="true"
                 app:singleSelection="true">
 
@@ -139,6 +154,15 @@
                     app:strokeColor="@color/ss_outline"
                     app:strokeWidth="1dp" />
             </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/ui_mode_match_hint"
+                android:textColor="@color/ss_text_secondary"
+                android:textSize="12sp"
+                android:gravity="center"
+                android:layout_marginBottom="16dp" />
 
             <!-- ============= USB MODE CONTENT ============= -->
             <LinearLayout

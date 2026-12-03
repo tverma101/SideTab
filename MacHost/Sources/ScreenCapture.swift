@@ -88,7 +88,7 @@ struct EncodeBackpressure: @unchecked Sendable {
 // MARK: - ScreenCapture
 
 class ScreenCapture {
-    private var encoder: VideoEncoder?
+    private var encoder: VideoEncoder? { sessionLock.withLock { $0.encoder } }
     private var virtualDisplayID: CGDirectDisplayID?
     private var refreshRate: Int = 60
     private var frameRateCap: Int?
@@ -112,6 +112,9 @@ class ScreenCapture {
         /// restarts from re-enabling capture after a stop.
         var isStreaming = false
         var idlePaused = false
+        var standby = false
+        var encoder: VideoEncoder?
+        var encoderRevision: UInt64 = 0
         var idleGeneration: UInt64 = 0
         var stream: SCStream?
         var display: SCDisplay?
@@ -146,10 +149,14 @@ class ScreenCapture {
     private var currentStream: SCStream? { sessionLock.withLock { $0.stream } }
     private var currentStreamOutput: StreamOutput? { sessionLock.withLock { $0.streamOutput } }
 
+    private func ownsActiveOutput(_ output: StreamOutput) -> Bool {
+        sessionLock.withLock { $0.isStreaming && !$0.idlePaused && !$0.standby && $0.streamOutput === output }
+    }
+
     /// Generation + isStreaming fence in a single lock acquisition so callers
     /// never nest sessionLock.
     private func isCurrentGeneration(_ gen: UInt64) -> Bool {
-        sessionLock.withLock { $0.isStreaming && !$0.idlePaused && $0.generation == gen }
+        sessionLock.withLock { $0.isStreaming && !$0.idlePaused && !$0.standby && $0.generation == gen }
     }
 
     /// Restart bookkeeping, read-only. Used by the log and by the regression
@@ -329,7 +336,6 @@ class ScreenCapture {
     }
 
     private struct KeyframeRequestState {
-        var pendingEncoderCreationRequest = false
         var lastKeyframeOrReplayRequestNs: UInt64 = 0
     }
     private let keyframeRequestLock = OSAllocatedUnfairLock(initialState: KeyframeRequestState())
@@ -383,18 +389,13 @@ class ScreenCapture {
     var onCaptureMethodChanged: ((String) -> Void)?
 
     /// Force the encoder to emit an IDR keyframe on the next frame.
-    /// If the encoder hasn't been created yet (request arrived before
-    /// startStreaming), the request is stored and applied at encoder init.
+    /// Newly created encoders always start with a forced keyframe.
     func requestKeyframe() {
         // FrameSkipper — every keyframe request also forces the next captured
         // frame through the skip gate (client connect on a static screen must
         // still receive a fresh IDR).
         FrameSkipper.forceNextFrame()
-        if let encoder {
-            encoder.requestKeyframe()
-            return
-        }
-        keyframeRequestLock.withLock { $0.pendingEncoderCreationRequest = true }
+        encoder?.requestKeyframe()
     }
 
     /// Force a keyframe for the next captured frame, AND immediately re-encode
@@ -412,20 +413,20 @@ class ScreenCapture {
             state.lastKeyframeOrReplayRequestNs = now
             return true
         }
-        guard shouldRequest else { return }
+        guard shouldRequest, !sessionLock.withLock({ $0.standby || $0.idlePaused }) else { return }
 
         requestKeyframe()
 
-        guard let encoder, let cached = cachedPixelBuffer() else { return }
-
-        let pts = CMTime(
-            value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1000),
-            timescale: 1_000_000
-        )
-
-        encodeQueue?.async {
-            guard self.stateLock.withLock({ $0.acceptingFrames }) else { return }
-            encoder.encode(pixelBuffer: cached, presentationTimeStamp: pts)
+        let generation = streamGeneration
+        encodeQueue?.async { [weak self] in
+            guard let self, self.isCurrentGeneration(generation),
+                  self.stateLock.withLock({ $0.acceptingFrames }),
+                  let encoder = self.encoder, let cached = self.cachedPixelBuffer() else { return }
+            // The HDR pool recycles output as soon as VideoToolbox releases
+            // its lease. Convert the retained capture again for a replay.
+            let frame = HDRConverter.enabled ? (HDRConverter.convert(cached) ?? cached) : cached
+            let pts = CMClockGetTime(CMClockGetHostTimeClock())
+            encoder.encode(pixelBuffer: frame, presentationTimeStamp: pts)
         }
     }
 
@@ -672,6 +673,21 @@ class ScreenCapture {
 
     // MARK: - Stream setup
 
+    static func minimumFrameInterval(
+        targetFPS: Int,
+        displayFPS: Int,
+        connectionMode: ConnectionMode
+    ) -> CMTime {
+        // A minimum equal to the display period can suppress a changed frame
+        // when it arrives slightly early. Give ScreenCaptureKit headroom at
+        // native cadence and on wireless, whose 60 Hz target otherwise aliases
+        // against the display clock. The display still bounds motion and the
+        // dirty-rect gate still suppresses unchanged frames before encoding.
+        let hasCaptureHeadroom = connectionMode == .wireless || targetFPS == displayFPS
+        let samplingFPS = hasCaptureHeadroom ? targetFPS * 2 : targetFPS
+        return CMTime(value: 1, timescale: CMTimeScale(samplingFPS))
+    }
+
     /// Builds a fully wired stream and hands ownership to the caller. Nothing
     /// is published here, so a caller that loses its generation race can
     /// explicitly tear the result down instead of leaving a live
@@ -714,7 +730,11 @@ class ScreenCapture {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.minimumFrameInterval = Self.minimumFrameInterval(
+            targetFPS: fps,
+            displayFPS: refreshRate,
+            connectionMode: connectionMode
+        )
         // The normal 8-bit SDR path is video-range so the sender agrees with
         // Android's hardware decoder conversion. `8bit` remains an explicit
         // full-range A/B control; `10bit` remains the Main10 video-range path.
@@ -774,7 +794,7 @@ class ScreenCapture {
         let sessionSize = encodeSize(for: codec)
 
         output.onFrameReceived = { [weak self, weak output] sampleBuffer in
-            guard let self, let output, self.currentStreamOutput === output else { return }
+            guard let self, let output, self.ownsActiveOutput(output) else { return }
             // Spans the whole ScreenCaptureKit callback, which is the only stage
             // this file owns. See FramePipelineSignpost for why. The category is
             // fixed; the complete/idle distinction this callback already
@@ -820,21 +840,23 @@ class ScreenCapture {
             // as liveness (that would make a heartbeat-only stream look
             // healthy) or reach the encoder.
             guard frameStatus == .complete else { return }
-
-            let isFirst = self.stateLock.withLock { state -> Bool in
-                state.lastFrameTime = DispatchTime.now()
-                if !state.hasReceivedFirstFrame {
-                    state.hasReceivedFirstFrame = true
-                    return true
+            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                if sessionFlags.wireless {
+                    self.stateLock.withLock { $0.missingImageBufferCallbacks &+= 1 }
                 }
-                return false
+                return
+            }
+
+            let (isFirst, needsInitialFrame) = self.stateLock.withLock { state in
+                state.lastFrameTime = DispatchTime.now()
+                let isFirst = !state.hasReceivedFirstFrame
+                state.hasReceivedFirstFrame = true
+                return (isFirst, state.lastPixelBuffer == nil)
             }
 
             if isFirst {
                 debugLog("First frame received from SCStream (\(label))")
-                let bufferSize = CMSampleBufferGetImageBuffer(sampleBuffer).map {
-                    "\(CVPixelBufferGetWidth($0))x\(CVPixelBufferGetHeight($0))"
-                } ?? "none"
+                let bufferSize = "\(CVPixelBufferGetWidth(imageBuffer))x\(CVPixelBufferGetHeight(imageBuffer))"
                 let contentRect = attachments?.object(forKey: SCStreamFrameInfo.contentRect.rawValue) ?? "missing"
                 let contentScale = attachments?.object(forKey: SCStreamFrameInfo.contentScale.rawValue) ?? "missing"
                 let scaleFactor = attachments?.object(forKey: SCStreamFrameInfo.scaleFactor.rawValue) ?? "missing"
@@ -858,13 +880,6 @@ class ScreenCapture {
                 )
             }
 
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                if sessionFlags.wireless {
-                    self.stateLock.withLock { $0.missingImageBufferCallbacks &+= 1 }
-                }
-                return
-            }
-
             // ScreenCaptureKit already tells us whether anything in the frame
             // changed. An explicitly empty dirty-rect array lets either
             // transport avoid VideoToolbox, network work, Android decode, and
@@ -872,9 +887,10 @@ class ScreenCapture {
             // Synthetic pattern/dither experiments mutate pixels after capture,
             // so they deliberately bypass this gate.
             let frameHasChanges = CaptureDirtyRectGate.frameHasChanges(attachments)
-            if CaptureDirtyRectGate.shouldSkip(
+            if !isFirst, CaptureDirtyRectGate.shouldSkip(
                 frameHasChanges: frameHasChanges,
-                mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
+                mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels,
+                needsInitialFrame: needsInitialFrame
             ) {
                 self.stateLock.withLock { $0.dirtyRectSkips &+= 1 }
                 return
@@ -885,7 +901,7 @@ class ScreenCapture {
             // 120 -> 90 -> 60 motion ladder under sustained pressure. Clean
             // frames never reach this point, so the pacer only paces motion;
             // the first changed frame after an idle spell always goes out.
-            if !sessionFlags.wireless,
+            if !needsInitialFrame, !sessionFlags.wireless,
                USBAdaptiveFramePacer.shared.shouldSkip(
                    frameHasChanges: frameHasChanges,
                    mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
@@ -924,7 +940,7 @@ class ScreenCapture {
             // false-trigger the stall monitor.
             if sessionFlags.skipsIdenticalFrames {
                 let decision = FrameSkipper.decide(imageBuffer)
-                if decision.skip {
+                if decision.skip && !needsInitialFrame {
                     return  // identical content — skip encode+send
                 }
                 FrameSkipper.noteSent(hash: decision.hash)
@@ -954,16 +970,23 @@ class ScreenCapture {
                 }
             }
             let frameToEncode = PixelBufferBox(buffer: toEncode)
-            self.stateLock.withLock { state in
-                state.lastPixelBuffer = frameToEncode.buffer
-                if sessionFlags.wireless {
-                    state.encodeSubmissions &+= 1
+            let frameToCache = PixelBufferBox(buffer: imageBuffer)
+            let encoder = self.sessionLock.withLock { session -> VideoEncoder? in
+                guard !session.idlePaused, !session.standby, session.streamOutput === output,
+                      let encoder = session.encoder else { return nil }
+                self.stateLock.withLock { state in
+                    state.lastPixelBuffer = frameToCache.buffer
+                    if sessionFlags.wireless {
+                        state.encodeSubmissions &+= 1
+                    }
                 }
+                return encoder
             }
-            queue.async {
+            guard let encoder else { return }
+            queue.async { [weak output] in
                 let hopSignpost = FramePipelineSignpost.encodeQueueHop.beginInterval("hop")
-                if self.stateLock.withLock({ $0.acceptingFrames }) {
-                    self.encoder?.encode(pixelBuffer: frameToEncode.buffer, presentationTimeStamp: pts)
+                if let output, self.ownsActiveOutput(output), self.encoder === encoder {
+                    encoder.encode(pixelBuffer: frameToEncode.buffer, presentationTimeStamp: pts)
                 }
                 backpressure.release()
                 FramePipelineSignpost.encodeQueueHop.endInterval("hop", hopSignpost)
@@ -1016,32 +1039,19 @@ class ScreenCapture {
         currentGamingBoost = gamingBoost
         currentFrameRate = effFrameRate
 
-        // Keep the display awake while a tablet is attached. The idle monitor
-        // releases this assertion after its no-client grace period.
         createDisplaySleepAssertion()
-
-        let (width, height) = encodeSize(for: codec)
-
-        // EXP-FORK: HDR mode — prepare the 10-bit converter pool + LUTs for the
-        // capture size up front (first frame would race the encode otherwise).
-        if HDRConverter.enabled {
-            HDRConverter.ensureSetup(width: width, height: height)
+        rebuildEncoder()
+        if connectionMode == .usb {
+            server?.onOversizedFrame = { [weak self] in
+                guard let self else { return }
+                let generation = self.streamGeneration
+                self.encodeQueue?.async { [weak self] in
+                    guard let self, self.isCurrentGeneration(generation) else { return }
+                    self.encoder?.reduceBitrateForOversizedFrame()
+                }
+            }
         }
 
-        encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: effFrameRate, maxBitrateMbps: currentBitrateCapMbps, wireless: pipelineFlags.wireless)
-        encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
-            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
-        }
-
-        // Apply any keyframe request that arrived before the encoder existed
-        let shouldForceInitialKeyframe = keyframeRequestLock.withLock { state -> Bool in
-            guard state.pendingEncoderCreationRequest else { return false }
-            state.pendingEncoderCreationRequest = false
-            return true
-        }
-        if shouldForceInitialKeyframe {
-            encoder?.requestKeyframe()
-        }
 
         // Reset frame monitor state
         stateLock.withLock { state in
@@ -1169,21 +1179,43 @@ class ScreenCapture {
         }
     }
 
-    // MARK: - Idle sleep (no client connected)
+    // MARK: - Idle sleep and standby
 
-    /// Pause capture+encode while no client is connected — CPU drops to ~0.
+    /// Standby releases the encoder and cached image while retaining the virtual display.
+    func setStandby(_ standby: Bool, resumeCapture: Bool = true) {
+        let retired = sessionLock.withLock { state -> VideoEncoder? in
+            state.standby = standby
+            guard standby else { return nil }
+            state.encoderRevision &+= 1
+            let retired = state.encoder
+            state.encoder = nil
+            stateLock.withLock {
+                $0.acceptingFrames = false
+                $0.lastPixelBuffer = nil
+            }
+            return retired
+        }
+        if standby {
+            retired?.onEncodedFrame = nil
+            pauseForIdle(forStandby: true)
+        } else if resumeCapture {
+            resumeFromIdle()
+        }
+    }
+
+    /// Pause capture when the tablet is disconnected or in standby.
     /// Generation-guarded like restartStream so a rapid pause/resume race
     /// cannot strand capture in the wrong state (worst case: a brief extra
     /// stop/start; end state is always "capturing when a client is present").
     /// The frame monitor is stopped so its stall detector does not treat the
     /// pause as a dead stream and trigger the CGDisplayStream fallback.
-    func pauseForIdle() {
-        guard !stateLock.withLock({ $0.fallbackActive }) else {
+    func pauseForIdle(forStandby: Bool = false) {
+        guard forStandby || !stateLock.withLock({ $0.fallbackActive }) else {
             debugLog("IDLE: pause skipped — CGDisplayStream fallback is active")
             return
         }
         let gen: UInt64? = sessionLock.withLock { state -> UInt64? in
-            guard !state.idlePaused, state.isStreaming, state.stream != nil else { return nil }
+            guard !state.idlePaused, state.isStreaming, forStandby || state.stream != nil else { return nil }
             state.idlePaused = true
             state.generation &+= 1
             state.restartPendingReason = nil
@@ -1197,7 +1229,11 @@ class ScreenCapture {
         // monitor must not treat the old session's "already received frames"
         // as proof that the new stream is alive.
         stateLock.withLock { $0.hasReceivedFirstFrame = false }
-        debugLog("IDLE: pausing capture (no client)")
+        if forStandby {
+            stopFallbackDisplayStream(reason: "standby")
+            stateLock.withLock { $0.fallbackActive = false }
+        }
+        debugLog(forStandby ? "IDLE: pausing capture (standby)" : "IDLE: pausing capture (no client)")
         // There is no active display consumer now. Releasing this assertion is
         // what lets macOS lower the panel/system power state during idle.
         releaseDisplaySleepAssertion()
@@ -1205,7 +1241,13 @@ class ScreenCapture {
         Task {
             await self.stopCapture(streamToStop, label: "idle-pause(gen \(gen))")
             let stillPaused = sessionLock.withLock { state in
-                state.isStreaming && state.idlePaused && state.idleGeneration == gen
+                guard state.isStreaming, state.idlePaused, state.idleGeneration == gen else { return false }
+                if state.standby {
+                    state.stream = nil
+                    state.streamOutput = nil
+                    state.streamDelegate = nil
+                }
+                return true
             }
             if !stillPaused {
                 // Superseded by a resume, which rebuilds the stream from
@@ -1223,12 +1265,13 @@ class ScreenCapture {
     /// immediately even while the SCStream restarts underneath.
     func resumeFromIdle() {
         let resumed = sessionLock.withLock { state -> Bool in
-            guard state.idlePaused else { return false }
+            guard state.idlePaused, !state.standby, state.isStreaming else { return false }
             state.idlePaused = false
             state.idleGeneration &+= 1
             return true
         }
         guard resumed else { return }
+        if encoder == nil { rebuildEncoder() }
         createDisplaySleepAssertion()
         guard isStreaming else {
             debugLog("IDLE: resume skipped — not streaming")
@@ -1268,7 +1311,7 @@ class ScreenCapture {
             case notStreaming
         }
         let latch: Latch = sessionLock.withLock { state -> Latch in
-            guard state.isStreaming, !state.idlePaused else { return .notStreaming }
+            guard state.isStreaming, !state.idlePaused, !state.standby else { return .notStreaming }
             state.generation &+= 1
             state.restartPendingReason = reason
             guard !state.restartInFlight else { return .fold }
@@ -1292,7 +1335,7 @@ class ScreenCapture {
     private func runRestartWorker() async {
         while true {
             let request: (reason: String, gen: UInt64)? = sessionLock.withLock { state in
-                guard state.isStreaming, !state.idlePaused else {
+                guard state.isStreaming, !state.idlePaused, !state.standby else {
                     state.restartPendingReason = nil
                     return nil
                 }
@@ -1362,7 +1405,8 @@ class ScreenCapture {
             // without its output/delegate or vice versa, and a superseded
             // attempt cannot overwrite the state a newer generation owns.
             let published = sessionLock.withLock { state -> Bool in
-                guard state.isStreaming, state.generation == gen else { return false }
+                guard state.isStreaming, !state.standby, !state.idlePaused, state.generation == gen else { return false }
+                stateLock.withLock { $0.acceptingFrames = true }
                 state.display = display
                 state.stream = prepared.stream
                 state.streamOutput = prepared.output
@@ -1456,7 +1500,8 @@ class ScreenCapture {
         // A start failure or a stream error can land after the user stopped
         // streaming. Engaging the fallback then would keep a CGDisplayStream
         // encoding into a released encoder for the rest of the process.
-        guard isStreaming else {
+        let gen = streamGeneration
+        guard isCurrentGeneration(gen) else {
             debugLog("Fallback skipped — not streaming")
             return
         }
@@ -1477,7 +1522,6 @@ class ScreenCapture {
         }
 
         // Stop SCStream (nil out output first to prevent new frames)
-        let gen = streamGeneration
         currentStreamOutput?.onFrameReceived = nil
         let streamToStop = currentStream
         Task {
@@ -1527,6 +1571,12 @@ class ScreenCapture {
                 // .frameBlank means the display blanked but the IOSurface is
                 // still delivered — encoding it ships a black frame.
                 guard status == .frameComplete, let surface = frameSurface else { return }
+                let activeEncoder = self.sessionLock.withLock { state -> VideoEncoder? in
+                    guard state.isStreaming, !state.idlePaused, !state.standby,
+                          state.generation == gen else { return nil }
+                    return state.encoder
+                }
+                guard let encoder = activeEncoder else { return }
 
                 var unmanagedPB: Unmanaged<CVPixelBuffer>?
                 let attrs: [String: Any] = [
@@ -1543,7 +1593,7 @@ class ScreenCapture {
 
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
-                self.encoder?.encode(pixelBuffer: pb, presentationTimeStamp: pts)
+                encoder.encode(pixelBuffer: pb, presentationTimeStamp: pts)
             }
         ) else {
             debugLog("Failed to create CGDisplayStream — fallback unavailable")
@@ -1551,9 +1601,18 @@ class ScreenCapture {
             return
         }
 
-        let startResult = displayStream.start()
+        let startResult: CGError? = sessionLock.withLock { state in
+            guard state.isStreaming, !state.idlePaused, !state.standby,
+                  state.generation == gen, state.cgDisplayStream == nil else { return nil }
+            let result = displayStream.start()
+            if result == .success { state.cgDisplayStream = displayStream }
+            return result
+        }
+        guard let startResult else {
+            stateLock.withLock { $0.fallbackActive = false }
+            return
+        }
         if startResult == .success {
-            sessionLock.withLock { $0.cgDisplayStream = displayStream }
             debugLog("CGDisplayStream fallback started successfully")
             onCaptureMethodChanged?("CGDisplayStream (fallback)")
         } else {
@@ -1596,6 +1655,9 @@ class ScreenCapture {
     // MARK: - Settings update
 
     func updateEncoderSettings(bitrateMbps: Int, quality: String, gamingBoost: Bool) {
+        currentBitrateMbps = bitrateMbps
+        currentQuality = quality
+        currentGamingBoost = gamingBoost
         encoder?.updateSettings(bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost)
     }
 
@@ -1621,7 +1683,11 @@ class ScreenCapture {
         codec = newCodec
         clientDecodeLimit = clientLimit
 
-        guard encoder != nil else { return }  // not streaming yet; startStreaming will pick both up
+        // A no-client pause can keep an encoder from the previous client.
+        // During standby the next resume rebuilds with the latest codec and limit.
+        guard sessionLock.withLock({ $0.isStreaming && !$0.standby && (!$0.idlePaused || $0.encoder != nil) }) else {
+            return
+        }
 
         let sizeAfter = encodeSize(for: newCodec)
         guard codecChanged || sizeBefore != sizeAfter else { return }
@@ -1630,19 +1696,42 @@ class ScreenCapture {
             debugLog("Encode size \(sizeBefore.width)x\(sizeBefore.height) -> \(sizeAfter.width)x\(sizeAfter.height) (client decoder limit: \(limitDesc))")
         }
         rebuildEncoder()
+        restartStream(reason: "codec/limit changed")
     }
 
     private func rebuildEncoder() {
-        let (width, height) = encodeSize(for: codec)
-        let server = currentServer
-        let newEncoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost, frameRate: currentFrameRate, maxBitrateMbps: currentBitrateCapMbps, wireless: pipelineFlags.wireless)
-        newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
-            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
-        }
-        newEncoder.requestKeyframe()
-        encoder = newEncoder
+        guard let revision = sessionLock.withLock({ state -> UInt64? in
+            guard state.isStreaming, !state.standby else { return nil }
+            state.encoderRevision &+= 1
+            return state.encoderRevision
+        }) else { return }
 
-        restartStream(reason: "codec/limit changed")
+        let selectedCodec = codec
+        let (width, height) = encodeSize(for: selectedCodec)
+        if HDRConverter.enabled { HDRConverter.ensureSetup(width: width, height: height) }
+        let candidate = VideoEncoder(
+            width: width, height: height, codec: selectedCodec, bitrateMbps: currentBitrateMbps,
+            quality: currentQuality, gamingBoost: currentGamingBoost,
+            frameRate: currentFrameRate, maxBitrateMbps: currentBitrateCapMbps,
+            wireless: pipelineFlags.wireless
+        )
+        candidate.onEncodedFrame = { [weak self, weak server = currentServer, weak candidate] data, timestamp, isKeyframe in
+            guard let self, let candidate, let server else { return }
+            self.sessionLock.withLock { state in
+                // The check and the enqueue share the same fence, so a
+                // callback from before standby can't enter the resumed socket.
+                guard !state.standby, state.isStreaming, state.encoder === candidate else { return }
+                server.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
+            }
+        }
+        candidate.requestKeyframe()
+        let retired = sessionLock.withLock { state -> VideoEncoder? in
+            guard state.isStreaming, !state.standby, state.encoderRevision == revision else { return nil }
+            let retired = state.encoder
+            state.encoder = candidate
+            return retired
+        }
+        retired?.onEncodedFrame = nil
     }
 
     // MARK: - Stop streaming
@@ -1655,6 +1744,8 @@ class ScreenCapture {
             state.restartPendingReason = nil
             state.generation &+= 1
             state.idlePaused = false
+            state.standby = false
+            state.encoderRevision &+= 1
             state.idleGeneration &+= 1
             return state.generation
         }
@@ -1709,8 +1800,13 @@ class ScreenCapture {
             guard self.isStoppedGeneration(stoppedGeneration) else { return }
             self.clearStream(forGeneration: stoppedGeneration)
 
-            self.encoder?.onEncodedFrame = nil
-            self.encoder = nil
+            let retired = self.sessionLock.withLock { state -> VideoEncoder? in
+                guard state.generation == stoppedGeneration, !state.isStreaming else { return nil }
+                let encoder = state.encoder
+                state.encoder = nil
+                return encoder
+            }
+            retired?.onEncodedFrame = nil
             self.encodeQueue = nil
             self.currentServer = nil
             self.stateLock.withLock { $0.lastPixelBuffer = nil }

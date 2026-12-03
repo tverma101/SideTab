@@ -100,6 +100,17 @@ enum StatusDetector {
         return usbDeviceStatus(from: result.output)
     }
 
+
+    /// Physical USB serials from one bounded adb probe. nil means the probe is
+    /// inconclusive (adb missing, failed, timed out, or wireless mode), not
+    /// that the cable is absent.
+    static func physicalUSBSerialsProbe() -> [String]? {
+        guard !wirelessModeActive, let adbPath = adbExecutablePath() else { return nil }
+        guard let result = ADBCommandRunner.run(adbPath, arguments: ["devices", "-l"]),
+              result.succeeded else { return nil }
+        return usbSerials(from: result.output)
+    }
+
     static func usbDeviceStatus(from output: String) -> ADBUSBDeviceStatus {
         let rows = usbRows(from: output)
         if let ready = rows.first(where: { $0.state == "device" }) {

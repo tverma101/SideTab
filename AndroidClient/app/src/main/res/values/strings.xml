@@ -7,12 +7,15 @@
     <string name="metric_bitrate_mbps">%1$.1f Mbps</string>
     <string name="stream_resolution">%1$dx%2$d</string>
     <string name="connecting_status">Connecting…</string>
+    <string name="connection_error_title">Connection problem</string>
+    <string name="connection_error_ok">OK</string>
+    <string name="connection_failed_status">Connection failed</string>
     <string name="usb_host_invalid">Enter a valid host name or IP address.</string>
     <string name="usb_port_invalid">Enter a video port number from 1 to 65534.</string>
-    <string name="usb_fail_mac_server_not_running">Mac server is not running.\n\nPlease start the Mac app first, then tap Connect.</string>
-    <string name="usb_fail_cannot_reach_mac">Cannot reach Mac over USB.\n\nKeep the cable plugged in — the Mac app re-establishes the USB bridge automatically within a few seconds — then tap Connect again.</string>
-    <string name="usb_fail_timed_out">Connection timed out.\n\nCheck if the Mac firewall is blocking port %1$d, then tap Connect again.</string>
-    <string name="usb_fail_generic">Connection failed: %1$s\n\nMake sure the Mac app is running and the cable is plugged in, then tap Connect. If USB debugging crashed on the Mac, use Repair USB Bridge in the Mac app.</string>
+    <string name="usb_fail_bridge_not_ready">SideTab on the Mac did not accept the USB connection.\n\nOn the Mac, select USB mode and start streaming. Wait for ADB reverse to show OK, then tap Connect. If the Mac reports an ADB problem, choose Repair USB Bridge.</string>
+    <string name="usb_fail_bridge_unreachable">The tablet could not reach SideTab through USB.\n\nKeep the cable connected and USB debugging enabled. On the Mac, select USB mode, start streaming, and wait for ADB reverse to show OK. Tap Connect again when the bridge is ready.</string>
+    <string name="usb_fail_timed_out">SideTab did not respond through the USB bridge.\n\nOn the Mac, confirm USB mode is selected and streaming is started. Wait for ADB reverse to show OK, then tap Connect again. If ADB is not responding, use Repair USB Bridge.</string>
+    <string name="usb_fail_generic">SideTab could not start a USB connection.\n\nOn the Mac, select USB mode and start streaming. Keep the tablet connected with USB debugging enabled; the Mac sets up ADB reverse automatically. Use Repair USB Bridge if the Mac reports an ADB issue.</string>
     <string name="vsr_cfl_fallback">cfl fallback</string>
     <string name="vsr_fallback">fallback</string>
     <string name="vsr_not_available">n/a</string>
@@ -23,16 +26,15 @@
     <string name="wireless_repair_token_title">⚠ Re-pair required</string>
     <string name="wireless_repair_token_cached">%1$s reset its pairing token (for example, Reset Token was used or the Mac was reinstalled). Scan the new QR to pair again.</string>
     <string name="wireless_repair_token">The Mac reset its pairing token. Scan the new QR to pair again.</string>
-    <string name="wireless_repair_protocol_title">⚠ Connection error</string>
-    <string name="wireless_repair_protocol_cached">Could not complete the secure handshake with %1$s. Tap Reconnect to try again, or scan a fresh QR only if the Mac was reset.</string>
-    <string name="wireless_repair_protocol">Could not complete the secure handshake with the Mac. Scan the QR to pair.</string>
+    <string name="wireless_repair_protocol_title">⚠ Secure connection failed</string>
+    <string name="wireless_repair_protocol_cached">Could not complete the secure connection with %1$s. Confirm Wireless mode is selected on both devices and both apps are current. Tap Reconnect; scan a new QR only if the Mac pairing token was reset.</string>
+    <string name="wireless_repair_protocol">Could not complete the secure connection. Confirm Wireless mode is selected on the Mac and tablet, then scan the QR shown in SideTab.</string>
     <string name="wireless_repair_network_title">⚠ Could not reach Mac</string>
-    <string name="wireless_repair_network_cached">No response from %1$s at %2$s:%3$d.\n\nSideScreen also searched the local network for the paired Mac but could not resolve a working endpoint. Make sure the Mac app is running on the same WiFi, then tap Reconnect. Scan QR only if you need to pair again.</string>
-    <string name="wireless_repair_network">No response from your Mac. Make sure both devices are on the same WiFi and the Mac app is running, then scan the QR to pair.</string>
+    <string name="wireless_repair_network_cached">No response from %1$s at %2$s.\n\nOn the Mac, select Wireless mode and start streaming. Keep both devices on the same Wi-Fi network, and allow SideTab Local Network access on the Mac. Tap Reconnect. Scan a new QR only if the Mac pairing token was reset.</string>
+    <string name="wireless_repair_network">No response from your Mac. Select Wireless mode on both devices, start streaming on the Mac, and keep both on the same Wi-Fi network. Then scan the QR shown in SideTab.</string>
     <string name="wireless_finding_mac">Finding %1$s…</string>
     <string name="wireless_checking_network">Checking the local network</string>
     <string name="wireless_reconnecting_mac">Reconnecting to %1$s</string>
-    <string name="wireless_endpoint">%1$s:%2$d</string>
 
     <string name="ui_0_031">0.031</string>
     <string name="ui_0_80">0.80</string>
@@ -68,7 +70,12 @@
     <string name="ui_edge_threshold_sgsr1" tools:ignore="Typos">Edge Threshold (SGSR1)</string>
     <string name="ui_em_dash">—</string>
     <string name="ui_forget_this_mac">Forget this Mac</string>
+    <string name="ui_link">LINK</string>
     <string name="ui_fps">FPS</string>
+    <string name="link_state_live">LIVE</string>
+    <string name="link_state_reconnecting">RETRY %1$d/%2$d</string>
+    <string name="reconnect_wireless_progress">Connection lost — reconnecting (attempt %1$d of %2$d)…</string>
+    <string name="reconnect_usb_progress">Connection lost — reconnecting to the Mac (attempt %1$d of %2$d)…</string>
     <string name="ui_fps_bitrate_resolution">FPS, bitrate, resolution</string>
     <string name="ui_gpu_postprocess_sgsr1_cas" tools:ignore="Typos">GPU postprocess (SGSR1 / CAS)</string>
     <string name="ui_hide_settings_icon">Hide Settings Icon</string>
@@ -85,6 +92,7 @@
     <string name="ui_mac_server_not_responding">Mac server not responding</string>
     <string name="ui_not_ready_to_connect">Check the connection checklist</string>
     <string name="ui_mode">Mode</string>
+    <string name="ui_mode_match_hint">Select the same mode in SideTab on your Mac. This choice is saved on the tablet.</string>
     <string name="ui_off">off</string>
     <string name="ui_open_settings">Open Settings</string>
     <string name="ui_open_side_screen_on_your_mac_switch_to_the_wireless_tab_scan_the_qr_shown">Open SideTab on your Mac → switch to the Wireless tab → scan the QR shown</string>
@@ -113,4 +121,5 @@
     <string name="ui_video_super_resolution">Video Super Resolution</string>
     <string name="ui_wireless">Wireless</string>
     <string name="ui_you_blocked_the_permission_open_settings_apps_side_screen_permissions_to_allow">You blocked the permission. Open Settings → Apps → SideTab → Permissions to allow.</string>
+    <string name="host_idle_message">SideTab is in standby. Choose Resume Display on your Mac.</string>
 </resources>

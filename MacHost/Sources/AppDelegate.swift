@@ -45,11 +45,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var brightnessMonitor: BrightnessMonitor?
     var nativeBrightness: NativeBrightnessController?
     var idleSleepMonitor: IdleSleepMonitor?
+    @MainActor private lazy var standbyHotCorner = StandbyHotCorner { [weak self] in
+        self?.toggleStandby()
+    }
+    @MainActor private lazy var hostIdleMonitor = HostIdleMonitor()
+    /// Manual standby and automatic Mac-lock standby share the same wire and
+    /// capture pause mechanism, but only the manual bit may survive unlock.
+    private var manualStandbyActive = false
+    private var hostIdleStandby = false
+    /// Cancels a pending no-client shutdown when a client reconnects or the
+    /// current server generation is torn down.
+    private var disconnectShutdownGeneration: UInt64 = 0
     var settings = DisplaySettings()
     var runtime = DisplayRuntimeState()
     var performance = DisplayPerformanceState()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
+    /// The status item's menu, kept for the open/close diagnostics.
+    private var statusMenu: NSMenu?
     let pairedDeviceStore = PairedDeviceStore()
     /// Name of the wireless device currently streaming (nil when no wireless client is active).
     /// Used to snapshot the disconnect time and identify the live paired-device row.
@@ -68,6 +81,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// repair while the first one is still retrying.
     private var adbReverseRepairInFlight = false
     private var adbReverseRepairStartedAt: Date?
+    /// Physical-cable monitoring for the adb-reverse half-open case. The
+    /// stream socket terminates at the local adb proxy, so its peer can remain
+    /// apparently alive after the cable disappears. Presence is debounced and
+    /// bound to the reverse target serial whenever that serial is known.
+    private var activeUSBSerial: String?
+    private var usbPresencePolicy = USBPhysicalPresencePolicy()
+    private var lastUSBPresenceProbeNs: UInt64 = 0
     /// The manual USB bridge repair has the same latch discipline: a user
     /// click must not queue a second kill-server while one is still running,
     /// but a wedged repair must also not disable the button forever.
@@ -86,10 +106,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var serverEventGate = ServerEventGate()
     /// Display transform published for StreamingServer's network queue.
     private let displayTransformStore = DisplayTransformStore()
+    private let diagnosticLaunch = ProcessInfo.processInfo.arguments.contains("--diagnostic")
     private var isStartingServer: Bool { startGeneration.hasInFlightStart }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("✅ App launched")
+
+        hostIdleMonitor.start { [weak self] idle in
+            self?.applyHostIdle(idle)
+        }
 
         nativeBrightness = NativeBrightnessController()
         nativeBrightness?.onBrightness = { [weak self] level in
@@ -125,7 +150,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("🚀 Launch at Login is enabled - starting silently in background")
             // Do not show settings window automatically.
             // applicationShouldHandleReopen will show it if the user manually launched the app.
-        } else {
+        } else if !diagnosticLaunch {
             showSettings()
         }
 
@@ -140,11 +165,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // (the experiment runner depends on deterministic startup).
                 if UserDefaults.standard.bool(forKey: "SideScreen_forceStart") {
                     debugLog("FORCE-START active — bypassing permission checks entirely")
-                    await self.startServer()
+                    await self.startServer(presentsErrors: !self.diagnosticLaunch)
                 } else {
                     await self.checkPermissions()
                     if self.runtime.hasScreenRecordingPermission {
-                        await self.startServer()
+                        await self.startServer(presentsErrors: !self.diagnosticLaunch)
                     } else {
                         debugLog("Auto-start skipped: Screen Recording permission not granted")
                     }
@@ -154,7 +179,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
+        if !flag && !diagnosticLaunch {
             showSettings()
         }
         return true
@@ -162,6 +187,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func refreshStatusIndicators() {
+        guard !runtime.isInStandby else { return }
+        if runtime.clientConnected { refreshStandbyCorner() }
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
 
@@ -170,14 +197,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // two-second cadence. Skip completed live sessions entirely; the
         // disconnect callback re-enables the background probe on the next tick.
         if !settingsVisible {
-            if runtime.clientConnected { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            if lastBackgroundStatusRefreshNs > 0,
-               now >= lastBackgroundStatusRefreshNs,
-               now - lastBackgroundStatusRefreshNs < 10_000_000_000 {
-                return
+            if runtime.clientConnected {
+                // A hidden live session still needs a low-frequency physical
+                // cable probe; skipping all probes is what allowed an unplugged
+                // adb-reverse session to look alive indefinitely.
+                if lastUSBPresenceProbeNs > 0,
+                   now >= lastUSBPresenceProbeNs,
+                   now - lastUSBPresenceProbeNs < 5_000_000_000 {
+                    return
+                }
+            } else {
+                if lastBackgroundStatusRefreshNs > 0,
+                   now >= lastBackgroundStatusRefreshNs,
+                   now - lastBackgroundStatusRefreshNs < 10_000_000_000 {
+                    return
+                }
+                lastBackgroundStatusRefreshNs = now
             }
-            lastBackgroundStatusRefreshNs = now
         }
 
         // Keep the inline permission state current after the user returns from
@@ -205,16 +242,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Once the loopback stream is live, it is already proof that the
-        // selected USB reverse mapping works. Do not keep spawning adb while
-        // the latency-sensitive capture/send path is active. If the cable or
-        // reverse socket actually disappears, the Network.framework terminal
-        // callback clears clientConnected and the next tick resumes repair.
+        // The loopback stream proves only that the local adb-reverse endpoint
+        // exists, not that the physical cable is still attached. Probe physical
+        // USB presence at a low cadence even while connected; adb probe failures
+        // are inconclusive and never tear down the stream by themselves.
         if runtime.isRunning && runtime.clientConnected {
             runtime.adbInstalled = true
             runtime.usbDeviceConnected = true
-            runtime.usbDeviceStatus = .connected(serial: nil)
+            runtime.usbDeviceStatus = .connected(serial: activeUSBSerial)
             runtime.adbReverseConfigured = true
+
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard lastUSBPresenceProbeNs == 0 || now - lastUSBPresenceProbeNs >= 5_000_000_000 else { return }
+            if statusRefreshInFlight,
+               !BackgroundProbeWatchdog.isStale(startedAt: statusRefreshStartedAt, now: Date()) {
+                return
+            }
+            if statusRefreshInFlight {
+                debugLog("⏱️ USB presence watchdog fired — the previous adb probe never returned")
+            }
+            statusRefreshInFlight = true
+            statusRefreshStartedAt = Date()
+            lastUSBPresenceProbeNs = now
+            Task.detached { [weak self] in
+                let serials = StatusDetector.physicalUSBSerialsProbe()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.statusRefreshInFlight = false
+                    self.statusRefreshStartedAt = nil
+                    guard self.settings.connectionMode == .usb else { return }
+                    self.handleUSBPhysicalPresenceProbe(serials)
+                }
+            }
             return
         }
 
@@ -276,6 +335,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    @MainActor
+    private func handleUSBPhysicalPresenceProbe(_ readySerials: [String]?) {
+        guard runtime.isRunning, runtime.clientConnected, settings.connectionMode == .usb else {
+            usbPresencePolicy.reset()
+            return
+        }
+        let sample = USBPhysicalPresencePolicy.sample(
+            readySerials: readySerials,
+            boundSerial: activeUSBSerial
+        )
+        guard usbPresencePolicy.observe(sample) else { return }
+        usbPresencePolicy.reset()
+        debugLog("USB cable absence confirmed — pausing capture and closing the client session")
+        // Do not wait for the normal no-client idle grace: capture/encode are
+        // the power-intensive work the user asked to stop. The listener and
+        // virtual display remain only for the bounded reconnect grace.
+        screenCapture?.pauseForIdle()
+        streamingServer?.disconnectClientForTransportLoss()
     }
 
     @MainActor
@@ -401,6 +480,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func setupSettingsObservers() {
+        settings.$standbyCorner
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshStandbyCorner() }
+            }
+            .store(in: &cancellables)
+
         // Observer cho gaming boost changes
         settings.$gamingBoost
             .dropFirst() // Skip initial value
@@ -478,10 +566,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Items are rebuilt on every open (menuNeedsUpdate) so the menu always
         // reflects live server/connection state.
+        //
+        // Standard system presentation, like every other menu-bar app. The
+        // app runs as an accessory (main.swift), so a click opens the menu
+        // under the icon without activating SideTab or switching Spaces.
+        // Custom routes (activate + NSMenu.popUp) were tried on macOS 27 and
+        // either switched to an empty Space or had the menu cancelled.
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem?.menu = menu
+        statusMenu = menu
 
         // Dim the menu bar icon while the server is stopped — at-a-glance
         // state without opening the menu.
@@ -500,6 +595,90 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             Task { [weak self] in
                 await self?.startServer()
+            }
+        }
+    }
+
+    @MainActor
+    private var canEnterStandby: Bool {
+        runtime.isRunning && runtime.clientConnected && streamingServer?.canEnterStandby == true
+    }
+
+    @MainActor
+    private func refreshStandbyCorner() {
+        let corner = runtime.isInStandby || canEnterStandby ? settings.standbyCorner : .off
+        standbyHotCorner.configure(corner, excluding: corner == .off ? nil : virtualDisplayManager?.displayID)
+    }
+
+    @MainActor
+    private func syncStandbyState() {
+        let entering = manualStandbyActive || hostIdleStandby
+        guard entering != runtime.isInStandby else {
+            refreshStandbyCorner()
+            return
+        }
+        guard let server = streamingServer,
+              server.setStandby(entering, disconnectUnsupported: hostIdleStandby) else {
+            return
+        }
+        runtime.isInStandby = entering
+        standbyHotCorner.cancelCurrentVisit()
+        screenCapture?.setStandby(entering, resumeCapture: runtime.clientConnected)
+        if entering {
+            brightnessMonitor?.stop()
+            idleSleepMonitor?.stop()
+            releaseStylusIfNeeded()
+            if gestureState == .dragging { injectMouseUp(at: touchLastPosition) }
+            cancelLongPressTimer()
+            stopMomentumScroll()
+            gestureState = .idle
+            performance.currentFPS = 0
+            performance.currentBitrate = 0
+        } else {
+            brightnessMonitor?.start()
+            idleSleepMonitor?.start()
+            refreshStatusIndicators()
+        }
+        refreshStandbyCorner()
+    }
+
+    @MainActor
+    private func applyHostIdle(_ idle: Bool) {
+        guard idle != hostIdleStandby else { return }
+        hostIdleStandby = idle
+        syncStandbyState()
+        debugLog(idle ? "Host locked or sleeping — video paused" : "Host active — lock idle cleared")
+    }
+
+    @MainActor
+    @objc private func toggleStandby() {
+        if !manualStandbyActive {
+            guard canEnterStandby else { return }
+            manualStandbyActive = true
+        } else {
+            manualStandbyActive = false
+        }
+        syncStandbyState()
+    }
+
+    @MainActor
+    private func cancelPendingDisconnectShutdown() {
+        disconnectShutdownGeneration &+= 1
+    }
+
+    @MainActor
+    private func scheduleDisconnectShutdown() {
+        disconnectShutdownGeneration &+= 1
+        let generation = disconnectShutdownGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: SessionLifetimePolicy.defaultDisconnectGrace)
+            await MainActor.run { [weak self] in
+                guard let self,
+                      generation == self.disconnectShutdownGeneration,
+                      self.runtime.isRunning,
+                      !self.runtime.clientConnected else { return }
+                print("🔌 Tablet disconnected — stopping stream after the reconnect grace")
+                self.stopServer()
             }
         }
     }
@@ -671,6 +850,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             print("📱 Found ADB at: \(finalAdbPath)")
             print("📱 Targeting USB device: \(serial)")
+            await MainActor.run { [weak self] in
+                self?.activeUSBSerial = serial
+                self?.usbPresencePolicy.reset()
+            }
 
             // Configure both bulk video and the dedicated control channel.
             // Retry each mapping up to 3 times so USB cannot be left in a
@@ -713,7 +896,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// blocking `createDisplay` retry loop can take ~55 s — so every shared
     /// property is published through MainActor.run and guarded by
     /// `startGeneration` against the main-actor `stopServer()`.
-    func startServer() async {
+    func startServer(presentsErrors: Bool = true) async {
         guard let token = await beginStart() else {
             debugLog("startServer() ignored — already starting or already running")
             return
@@ -727,8 +910,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard hasScreenCapture else {
             debugLog("❌ startServer aborted: Missing Screen Recording permission")
             startGeneration.finish(token)
-            await MainActor.run {
-                showSettings()
+            if presentsErrors {
+                await MainActor.run { showSettings() }
             }
             return
         }
@@ -843,7 +1026,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
             attempt.streamingServer = server
             server.touchEnabled = await MainActor.run { self.settings.touchEnabled }
-            if settings.connectionMode == .wireless {
+            if sessionMode == .wireless {
                 server.expectedAuthToken = WirelessAuth.loadOrCreate()
                 server.onWirelessClientPaired = { [weak self, weak server] deviceName in
                     // Identity is read on the server's own queue, while the
@@ -914,6 +1097,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // capability negotiation completes.
                     self.nativeBrightness?.pushCurrent()
                     self.runtime.clientConnected = true
+                    self.cancelPendingDisconnectShutdown()
+                    self.syncStandbyState()
+                    self.refreshStandbyCorner()
                 }
             }
             // Runs synchronously on the server's network queue BEFORE the
@@ -941,6 +1127,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // the button logically down until the user clicked again.
                     self.releaseStylusIfNeeded()
                     self.runtime.clientConnected = false
+                    self.refreshStandbyCorner()
+                    self.scheduleDisconnectShutdown()
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
                 }
@@ -972,7 +1160,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // flag. If the user stopped the server in the meantime,
                     // tearDown is unnecessary and would only destroy a display
                     // a newer start has already published.
-                    guard self.runtime.isRunning else { return }
+                    guard self.runtime.isRunning, !self.runtime.isInStandby else { return }
                     print("⏱️ No tablet activity for 5 minutes — stopping stream")
                     self.stopServer()
                 }
@@ -992,6 +1180,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
+                    guard !self.runtime.isInStandby else { return }
                     self.performance.currentFPS = fps
                     self.performance.currentBitrate = mbps
                 }
@@ -1052,7 +1241,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            server.start(wireless: sessionMode == .wireless)
             capture.startStreaming(
                 to: server,
                 bitrateMbps: settings.effectiveBitrate,
@@ -1063,6 +1251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 frameRateCap: sessionMode == .wireless ? WirelessFreshnessPolicy.targetFrameRate : nil,
                 connectionMode: sessionMode
             )
+            server.start(wireless: sessionMode == .wireless)
 
             // Commit in one main-actor step: a stop that landed while the
             // session was being wired is detected here instead of publishing
@@ -1070,6 +1259,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let committed = await MainActor.run { () -> Bool in
                 guard self.startGeneration.isCurrent(token) else { return false }
                 runtime.isRunning = true
+                self.hostIdleStandby = self.hostIdleMonitor.isIdle
+                self.syncStandbyState()
+                refreshStandbyCorner()
                 // Release the latch in the same step that publishes isRunning.
                 // An unstructured reset task is enqueued after the caller's
                 // continuation, and a connection-mode change landing in that
@@ -1100,9 +1292,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.startGeneration.finish(token)
 
                 if permissionDenied {
+                    runtime.hasScreenRecordingPermission = false
+                }
+                guard presentsErrors else {
+                    debugLog("Auto-start failed: \(errorDescription)")
+                    return
+                }
+                if permissionDenied {
                     // TCC denial belongs in the existing inline permission card.
                     // Do not stack a blocking app alert over macOS's own prompt.
-                    runtime.hasScreenRecordingPermission = false
                     showSettings()
                 } else {
                     let alert = NSAlert()
@@ -1164,10 +1362,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if virtualDisplayManager === attempt.virtualDisplayManager { virtualDisplayManager = nil }
 
         guard clearingSettings else { return }
+        cancelPendingDisconnectShutdown()
+        activeUSBSerial = nil
+        usbPresencePolicy.reset()
+        manualStandbyActive = false
         releaseStylusIfNeeded()
         runtime.isRunning = false
+        runtime.isInStandby = false
         runtime.displayCreated = false
         runtime.clientConnected = false
+        refreshStandbyCorner()
         performance.currentFPS = 0
         performance.currentBitrate = 0
         persistWirelessDeviceDisconnect()
@@ -1754,6 +1958,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { hostIdleMonitor.stop() }
         // Stop momentum scrolling
         stopMomentumScroll()
 
@@ -1778,13 +1983,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Menu bar quick actions
 
 extension AppDelegate: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        debugLog("Status menu opened (active=\(NSApp.isActive))")
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        let event = NSApp.currentEvent
+        debugLog(
+            "Status menu closing: event=\(event.map { "\($0.type.rawValue)/\($0.subtype.rawValue)" } ?? "none") " +
+                "mouse=\(NSEvent.mouseLocation) active=\(NSApp.isActive) " +
+                "front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none")"
+        )
+    }
+
+    @MainActor
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
         // Live status line (not clickable)
         let statusTitle: String
         if runtime.isRunning {
-            if runtime.clientConnected {
+            if runtime.isInStandby {
+                statusTitle = "🟡 Display in Standby"
+            } else if runtime.clientConnected {
                 let device = runtime.currentWirelessDevice ?? "tablet"
                 statusTitle = "🟢 Connected — \(device)"
             } else {
@@ -1811,6 +2034,18 @@ extension AppDelegate: NSMenuDelegate {
         // window. startServer() already handles the not-granted case.
         toggle.isEnabled = true
         menu.addItem(toggle)
+
+        if runtime.clientConnected || runtime.isInStandby {
+            let standby = NSMenuItem(
+                title: runtime.isInStandby ? "Resume Display" : "Put Display in Standby",
+                action: #selector(toggleStandby),
+                keyEquivalent: ""
+            )
+            standby.target = self
+            standby.isEnabled = runtime.isInStandby || canEnterStandby
+            if !standby.isEnabled { standby.toolTip = "Update SideTab on the tablet to use standby." }
+            menu.addItem(standby)
+        }
 
         // Connection mode (switching while running restarts the server, same
         // as changing it in the settings window)
