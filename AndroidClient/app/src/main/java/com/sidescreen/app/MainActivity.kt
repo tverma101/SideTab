@@ -461,6 +461,16 @@ class MainActivity : AppCompatActivity() {
         powerSaveMode = powerManager.isPowerSaveMode
         applyPowerPolicy()
 
+        // Screen-off is terminal for automatic wired recovery. Otherwise a
+        // resume timer can fire in the dark, consume budget, and leave no job
+        // pending when the user turns the screen back on.
+        if (!powerManager.isInteractive && usbReconnectJob != null) {
+            usbReconnectJob?.cancel()
+            usbReconnectJob = null
+            usbReconnectPolicy.onSessionEnded()
+            lastUsbSession?.everConnected = false
+        }
+
         if (!isConnected || hostIdle) return
         if (!powerManager.isInteractive) {
             // A screen-off broadcast does not always stop a fullscreen
@@ -2042,24 +2052,25 @@ class MainActivity : AppCompatActivity() {
         // are touched, never the UI.
         noteWifiActivity()
 
-        var decoderReady = false
+        var decoder: VideoDecoder? = null
         var shouldRequestKeyframe = false
         val current = connectionGenerationFence.runIfCurrent(
             generation,
             predicate = { streamClient === client },
         ) {
-            val decoder = videoDecoder?.takeIf { it.isReady }
-            if (decoder != null) {
-                // Keep retirement from releasing this decoder between the
-                // ownership check and its non-blocking frame handoff.
-                decoder.decode(frameData, frameSize, timestamp, isKeyframe)
-                decoderReady = true
-            } else {
-                shouldRequestKeyframe = displayWidth > 0 && displayHeight > 0
-            }
+            decoder = videoDecoder?.takeIf { it.isReady }
+            shouldRequestKeyframe = decoder == null && displayWidth > 0 && displayHeight > 0
         }
         if (!current) return
-        if (!decoderReady) {
+        val readyDecoder = decoder
+        if (readyDecoder != null) {
+            // MediaCodec input-slot waits can last tens of milliseconds. They
+            // must not hold the global connection fence: disconnect and
+            // replacement-connect paths need that monitor on the UI thread.
+            // VideoDecoder generations/isRunning make a concurrent release
+            // inert for this handoff.
+            readyDecoder.decode(frameData, frameSize, timestamp, isKeyframe)
+        } else {
             if (shouldRequestKeyframe) client.requestKeyframe(reason = "decoder not ready")
             mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
         }
@@ -2328,7 +2339,6 @@ class MainActivity : AppCompatActivity() {
                 // the whole recovery budget in the first seconds of the outage.
                 val graceMs = usbReconnectPolicy.nextDelayMs()
                 delay(graceMs)
-                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
                 val stillEligible =
                     dropBelongsToCurrentSession &&
                         activeConnectionGeneration == expectedGeneration &&
@@ -2337,6 +2347,7 @@ class MainActivity : AppCompatActivity() {
                         prefs.connectionMode == ConnectionMode.USB &&
                         streamClient == null
                 if (!stillEligible) return@launch
+                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
                 mainDiag(
                     "USB session resume attempt ${usbReconnectPolicy.attemptCount} " +
                         "(grace ${graceMs}ms)",
@@ -3055,9 +3066,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scheduleWifiIdleTicker() {
-        if (wifiIdleTickerRunning) return
-        wifiIdleTickerRunning = true
-        wifiIdleHandler.postDelayed(wifiIdleTicker, WifiIdlePolicy.TICK_MS)
+        // Frames arrive on the socket thread. Marshal the check-and-set onto
+        // the main loop so two callers cannot both start a self-rescheduling
+        // ticker instance.
+        wifiIdleHandler.post {
+            if (wifiIdleTickerRunning) return@post
+            wifiIdleTickerRunning = true
+            wifiIdleHandler.postDelayed(wifiIdleTicker, WifiIdlePolicy.TICK_MS)
+        }
     }
 
     /**
