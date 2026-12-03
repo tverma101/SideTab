@@ -38,14 +38,14 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding)
     }
 
-    func testLowTcpHeadroomCreatesOnlyBoundedPause() {
+    func testLargeTcpBacklogCreatesOnlyBoundedPause() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 1_000_000_000
 
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 8 * 1024,
+            availableBytes: 129 * 1024,
             frameBytes: 64 * 1024,
             nowNs: now
         )
@@ -54,7 +54,7 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding(at: now + 20_000_000))
     }
 
-    func testZeroTcpHeadroomSampleDoesNotSelfThrottleHealthyRoute() {
+    func testEmptyTcpQueueDoesNotSelfThrottleHealthyRoute() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 1_500_000_000
@@ -69,14 +69,27 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding(at: now + 1))
     }
 
-    func testHealthyTcpHeadroomReleasesOlderBufferPauseImmediately() {
+    func testSmallQueuedFrameDoesNotTriggerPause() {
+        let generation = WirelessTransportPressure.reset(wireless: true)
+        WirelessTransportPressure.setReady(generation: generation)
+        let now: UInt64 = 1_750_000_000
+        WirelessTransportPressure.observeSendBuffer(
+            generation: generation,
+            availableBytes: 16 * 1024,
+            frameBytes: 8 * 1024,
+            nowNs: now
+        )
+        XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding(at: now + 1))
+    }
+
+    func testDrainingTcpQueueReleasesOlderBufferPauseImmediately() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 2_000_000_000
 
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 4 * 1024,
+            availableBytes: 128 * 1024,
             frameBytes: 48 * 1024,
             nowNs: now
         )
@@ -84,7 +97,7 @@ final class WirelessTransportPressureTests: XCTestCase {
 
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 256 * 1024,
+            availableBytes: 48 * 1024,
             frameBytes: 48 * 1024,
             nowNs: now + 2
         )

@@ -678,12 +678,13 @@ class ScreenCapture {
         displayFPS: Int,
         connectionMode: ConnectionMode
     ) -> CMTime {
-        // A minimum equal to the wired display period can suppress a changed
-        // frame when it arrives slightly early. Give ScreenCaptureKit headroom
-        // at native cadence. The display still bounds motion and the dirty-rect
-        // gate still suppresses unchanged frames before encoding.
-        let matchesWiredDisplay = connectionMode == .usb && targetFPS == displayFPS
-        let samplingFPS = matchesWiredDisplay ? targetFPS * 2 : targetFPS
+        // A minimum equal to the display period can suppress a changed frame
+        // when it arrives slightly early. Give ScreenCaptureKit headroom at
+        // native cadence and on wireless, whose 60 Hz target otherwise aliases
+        // against the display clock. The display still bounds motion and the
+        // dirty-rect gate still suppresses unchanged frames before encoding.
+        let hasCaptureHeadroom = connectionMode == .wireless || targetFPS == displayFPS
+        let samplingFPS = hasCaptureHeadroom ? targetFPS * 2 : targetFPS
         return CMTime(value: 1, timescale: CMTimeScale(samplingFPS))
     }
 

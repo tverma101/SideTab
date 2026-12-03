@@ -96,6 +96,7 @@ final class FrameSendBudget {
         var accepting = true
         var frames = 0
         var bytes = 0
+        var progressNs: UInt64 = 0
     }
 
     private let state = OSAllocatedUnfairLock<State?>(initialState: nil)
@@ -106,24 +107,37 @@ final class FrameSendBudget {
         state.withLock { $0 = generation.map { State(generation: $0) } }
     }
 
-    func reserve(bytes: Int) -> Admission {
+    func reserve(bytes: Int, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Admission {
         state.withLock { value in
             guard let current = value, current.accepting else { return .inactive }
             guard current.frames < Self.maxFrames, bytes <= Self.maxBytes - current.bytes else {
                 value?.accepting = false
                 return .saturated(current.generation)
             }
+            if current.frames == 0 { value?.progressNs = nowNs }
             value?.frames += 1
             value?.bytes += bytes
             return .accepted(current.generation)
         }
     }
 
-    func complete(generation: UInt64, bytes: Int) {
+    func complete(generation: UInt64, bytes: Int, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         state.withLock {
             guard $0?.generation == generation else { return }
             $0?.frames -= 1
             $0?.bytes -= bytes
+            $0?.progressNs = nowNs
+        }
+    }
+
+    func isStalled(
+        generation: UInt64,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        state.withLock {
+            guard let current = $0, current.generation == generation, current.frames > 0,
+                  nowNs >= current.progressNs else { return false }
+            return nowNs - current.progressNs >= WirelessFreshnessPolicy.sendStallTimeoutNs
         }
     }
 
@@ -1267,6 +1281,22 @@ class StreamingServer {
         }
     }
 
+    /// End the active client when the host has positive physical-transport
+    /// evidence that the peer is gone. This intentionally uses the normal
+    /// disconnect path: Android sees a real socket close, runtime state is
+    /// fenced as usual, and the host's bounded no-client shutdown decides how
+    /// long the listening server and virtual display remain available for a
+    /// replug.
+    func disconnectClientForTransportLoss() {
+        networkQueue.async { [weak self] in
+            guard let self, !self.isStopped, self.connection != nil else { return }
+            debugLog("Physical USB absence confirmed — closing the client session")
+            let oldConnection = self.connection
+            self.markDisconnected()
+            oldConnection?.cancel()
+        }
+    }
+
     /// Records that the client sent us something. Called on every inbound byte
     /// on either socket — video or control, any message type — because a live
     /// control pinger is just as good proof of life as a video frame, and the
@@ -1320,6 +1350,17 @@ class StreamingServer {
         // A session with no stamped activity is not being judged, it is waiting
         // on its install. Ending it here would be a false positive.
         guard generation == currentGeneration, let lastInbound else { return }
+        if live, transportMode == .wireless, let connection {
+            frameQueue.async { [weak self, weak connection] in
+                guard let self, let connection, self.frameSendConnection === connection,
+                      self.frameTransportReady,
+                      self.frameSendBudget.isStalled(generation: self.frameSendGeneration) else { return }
+                self.frameTransportReady = false
+                self.frameSendBudget.reset()
+                debugLog("Wireless video send stalled — reconnecting the stream")
+                connection.cancel()
+            }
+        }
         let silence = .now - lastInbound
         guard SessionLifetimePolicy.shouldEndSession(
             sessionLive: live,

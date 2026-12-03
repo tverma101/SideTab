@@ -91,13 +91,22 @@ final class StandbyHotCorner {
     }
 
     private var pointerIsInside: Bool {
-        guard corner != .off,
-              let screen = NSScreen.screens.first(where: { screen in
-                  guard let excludedDisplay else { return true }
-                  let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-                  return id?.uint32Value != excludedDisplay
-              }) else { return false }
-        return corner.contains(NSEvent.mouseLocation, in: screen.frame)
+        guard corner != .off else { return false }
+        let point = NSEvent.mouseLocation
+        // Choose the display that actually contains the pointer, not merely
+        // the first non-tablet screen. Multi-display frames need not share the
+        // main display's origin, and a corner on another physical monitor is
+        // still a real hot corner.
+        for screen in NSScreen.screens {
+            if let excludedDisplay {
+                let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                if id?.uint32Value == excludedDisplay { continue }
+            }
+            if screen.frame.contains(point) {
+                return corner.contains(point, in: screen.frame)
+            }
+        }
+        return false
     }
 
     private func pointerMoved() {

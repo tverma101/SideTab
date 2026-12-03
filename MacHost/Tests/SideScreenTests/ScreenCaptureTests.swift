@@ -103,7 +103,7 @@ final class ScreenCaptureTests: XCTestCase {
         )
         XCTAssertEqual(
             ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless),
-            CMTime(value: 1, timescale: 60)
+            CMTime(value: 1, timescale: 120)
         )
     }
 

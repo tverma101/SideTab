@@ -26,6 +26,18 @@ internal class USBReconnectPolicy(
     fun spent(): Boolean = attempts >= maxAttempts
 
     /**
+     * Wait before the next attempt. While the Mac app is down, adb reverse can
+     * still accept the tablet-side connect and close it immediately, so a flat
+     * short retry spends the whole budget in the first few seconds of a host
+     * relaunch. Doubling the wait up to a cap spreads attempts across the
+     * recovery window.
+     */
+    fun nextDelayMs(): Long {
+        val shift = attempts.coerceAtMost(MAX_DELAY_SHIFT)
+        return (BASE_DELAY_MS shl shift).coerceAtMost(MAX_DELAY_MS)
+    }
+
+    /**
      * Eligibility is decided by the Activity: only a previously live,
      * foreground, interactive USB session qualifies. The policy owns only the
      * budget for that session.
@@ -92,7 +104,10 @@ internal class USBReconnectPolicy(
     }
 
     private companion object {
-        const val DEFAULT_MAX_ATTEMPTS = 4
+        const val DEFAULT_MAX_ATTEMPTS = 8
         const val DEFAULT_WINDOW_MS = 60_000L
+        const val BASE_DELAY_MS = 2_500L
+        const val MAX_DELAY_MS = 10_000L
+        const val MAX_DELAY_SHIFT = 2
     }
 }

@@ -81,6 +81,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// repair while the first one is still retrying.
     private var adbReverseRepairInFlight = false
     private var adbReverseRepairStartedAt: Date?
+    /// Physical-cable monitoring for the adb-reverse half-open case. The
+    /// stream socket terminates at the local adb proxy, so its peer can remain
+    /// apparently alive after the cable disappears. Presence is debounced and
+    /// bound to the reverse target serial whenever that serial is known.
+    private var activeUSBSerial: String?
+    private var usbPresencePolicy = USBPhysicalPresencePolicy()
+    private var lastUSBPresenceProbeNs: UInt64 = 0
     /// The manual USB bridge repair has the same latch discipline: a user
     /// click must not queue a second kill-server while one is still running,
     /// but a wedged repair must also not disable the button forever.
@@ -190,14 +197,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // two-second cadence. Skip completed live sessions entirely; the
         // disconnect callback re-enables the background probe on the next tick.
         if !settingsVisible {
-            if runtime.clientConnected { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            if lastBackgroundStatusRefreshNs > 0,
-               now >= lastBackgroundStatusRefreshNs,
-               now - lastBackgroundStatusRefreshNs < 10_000_000_000 {
-                return
+            if runtime.clientConnected {
+                // A hidden live session still needs a low-frequency physical
+                // cable probe; skipping all probes is what allowed an unplugged
+                // adb-reverse session to look alive indefinitely.
+                if lastUSBPresenceProbeNs > 0,
+                   now >= lastUSBPresenceProbeNs,
+                   now - lastUSBPresenceProbeNs < 5_000_000_000 {
+                    return
+                }
+            } else {
+                if lastBackgroundStatusRefreshNs > 0,
+                   now >= lastBackgroundStatusRefreshNs,
+                   now - lastBackgroundStatusRefreshNs < 10_000_000_000 {
+                    return
+                }
+                lastBackgroundStatusRefreshNs = now
             }
-            lastBackgroundStatusRefreshNs = now
         }
 
         // Keep the inline permission state current after the user returns from
@@ -225,16 +242,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Once the loopback stream is live, it is already proof that the
-        // selected USB reverse mapping works. Do not keep spawning adb while
-        // the latency-sensitive capture/send path is active. If the cable or
-        // reverse socket actually disappears, the Network.framework terminal
-        // callback clears clientConnected and the next tick resumes repair.
+        // The loopback stream proves only that the local adb-reverse endpoint
+        // exists, not that the physical cable is still attached. Probe physical
+        // USB presence at a low cadence even while connected; adb probe failures
+        // are inconclusive and never tear down the stream by themselves.
         if runtime.isRunning && runtime.clientConnected {
             runtime.adbInstalled = true
             runtime.usbDeviceConnected = true
-            runtime.usbDeviceStatus = .connected(serial: nil)
+            runtime.usbDeviceStatus = .connected(serial: activeUSBSerial)
             runtime.adbReverseConfigured = true
+
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard lastUSBPresenceProbeNs == 0 || now - lastUSBPresenceProbeNs >= 5_000_000_000 else { return }
+            if statusRefreshInFlight,
+               !BackgroundProbeWatchdog.isStale(startedAt: statusRefreshStartedAt, now: Date()) {
+                return
+            }
+            if statusRefreshInFlight {
+                debugLog("⏱️ USB presence watchdog fired — the previous adb probe never returned")
+            }
+            statusRefreshInFlight = true
+            statusRefreshStartedAt = Date()
+            lastUSBPresenceProbeNs = now
+            Task.detached { [weak self] in
+                let serials = StatusDetector.physicalUSBSerialsProbe()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.statusRefreshInFlight = false
+                    self.statusRefreshStartedAt = nil
+                    guard self.settings.connectionMode == .usb else { return }
+                    self.handleUSBPhysicalPresenceProbe(serials)
+                }
+            }
             return
         }
 
@@ -296,6 +335,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    @MainActor
+    private func handleUSBPhysicalPresenceProbe(_ readySerials: [String]?) {
+        guard runtime.isRunning, runtime.clientConnected, settings.connectionMode == .usb else {
+            usbPresencePolicy.reset()
+            return
+        }
+        let sample = USBPhysicalPresencePolicy.sample(
+            readySerials: readySerials,
+            boundSerial: activeUSBSerial
+        )
+        guard usbPresencePolicy.observe(sample) else { return }
+        usbPresencePolicy.reset()
+        debugLog("USB cable absence confirmed — pausing capture and closing the client session")
+        // Do not wait for the normal no-client idle grace: capture/encode are
+        // the power-intensive work the user asked to stop. The listener and
+        // virtual display remain only for the bounded reconnect grace.
+        screenCapture?.pauseForIdle()
+        streamingServer?.disconnectClientForTransportLoss()
     }
 
     @MainActor
@@ -791,6 +850,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             print("📱 Found ADB at: \(finalAdbPath)")
             print("📱 Targeting USB device: \(serial)")
+            await MainActor.run { [weak self] in
+                self?.activeUSBSerial = serial
+                self?.usbPresencePolicy.reset()
+            }
 
             // Configure both bulk video and the dedicated control channel.
             // Retry each mapping up to 3 times so USB cannot be left in a
@@ -1300,6 +1363,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard clearingSettings else { return }
         cancelPendingDisconnectShutdown()
+        activeUSBSerial = nil
+        usbPresencePolicy.reset()
         manualStandbyActive = false
         releaseStylusIfNeeded()
         runtime.isRunning = false

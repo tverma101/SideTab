@@ -364,7 +364,7 @@ struct SettingsView: View {
                                         Text(corner.title).tag(corner)
                                     }
                                 }
-                                Text("Hold the pointer in this corner of your main Mac display for half a second. Leave the corner and return to resume SideTab.")
+                                Text("Hold the pointer in this corner of your current Mac display for half a second. Leave the corner and return to resume SideTab.")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)

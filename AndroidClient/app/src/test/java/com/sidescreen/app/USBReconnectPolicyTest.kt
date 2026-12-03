@@ -103,6 +103,37 @@ class USBReconnectPolicyTest {
         assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = t0))
     }
 
+
+    @Test
+    fun `resume waits back off and are capped`() {
+        val policy = USBReconnectPolicy(maxAttempts = 8, windowMs = 60_000L)
+        assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = t0))
+
+        val delays = mutableListOf<Long>()
+        repeat(5) {
+            delays += policy.nextDelayMs()
+            assertTrue(policy.recordAttempt(t0))
+        }
+
+        assertEquals(listOf(2_500L, 5_000L, 10_000L, 10_000L, 10_000L), delays)
+    }
+
+    @Test
+    fun `the default budget outlasts a Mac app relaunch`() {
+        val policy = USBReconnectPolicy()
+        var now = t0
+        var lastAttemptAt = t0
+        assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = now))
+        while (true) {
+            now += policy.nextDelayMs()
+            if (!policy.recordAttempt(now)) break
+            lastAttemptAt = now
+        }
+
+        assertTrue("last attempt at ${lastAttemptAt - t0} ms", lastAttemptAt - t0 >= 45_000L)
+        assertTrue(lastAttemptAt - t0 <= 60_000L)
+    }
+
     /**
      * The reconnect-progress UI renders "attempt n of max" from the policy, so
      * the budget size must be readable and the attempt counter must advance by
