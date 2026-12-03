@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 import javax.net.SocketFactory
 
 /**
@@ -80,6 +81,9 @@ class ControlChannel(
 
     @Volatile
     private var pingsPaused = false
+
+    @Volatile
+    private var hostIdle = false
 
     /** Offset between the host's uptime clock and this device's monotonic clock. */
     private val clockOffsetEstimator = ClockOffsetEstimator()
@@ -202,6 +206,13 @@ class ControlChannel(
         var retryDelayMs = INITIAL_RETRY_MS
         try {
             while (isLoopActive(loopToken)) {
+                if (hostIdle) {
+                    // The video socket carries resume. Park this loop until
+                    // the receiver wakes it, leaving any healthy socket intact.
+                    LockSupport.park(this)
+                    Thread.interrupted()
+                    continue
+                }
                 if (!tcpActive) {
                     if (tryTcp(loopToken)) {
                         retryDelayMs = INITIAL_RETRY_MS
@@ -683,6 +694,11 @@ class ControlChannel(
             pingsPaused = paused
             if (paused) outstandingPing = null
         }
+    }
+
+    fun setHostIdle(idle: Boolean) {
+        hostIdle = idle
+        wakeConnectionLoop()
     }
 
     fun requestKeyframe(

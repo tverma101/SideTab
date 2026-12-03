@@ -22,6 +22,14 @@ package com.sidescreen.app
  * error to back it up.
  */
 internal object VideoLivenessPolicy {
+    private const val INITIAL_VIDEO_TIMEOUT_NS = 12_000_000_000L
+
+    // Pongs prove TCP liveness but cannot make a blank stream usable. Once a
+    // frame has arrived, its desktop may legitimately remain unchanged.
+    fun initialVideoTimedOut(startedAtNs: Long, lastFrameNs: Long, nowNs: Long): Boolean =
+        lastFrameNs == 0L && startedAtNs > 0L && nowNs >= startedAtNs &&
+            nowNs - startedAtNs >= INITIAL_VIDEO_TIMEOUT_NS
+
     /**
      * Per-probe budget. Three times the probe interval so a single lost probe on
      * a congested link is never sufficient, and far above any plausible read-loop

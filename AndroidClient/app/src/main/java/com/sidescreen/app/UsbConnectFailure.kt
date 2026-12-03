@@ -8,23 +8,25 @@ import java.net.UnknownHostException
 /**
  * Classification of a failed USB-mode connect attempt.
  *
- * USB failures are Mac-side lifecycle problems: the server is not running,
- * or the ADB bridge is momentarily down (after a USB-debugging crash, an
- * adbd restart, or a cable replug). The Mac app owns `adb reverse` setup and
- * re-establishes it automatically, so the messaging must never send a tablet
- * user to a Mac Terminal.
+ * A refused USB loopback socket cannot distinguish a stopped Mac listener
+ * from a mode mismatch or missing ADB reverse mapping. The Mac app owns
+ * `adb reverse` setup and repairs it automatically, so user guidance should
+ * cover those causes without sending a tablet user to a Mac Terminal.
  */
 enum class UsbConnectFailure {
-    MAC_SERVER_NOT_RUNNING,
-    CANNOT_REACH_MAC,
+    USB_BRIDGE_NOT_READY,
+    USB_BRIDGE_UNREACHABLE,
     TIMED_OUT,
     OTHER;
 
     companion object {
         fun from(e: Exception): UsbConnectFailure =
             when (e) {
-                is ConnectException -> MAC_SERVER_NOT_RUNNING
-                is NoRouteToHostException, is UnknownHostException -> CANNOT_REACH_MAC
+                // A refused loopback connection can mean either that the host
+                // listener is stopped or that the Mac is in Wireless mode and
+                // therefore did not install the USB reverse mapping.
+                is ConnectException -> USB_BRIDGE_NOT_READY
+                is NoRouteToHostException, is UnknownHostException -> USB_BRIDGE_UNREACHABLE
                 is SocketTimeoutException -> TIMED_OUT
                 else -> OTHER
             }

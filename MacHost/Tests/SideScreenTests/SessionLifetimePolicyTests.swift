@@ -98,6 +98,18 @@ final class SessionLifetimePolicyTests: XCTestCase {
         )
     }
 
+
+    func testDisconnectGraceOutlivesClientResumeBudgetsButIsBounded() {
+        XCTAssertGreaterThanOrEqual(SessionLifetimePolicy.defaultDisconnectGrace.components.seconds, 60)
+        XCTAssertLessThanOrEqual(SessionLifetimePolicy.defaultDisconnectGrace.components.seconds, 180)
+    }
+
+    func testHostEndsOnlyAfterDisconnectGraceElapses() {
+        XCTAssertFalse(SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(89)))
+        XCTAssertTrue(SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(90)))
+        XCTAssertTrue(SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(300)))
+    }
+
     // MARK: - Sleep semantics
 
     /// The deadline is a real-world promise, so the measured duration has to

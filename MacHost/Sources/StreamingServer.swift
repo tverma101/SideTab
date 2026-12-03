@@ -45,6 +45,11 @@ enum WireMessage {
     /// stream, so "the payload is skipped harmlessly" is not a safe design.
     /// 11 was taken by `bright`; 15 is the next free tag.
     static let clientDecoderLimits: UInt8 = 15
+    // Payload-free capability and video-channel notifications. The video
+    // queue orders them relative to the last old frame and the next keyframe.
+    static let clientSupportsHostIdle: UInt8 = 16
+    static let hostIdle: UInt8 = 17
+    static let hostActive: UInt8 = 18
     /// Client→server decoder limits as sent by Android builds from before the
     /// move to 15: the same 4-byte payload under the old tag. Without this an
     /// un-updated tablet's report is skipped a byte at a time and the input
@@ -60,7 +65,7 @@ enum WireMessage {
         ping, pong, videoFrameWithMetadata, keyframeRequest,
         clientSupportsFrameMetadata, clientAvcOnly, codecSelected, bright,
         clientSupportsStylus, serverSupportsStylus, stylusEvent,
-        clientDecoderLimits
+        clientDecoderLimits, clientSupportsHostIdle, hostIdle, hostActive
     ]
 }
 
@@ -128,6 +133,11 @@ final class FrameSendBudget {
 }
 
 private extension NWEndpoint {
+    var hostString: String? {
+        guard case .hostPort(let host, _) = self else { return nil }
+        return String(describing: host)
+    }
+
     var isLoopback: Bool {
         switch self {
         case .hostPort(let host, _):
@@ -181,6 +191,16 @@ class StreamingServer {
     struct SessionEvent: Equatable {
         let serverID: ObjectIdentifier
         let sessionGeneration: UInt64
+        /// Remote peer host for the streaming connection, when it is a real
+        /// host/port endpoint. Lifecycle events that do not describe a
+        /// connected client leave this nil.
+        let clientHost: String?
+
+        init(serverID: ObjectIdentifier, sessionGeneration: UInt64, clientHost: String? = nil) {
+            self.serverID = serverID
+            self.sessionGeneration = sessionGeneration
+            self.clientHost = clientHost
+        }
     }
     var onClientConnected: ((SessionEvent) -> Void)?
     var onClientDisconnected: ((SessionEvent) -> Void)?
@@ -206,6 +226,7 @@ class StreamingServer {
     /// numbers of the session that replaced it.
     var onStats: ((SessionEvent, Double, Double) -> Void)?
     var onKeyframeRequested: ((Bool) -> Void)?
+    var onOversizedFrame: (() -> Void)?
     // Whether host wants to receive touch events from client. Ping/pong is
     // handled regardless. When false, incoming touch frames are dropped
     // immediately without parsing or dispatching to main queue.
@@ -237,6 +258,8 @@ class StreamingServer {
         var receiving = false
         var connectionReady = false
         var clientSupportsFrameMetadata = false
+        var clientSupportsHostIdle = false
+        var standby = false
         var clientIsAvcOnly = false
         /// SESSION-scoped, not per-connection: the client advertises it on
         /// whichever socket is up, and a video-socket reconnect must not erase
@@ -273,16 +296,14 @@ class StreamingServer {
     }
     private let sessionState = OSAllocatedUnfairLock(initialState: SessionState())
 
-    // Encoded frames are never dropped after VideoToolbox emits them: ordinary
-    // H.264/HEVC P-frames may reference earlier P-frames. Instead, the pressure
-    // generation below feeds WirelessTransportPressure, and VideoEncoder skips
-    // future routine captures before they enter the codec when two sends remain
-    // outstanding. This preserves the reference chain and avoids wasted encode.
+    // Once video is flowing, preserve every encoded reference in order. When
+    // a frame cannot be sent, pause the chain until the next sync frame.
     private var frameSendGeneration: UInt64 = 0
     private var framePressureGeneration: UInt64 = 0
     private var frameSendConnection: NWConnection?
     private var frameTransportReady = false
     private var frameWaitingForSync = true
+    private var frameSyncRetryScheduled = false
     private var frameUsesMetadata = false
 
     private var bytesSent: UInt64 = 0
@@ -331,6 +352,13 @@ class StreamingServer {
 
     /// Read-only mirror of the control listener's port, for the pairing tests.
     var controlPortNumber: UInt16 { controlPort }
+
+    var canEnterStandby: Bool {
+        sessionState.withLock { !$0.stopped && $0.connectionReady && $0.clientSupportsHostIdle }
+    }
+
+    /// The kernel assigns a port when the caller requests port zero.
+    var boundVideoPort: NWEndpoint.Port? { listener?.port }
 
     func start(wireless: Bool = false) {
         sessionState.withLock { $0.stopped = false }
@@ -768,7 +796,7 @@ class StreamingServer {
                     maxControlTouchGapMs = 0
                 }
 
-                if touchEnabled {
+                if touchEnabled && !sessionState.withLock({ $0.standby }) {
                     handleTouchMessage(message, pointerCount: pointerCount)
                 }
 
@@ -776,7 +804,7 @@ class StreamingServer {
                 guard controlInputBuffer.count >= Self.stylusEventSize else { return }
                 let message = Data(controlInputBuffer.prefix(Self.stylusEventSize))
                 controlInputBuffer = Data(controlInputBuffer.dropFirst(Self.stylusEventSize))
-                if touchEnabled, clientSupportsStylus {
+                if touchEnabled, clientSupportsStylus, !sessionState.withLock({ $0.standby }) {
                     handleStylusMessage(message)
                 } else {
                     debugLog("Ignoring stylus event before capability negotiation or with touch disabled")
@@ -866,7 +894,7 @@ class StreamingServer {
         debugLog("BRIGHT sent (\(path)): \(value)")
     }
 
-    // Contender: a new connection that arrived while a live client is
+    // Contender: a new connection that arrived while a client is starting or
     // streaming. Real clients speak first (decoder-limit/metadata/AVC
     // advertisements, or a ping) within a few ms of connecting; silent
     // liveness probes (checkServerRunning on the client) only read. Only a
@@ -889,8 +917,8 @@ class StreamingServer {
 
     private func handleConnection(_ newConnection: NWConnection) {
         debugLog("New connection incoming...")
-        if connectionReady, connection != nil {
-            debugLog("Live client streaming — new connection held as contender until it speaks")
+        if connection != nil {
+            debugLog("Client already installed — new connection held as contender until it speaks")
             armContender(newConnection)
             return
         }
@@ -922,6 +950,7 @@ class StreamingServer {
         sessionState.withLock { state in
             state.connectionReady = false
             state.clientSupportsFrameMetadata = false
+            state.clientSupportsHostIdle = false
             state.clientIsAvcOnly = false
             state.clientDecodeLimits = nil
             state.selectedCodec = nil
@@ -988,6 +1017,7 @@ class StreamingServer {
             frameSendConnection = newConnection
             frameTransportReady = false
             frameWaitingForSync = true
+            frameSyncRetryScheduled = false
             frameUsesMetadata = false
             droppedFrames = 0
             bytesSent = 0
@@ -998,18 +1028,73 @@ class StreamingServer {
         }
     }
 
-    private func markFrameTransportReady(_ expected: NWConnection, firstPublish: Bool) {
-        // Read the capability BEFORE entering frameQueue: sessionState is a leaf
-        // lock and must never be taken while a queue hop is outstanding.
-        let usesMetadata = sessionState.withLock { $0.clientSupportsFrameMetadata }
+    private func markFrameTransportReady(_ expected: NWConnection, firstPublish: Bool) -> Bool {
         frameQueue.sync {
-            guard frameSendConnection === expected else { return }
-            frameUsesMetadata = usesMetadata
-            guard firstPublish else { return }
-            frameSendBudget.reset(generation: frameSendGeneration)
+            guard frameSendConnection === expected else { return false }
+            let (metadata, idle, supportsIdle) = sessionState.withLock {
+                ($0.clientSupportsFrameMetadata, $0.standby, $0.clientSupportsHostIdle)
+            }
+            frameUsesMetadata = metadata
+            guard firstPublish else { return true }
+            if supportsIdle {
+                sendHostIdle(idle, on: expected)
+            } else if idle {
+                // Legacy clients clear their video UI on disconnect.
+                expected.cancel()
+                return false
+            }
+            if !idle { frameSendBudget.reset(generation: frameSendGeneration) }
             frameTransportReady = true
             WirelessTransportPressure.setReady(generation: framePressureGeneration)
+            return true
         }
+    }
+
+    /// Host lock/sleep uses the same wire state as manual standby. Unlike a
+    /// manual standby request it is not optional: a legacy client that cannot
+    /// understand the state must be disconnected rather than left decoding.
+    func setHostLocked(_ locked: Bool) {
+        _ = setStandby(locked, disconnectUnsupported: true)
+    }
+
+    /// Called by the host lifecycle on main. Stop frame admission before
+    /// draining the dispatch queue, including work queued before standby.
+    @discardableResult
+    func setStandby(_ standby: Bool, disconnectUnsupported: Bool = false) -> Bool {
+        let changed = sessionState.withLock { state -> Bool in
+            guard !state.stopped, state.standby != standby else { return false }
+            if standby, !(state.connectionReady && state.clientSupportsHostIdle), !disconnectUnsupported { return false }
+            state.standby = standby
+            if !standby { state.lastInboundActivity = .now }
+            return true
+        }
+        guard changed else { return false }
+        frameQueue.sync {
+            frameSendBudget.reset()
+            frameSendGeneration &+= 1
+            frameWaitingForSync = true
+            guard frameTransportReady, let connection = frameSendConnection else { return }
+            if sessionState.withLock({ $0.clientSupportsHostIdle }) {
+                sendHostIdle(standby, on: connection)
+            } else if standby {
+                frameTransportReady = false
+                connection.cancel()
+                return
+            }
+            if !standby {
+                frameSendBudget.reset(generation: frameSendGeneration)
+            }
+        }
+        return true
+    }
+
+    private func sendHostIdle(_ idle: Bool, on connection: NWConnection) {
+        connection.send(
+            content: Data([idle ? WireMessage.hostIdle : WireMessage.hostActive]),
+            completion: .contentProcessed { [weak connection] error in
+                if error != nil { connection?.cancel() }
+            }
+        )
     }
 
     private func retireFrameTransport(_ expected: NWConnection?) {
@@ -1022,6 +1107,7 @@ class StreamingServer {
             frameSendConnection = nil
             frameTransportReady = false
             frameWaitingForSync = true
+            frameSyncRetryScheduled = false
             frameUsesMetadata = false
             if pressureGeneration != 0 {
                 WirelessTransportPressure.retire(generation: pressureGeneration)
@@ -1229,7 +1315,7 @@ class StreamingServer {
     /// that replaced it.
     private func checkSessionLifetime(generation: UInt64) {
         let (live, lastInbound, currentGeneration) = sessionState.withLock {
-            ($0.connectionReady, $0.lastInboundActivity, $0.sessionGeneration)
+            ($0.connectionReady && !$0.standby, $0.lastInboundActivity, $0.sessionGeneration)
         }
         // A session with no stamped activity is not being judged, it is waiting
         // on its install. Ending it here would be a false positive.
@@ -1381,7 +1467,7 @@ class StreamingServer {
             : "Client capability update - re-sending display config")
         sendDisplaySize()
         sessionState.withLock { $0.connectionReady = true }
-        markFrameTransportReady(conn, firstPublish: plan.firstPublish)
+        guard markFrameTransportReady(conn, firstPublish: plan.firstPublish) else { return }
         if plan.firstPublish {
             let metadata = sessionState.withLock { $0.clientSupportsFrameMetadata }
             debugLog("Connection ready for frames (metadata=\(metadata ? "on" : "off"), codec=\(plan.codec))")
@@ -1392,7 +1478,11 @@ class StreamingServer {
             // with the pre-bump value a disconnect would also carry.
             let sessionGeneration = beginSessionLifetime()
             onClientConnected?(
-                SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration)
+                SessionEvent(
+                    serverID: ObjectIdentifier(self),
+                    sessionGeneration: sessionGeneration,
+                    clientHost: conn.endpoint.hostString
+                )
             )
         }
     }
@@ -1670,7 +1760,7 @@ class StreamingServer {
 
                 // Drop early if host has touch disabled, after consuming exactly
                 // this touch frame so coalesced ping/keyframe messages survive.
-                if touchEnabled {
+                if touchEnabled && !sessionState.withLock({ $0.standby }) {
                     handleTouchMessage(message, pointerCount: pointerCount)
                 }
 
@@ -1681,7 +1771,7 @@ class StreamingServer {
                 // A stylus packet is accepted only after the client has
                 // advertised support. This keeps old hosts from seeing the
                 // extended packet and gives old clients their legacy path.
-                if touchEnabled, clientSupportsStylus {
+                if touchEnabled, clientSupportsStylus, !sessionState.withLock({ $0.standby }) {
                     handleStylusMessage(message)
                 } else {
                     debugLog("Ignoring stylus event before capability negotiation or with touch disabled")
@@ -1707,6 +1797,10 @@ class StreamingServer {
                 let flags = inputByte(at: 1)
                 consumeInputBytes(2)
                 onKeyframeRequested?((flags & 1) != 0)
+
+            case WireMessage.clientSupportsHostIdle:
+                consumeInputBytes(1)
+                sessionState.withLock { $0.clientSupportsHostIdle = true }
 
             case WireMessage.clientSupportsFrameMetadata:
                 // One-byte opt-in from newer clients. Keeping this payload-free
@@ -1805,6 +1899,7 @@ class StreamingServer {
         }
 
         DispatchQueue.main.async {
+            guard !self.sessionState.withLock({ $0.standby || $0.stopped }) else { return }
             self.onTouchEvent?(x1, y1, Int(action), pointerCount, x2, y2)
         }
     }
@@ -1815,6 +1910,7 @@ class StreamingServer {
             return
         }
         DispatchQueue.main.async {
+            guard !self.sessionState.withLock({ $0.standby || $0.stopped }) else { return }
             self.onStylusEvent?(event)
         }
     }
@@ -1873,24 +1969,57 @@ class StreamingServer {
     }
 
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool = false) {
-        guard let wireSize = Self.wireFrameSize(data.count) else {
-            debugLog("Dropping invalid video frame size \(data.count)B (limit \(Self.maxFrameBytes)B)")
-            return
-        }
-        switch frameSendBudget.reserve(bytes: data.count) {
+        let byteCount = data.count
+        let wireSize = Self.wireFrameSize(byteCount)
+        // Order a rejected frame against accepted frames on the same queue.
+        // A marker uses a slot but keeps no copy of the oversized payload.
+        switch frameSendBudget.reserve(bytes: wireSize == nil ? 0 : byteCount) {
         case .accepted(let generation):
-            frameQueue.async { [weak self] in
-                self?.sendEncodedFrame(data, size: wireSize, generation: generation, timestamp: timestamp, isKeyframe: isKeyframe)
+            if let wireSize {
+                frameQueue.async { [weak self] in
+                    self?.sendEncodedFrame(data, size: wireSize, generation: generation, timestamp: timestamp, isKeyframe: isKeyframe)
+                }
+            } else {
+                frameQueue.async { [weak self] in
+                    self?.rejectEncodedFrame(byteCount: byteCount, generation: generation)
+                }
             }
         case .saturated(let generation):
             frameQueue.async { [weak self] in
-                guard let self, self.frameSendGeneration == generation, self.frameTransportReady else { return }
+                guard let self, self.frameSendGeneration == generation, self.frameTransportReady,
+                      !self.sessionState.withLock({ $0.standby }) else { return }
                 self.frameTransportReady = false
                 debugLog("Video send backlog reached its limit — reconnecting the stream")
                 self.frameSendConnection?.cancel()
             }
         case .inactive:
             break
+        }
+    }
+
+    private func rejectEncodedFrame(byteCount: Int, generation: UInt64) {
+        defer { frameSendBudget.complete(generation: generation, bytes: 0) }
+        guard !isStopped, frameSendGeneration == generation, frameTransportReady,
+              let connection = frameSendConnection else { return }
+        droppedFrames += 1
+        frameWaitingForSync = true
+        guard !frameSyncRetryScheduled else { return }
+        frameSyncRetryScheduled = true
+        debugLog("Dropping invalid video frame size \(byteCount)B (limit \(Self.maxFrameBytes)B); waiting for a new keyframe")
+        networkQueue.async { [weak self, weak connection] in
+            guard let self, let connection, self.connection === connection else { return }
+            if byteCount > Self.maxFrameBytes { self.onOversizedFrame?() }
+        }
+        // Retry on an idle display too, where a rejected keyframe might
+        // otherwise be the last frame ScreenCaptureKit delivered.
+        frameQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self, weak connection] in
+            guard let self, self.frameSendGeneration == generation else { return }
+            self.frameSyncRetryScheduled = false
+            guard self.frameTransportReady, self.frameWaitingForSync else { return }
+            self.networkQueue.async { [weak self, weak connection] in
+                guard let self, let connection, self.connection === connection else { return }
+                self.onKeyframeRequested?(true)
+            }
         }
     }
 
@@ -1918,7 +2047,7 @@ class StreamingServer {
                 frameSendBudget.complete(generation: generation, bytes: byteCount)
             }
         }
-        guard !isStopped,
+        guard sessionState.withLock({ !$0.stopped && !$0.standby }),
               frameSendGeneration == generation,
               frameTransportReady,
               let connection = frameSendConnection else { return }

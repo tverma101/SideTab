@@ -51,6 +51,18 @@ final class CaptureDirtyRectGateTests: XCTestCase {
         )
     }
 
+    func testAdmitsTheInitialFrameOnAStaticDisplay() throws {
+        let sample = try makeSampleBuffer(dirtyRects: dictionaryArray([]))
+        let changes = CaptureDirtyRectGate.frameHasChanges(CaptureDirtyRectGate.attachments(for: sample))
+        XCTAssertEqual(changes, false)
+        XCTAssertFalse(CaptureDirtyRectGate.shouldSkip(
+            frameHasChanges: changes, mutatesCapturedPixels: false, needsInitialFrame: true
+        ))
+        XCTAssertTrue(CaptureDirtyRectGate.shouldSkip(
+            frameHasChanges: changes, mutatesCapturedPixels: false
+        ))
+    }
+
     /// The real SCStreamFrameInfoDirtyRects attachment: a CFArray of
     /// CFDictionary rects. Neither `as? [CGRect]` nor `as? [NSValue]` can see
     /// that representation, so while it went undecoded the gate answered nil

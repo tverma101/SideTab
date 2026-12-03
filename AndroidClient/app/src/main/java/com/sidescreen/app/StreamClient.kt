@@ -137,10 +137,22 @@ class StreamClient(
     /** Frame bytes are borrowed only for the duration of this synchronous callback. */
     var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
     var onConnectionStatus: ((Boolean) -> Unit)? = null
+
+    /**
+     * Fires before each delay of the wireless in-client reconnect loop so the
+     * UI can say "reconnecting (attempt n/max)" instead of staying silent on a
+     * frozen frame for the whole outage. [attempt] is 1-based.
+     */
+    var onWirelessRetry: ((attempt: Int, maxAttempts: Int) -> Unit)? = null
     var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
     var onStats: ((Double, Double) -> Unit)? = null
     var onCodecSelected: ((Boolean) -> Unit)? = null
     var onBrightness: ((Int) -> Unit)? = null
+    var onHostIdle: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    var hostIdle = false
+        private set
     var onLatencyMeasured: ((Double) -> Unit)? = null
 
     @Volatile
@@ -182,6 +194,9 @@ class StreamClient(
 
     @Volatile
     private var lastVideoFrameReceivedNs = 0L
+
+    @Volatile
+    private var initialVideoWaitStartedNs = 0L
 
     /**
      * Last instant the read loop consumed *any* byte on the video socket, not
@@ -425,7 +440,7 @@ class StreamClient(
                     // Later attempts stay short on purpose: by then a cached IP
                     // is probably stale and failing over to the next candidate
                     // quickly is more useful than waiting on it again.
-                    val patient = reconnecting && reconnectAttempt == 0
+                    val patient = reconnecting && reconnectAttempt == 1
                     val connectTimeout =
                         if (patient) RECONNECT_PATIENT_CONNECT_TIMEOUT_MS
                         else if (reconnecting) RECONNECT_CONNECT_TIMEOUT_MS
@@ -446,7 +461,6 @@ class StreamClient(
 
                     val wasReconnect = everConnected
                     everConnected = true
-                    reconnectAttempt = 0
                     diagLog(
                         if (wasReconnect) {
                             "Wireless session recovered to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
@@ -457,7 +471,13 @@ class StreamClient(
                     onConnectionStatus?.invoke(true)
                     connectControlChannel()
 
-                    receiveData(generation)
+                    try {
+                        receiveData(generation)
+                    } finally {
+                        // A host that authenticates and then stalls before
+                        // sending video must still use up the retry budget.
+                        if (lastVideoFrameReceivedNs != 0L) reconnectAttempt = 0
+                    }
                     if (!connectionAttemptCancelled) {
                         throw IOException("Wireless stream ended")
                     }
@@ -501,6 +521,7 @@ class StreamClient(
                     TAG,
                     "Wireless reconnect attempt ${reconnectAttempt + 1}/$MAX_WIRELESS_RECONNECT_ATTEMPTS in ${delayMs}ms",
                 )
+                onWirelessRetry?.invoke(reconnectAttempt, MAX_WIRELESS_RECONNECT_ATTEMPTS)
                 delay(delayMs)
             }
         } finally {
@@ -801,6 +822,7 @@ class StreamClient(
             if (transportGeneration != generation || socket !== s || connectionAttemptCancelled) {
                 throw IOException("Transport retired during protocol startup")
             }
+            initialVideoWaitStartedNs = System.nanoTime()
             isConnected = true
         }
         return generation
@@ -819,8 +841,9 @@ class StreamClient(
      */
     private fun advertiseCapabilities(out: DataOutputStream) {
         val startedNs = System.nanoTime()
-        val packet = ByteArray(8)
+        val packet = ByteArray(9)
         var size = 0
+        packet[size++] = MESSAGE_CLIENT_SUPPORTS_HOST_IDLE.toByte()
         val avcOnly = !CodecCapabilities.hasHevcDecoder
         if (avcOnly) {
             packet[size++] = MESSAGE_CLIENT_AVC_ONLY.toByte()
@@ -904,6 +927,7 @@ class StreamClient(
                 } ?: throw IOException("Missing stream input")
             val pongBuffer = ByteArray(8)
             val videoBuffer = VideoReceiveBuffer()
+            var hostStateAnnounced = false
 
             while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
                 val type = input.readByte()
@@ -913,8 +937,21 @@ class StreamClient(
                 // between clean frames looked identical to a dead one.
                 noteVideoRead()
                 when (type.toInt()) {
-                    MESSAGE_VIDEO_FRAME -> receiveVideoFrame(input, videoBuffer, hasMetadata = false)
-                    MESSAGE_VIDEO_FRAME_WITH_METADATA -> receiveVideoFrame(input, videoBuffer, hasMetadata = true)
+                    MESSAGE_VIDEO_FRAME, MESSAGE_VIDEO_FRAME_WITH_METADATA -> {
+                        // Older hosts never send a state byte. A first video
+                        // packet after reconnect clears standby on those hosts.
+                        if (!hostStateAnnounced) {
+                            updateHostIdle(false)
+                            hostStateAnnounced = true
+                        }
+                        receiveVideoFrame(input, videoBuffer, hasMetadata = type.toInt() == MESSAGE_VIDEO_FRAME_WITH_METADATA)
+                    }
+
+                    MESSAGE_HOST_IDLE, MESSAGE_HOST_ACTIVE -> {
+                        hostStateAnnounced = true
+                        if (type.toInt() == MESSAGE_HOST_IDLE) videoBuffer.clear()
+                        updateHostIdle(type.toInt() == MESSAGE_HOST_IDLE)
+                    }
 
                     MESSAGE_DISPLAY_CONFIG -> {
                         val width = input.readInt()
@@ -999,7 +1036,7 @@ class StreamClient(
         x2: Float = 0f,
         y2: Float = 0f,
     ) {
-        if (touchExecutor.isShutdown) return
+        if (hostIdle || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val write = TouchWrite(transport, x, y, action, pointerCount, x2, y2)
 
@@ -1037,6 +1074,7 @@ class StreamClient(
     }
 
     private fun sendTouchNow(write: TouchWrite) {
+        if (hostIdle) return
         val transport = write.transport
         if (!isTransportCurrent(transport)) return
         if (
@@ -1074,7 +1112,7 @@ class StreamClient(
     }
 
     fun sendStylus(event: StylusInputEvent) {
-        if (!stylusSupported || touchExecutor.isShutdown) return
+        if (hostIdle || !stylusSupported || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val write = StylusWrite(transport, event)
         val replaceable =
@@ -1108,6 +1146,7 @@ class StreamClient(
     }
 
     private fun sendStylusNow(write: StylusWrite) {
+        if (hostIdle) return
         val transport = write.transport
         if (!isTransportCurrent(transport)) return
         if (controlChannel.sendStylus(write.event, expectedSessionGeneration = transport.generation)) {
@@ -1127,7 +1166,7 @@ class StreamClient(
         force: Boolean = false,
         reason: String = "client request",
     ) {
-        if (touchExecutor.isShutdown) return
+        if (hostIdle || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val now = System.nanoTime()
         val shouldSend =
@@ -1169,10 +1208,20 @@ class StreamClient(
     }
 
     fun sendPing() {
-        if (livenessPaused) return
+        if (livenessPaused || hostIdle) return
         if (touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val now = System.nanoTime()
+
+        if (isWirelessSession && VideoLivenessPolicy.initialVideoTimedOut(
+                startedAtNs = initialVideoWaitStartedNs,
+                lastFrameNs = lastVideoFrameReceivedNs,
+                nowNs = now,
+            )
+        ) {
+            failVideoTransport(transport, "wireless session did not deliver a first frame", null)
+            return
+        }
 
         val outstanding = synchronized(videoProbeLock) { videoProbeOutstanding }
         if (outstanding != null) {
@@ -1311,9 +1360,11 @@ class StreamClient(
             synchronized(videoProbeLock) {
                 videoProbeOutstanding = null
                 lastVideoProbeSentNs = 0L
+                resetUnansweredProbesLocked()
             }
             controlChannel.setPingsPaused(true)
         } else {
+            if (livenessPaused) initialVideoWaitStartedNs = System.nanoTime()
             controlChannel.setPingsPaused(false)
             livenessPaused = false
         }
@@ -1417,6 +1468,17 @@ class StreamClient(
         }
     }
 
+    private fun updateHostIdle(idle: Boolean) {
+        if (hostIdle == idle) return
+        hostIdle = idle
+        controlChannel.setHostIdle(idle)
+        if (idle) {
+            touchMoveCoalescer.advanceBoundary()
+            stylusMotionCoalescer.advanceBoundary()
+        }
+        onHostIdle?.invoke(idle)
+    }
+
     private fun receiveVideoFrame(
         input: DataInputStream,
         videoBuffer: VideoReceiveBuffer,
@@ -1484,7 +1546,7 @@ class StreamClient(
         }
 
         val cbStart = System.nanoTime()
-        onFrameReceived?.invoke(frameData, frameSize, receiveTimestamp, isKeyframe)
+        if (!hostIdle) onFrameReceived?.invoke(frameData, frameSize, receiveTimestamp, isKeyframe)
         frameCallbackAccumNs += System.nanoTime() - cbStart
         frameCallbackSamples++
         updateStats(frameSize)
@@ -1545,7 +1607,7 @@ class StreamClient(
         // suppresses an unchanged desktop. TCP preserved the encoded reference
         // chain; the first frame after that quiet period must not be mistaken for
         // a lost-keyframe condition and trigger an unnecessary large IDR burst.
-        if (isLongVideoGap(previousFrameReceivedNs, receiveTimestamp)) {
+        if (isLongVideoGap(previousFrameReceivedNs, receiveTimestamp, isWirelessSession)) {
             lastKeyframeReceivedNs = receiveTimestamp
             return
         }
@@ -1554,7 +1616,7 @@ class StreamClient(
         if (lastKeyframeNs <= 0L) return
 
         val keyframeAgeNs = receiveTimestamp - lastKeyframeNs
-        if (keyframeAgeNs > KEYFRAME_STALE_INTERVAL_NS) {
+        if (keyframeAgeNs > keyframeStaleIntervalNs(isWirelessSession)) {
             requestKeyframe(reason = "last keyframe ${keyframeAgeNs / 1_000_000L}ms ago")
         }
     }
@@ -1704,9 +1766,18 @@ class StreamClient(
         private const val WIRELESS_RECONNECT_MAX_MS = 5_000L
         private const val VIDEO_PROBE_INTERVAL_NS = 3_000_000_000L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
-        // Five-second wireless GOP on the Mac plus one second of scheduling/
-        // decode slack. Decoder reset/error paths request keyframes directly.
+        // USB's one- or five-second GOP on the Mac plus one second of
+        // scheduling/decode slack. Decoder reset/error paths request keyframes
+        // directly. This is also the frame silence that counts as an idle screen.
         private const val KEYFRAME_STALE_INTERVAL_NS = 6_000_000_000L
+
+        // The Mac takes its Wi-Fi keyframe when motion stops and falls back to a
+        // 30-second GOP during unbroken motion. Asking sooner would bring back
+        // the ~900 KB mid-motion IDR that stalled the link every few seconds.
+        // The same interval bounds what counts as an idle screen: Wi-Fi silence
+        // routinely runs for seconds, and treating that as a lost-keyframe
+        // re-anchor would retire the very watchdog that detects one.
+        private const val WIRELESS_KEYFRAME_STALE_INTERVAL_NS = 32_000_000_000L
         private const val COALESCED_INPUT_BURST = 2
         private const val TOUCH_ACTION_MOVE = 1
 
@@ -1726,6 +1797,9 @@ class StreamClient(
         // The host's byte-at-a-time unknown-tag skip would then eat one of the
         // four payload bytes and desync the rest of the stream.
         internal const val MESSAGE_CLIENT_DECODER_LIMITS = 15
+        private const val MESSAGE_CLIENT_SUPPORTS_HOST_IDLE = 16
+        private const val MESSAGE_HOST_IDLE = 17
+        private const val MESSAGE_HOST_ACTIVE = 18
         private const val MESSAGE_CLIENT_SUPPORTS_STYLUS = StylusProtocol.CLIENT_SUPPORTS_STYLUS
         private const val MESSAGE_SERVER_SUPPORTS_STYLUS = StylusProtocol.SERVER_SUPPORTS_STYLUS
         private const val FRAME_FLAG_KEYFRAME = 1
@@ -1737,13 +1811,17 @@ class StreamClient(
             return (WIRELESS_RECONNECT_INITIAL_MS shl shift).coerceAtMost(WIRELESS_RECONNECT_MAX_MS)
         }
 
+        internal fun keyframeStaleIntervalNs(wireless: Boolean): Long =
+            if (wireless) WIRELESS_KEYFRAME_STALE_INTERVAL_NS else KEYFRAME_STALE_INTERVAL_NS
+
         internal fun isLongVideoGap(
             previousFrameNs: Long,
             currentFrameNs: Long,
+            wireless: Boolean = false,
         ): Boolean =
             previousFrameNs > 0L &&
                 currentFrameNs >= previousFrameNs &&
-                currentFrameNs - previousFrameNs > KEYFRAME_STALE_INTERVAL_NS
+                currentFrameNs - previousFrameNs > keyframeStaleIntervalNs(wireless)
 
         internal fun isSyncFrame(
             data: ByteArray,

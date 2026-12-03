@@ -11,9 +11,8 @@ import CoreGraphics
 /// Constraint worth knowing before trusting `false` right after a restart:
 /// ScreenCaptureKit does not apply a correct attachment after
 /// `updateConfiguration` (documented in WebRTC's screen_capturer_sck), so the
-/// metadata can be stale for the first frames of a new configuration. The host
-/// covers that by requesting a keyframe from the freshly built encoder before
-/// restarting the stream, which forces at least one real encode per restart.
+/// metadata can be stale for the first frames of a new configuration.
+/// Admit the first usable frame so a fresh decoder can get its keyframe.
 enum CaptureDirtyRectGate {
     private static let telemetryLock = NSLock()
     /// Frames whose dirty-rect attachment could not be decoded into rects at
@@ -78,9 +77,10 @@ enum CaptureDirtyRectGate {
 
     static func shouldSkip(
         frameHasChanges: Bool?,
-        mutatesCapturedPixels: Bool
+        mutatesCapturedPixels: Bool,
+        needsInitialFrame: Bool = false
     ) -> Bool {
-        guard !mutatesCapturedPixels else { return false }
+        guard !mutatesCapturedPixels, !needsInitialFrame else { return false }
         return frameHasChanges == false
     }
 

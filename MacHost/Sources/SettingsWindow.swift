@@ -357,6 +357,20 @@ struct SettingsView: View {
                         }
 
                         // Touch Control
+                        FrostedGroupBox(title: "Display Standby", icon: "moon") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Picker("Hot corner", selection: $settings.standbyCorner) {
+                                    ForEach(StandbyCorner.allCases, id: \.self) { corner in
+                                        Text(corner.title).tag(corner)
+                                    }
+                                }
+                                Text("Hold the pointer in this corner of your main Mac display for half a second. Leave the corner and return to resume SideTab.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
                         FrostedGroupBox(title: "Touch Control", icon: "hand.tap") {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
@@ -701,7 +715,9 @@ private struct RuntimeStatusSection: View {
                           status: runtime.hasAccessibilityPermission ? "Granted" : "Optional",
                           color: runtime.hasAccessibilityPermission ? .green : .orange,
                           hint: "Optional permission. Required only if you want touch/tap input from the tablet to control the Mac. Streaming works without it.")
-                if runtime.isRunning {
+                if runtime.isInStandby {
+                    StatusRow(title: "Video", status: "In Standby", color: .orange)
+                } else if runtime.isRunning {
                     StatusRow(title: "Capture Method",
                               status: runtime.captureMethod,
                               color: Self.captureMethodColor(runtime.captureMethod),
@@ -1170,6 +1186,9 @@ class DisplaySettings: ObservableObject {
     @Published var touchEnabled: Bool {
         didSet { save("touchEnabled", touchEnabled) }
     }
+    @Published var standbyCorner: StandbyCorner {
+        didSet { save("standbyCorner", standbyCorner.rawValue) }
+    }
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
@@ -1210,6 +1229,8 @@ class DisplaySettings: ObservableObject {
         self.flipHorizontal = defaults.bool(forKey: keyPrefix + "flipHorizontal")
         self.flipVertical = defaults.bool(forKey: keyPrefix + "flipVertical")
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
+        self.standbyCorner = defaults.string(forKey: keyPrefix + "standbyCorner")
+            .flatMap(StandbyCorner.init(rawValue:)) ?? .off
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
@@ -1322,7 +1343,7 @@ class DisplaySettings: ObservableObject {
         // and the value in memory disagree after a reset.
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical",
-                    "touchEnabled", "connectionMode", "autoStartStreamingOnLaunch", "startupMode"]
+                    "touchEnabled", "standbyCorner", "connectionMode", "autoStartStreamingOnLaunch", "startupMode"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1338,6 +1359,7 @@ class DisplaySettings: ObservableObject {
         flipHorizontal = false
         flipVertical = false
         touchEnabled = true
+        standbyCorner = .off
         connectionMode = .usb
         autoStartStreamingOnLaunch = false
         startupMode = .usb
@@ -1375,6 +1397,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.backgroundColor = .windowBackgroundColor
         window.isMovableByWindowBackground = true
+        window.acceptsMouseMovedEvents = true
         window.center()
         window.contentView = NSHostingView(rootView: SettingsView(
             settings: settings,

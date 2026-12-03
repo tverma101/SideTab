@@ -101,6 +101,8 @@ class VideoDecoder(
 
     @Volatile private var needsKeyframe = true
 
+    @Volatile private var newestQueuedPtsUs = Long.MIN_VALUE
+
     /** True only after the codec has started and is published to frame callers. */
     val isReady: Boolean
         get() = isRunning && codecStarted && decoder != null
@@ -294,6 +296,7 @@ class VideoDecoder(
         // neither may carry over from the codec this one replaces.
         failureSink.reset()
         feedPressure.reset()
+        newestQueuedPtsUs = Long.MIN_VALUE
         val thread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY)
         decoderThread = thread
         try {
@@ -565,6 +568,9 @@ class VideoDecoder(
                 isKeyframe,
                 "waiting for keyframe",
                 waitForKeyframe = true,
+                // Avoid asking the host for a large refresh while the wired
+                // decoder still has no input slot to accept it.
+                requestRefresh = wireless || availableInputBuffers.isNotEmpty(),
             )
             // Waiting for an IDR looks like silence but is a normal state: the
             // host may take a few hundred ms to answer a forced keyframe, and
@@ -578,18 +584,14 @@ class VideoDecoder(
             return
         }
 
-        // Fast path is still non-blocking. Only wait when the callback hand-off
-        // queue is momentarily empty, and never for longer than one 60-Hz frame.
+        // A wired decoder can briefly run out of slots on a large IDR. Give
+        // it time to return one so losing a reference frame doesn't turn a
+        // short stall into a freeze while waiting for a new IDR.
         val generation = decoderGeneration
-        val waitStartedNs = System.nanoTime()
-        var index = pollInputBuffer(generation)
+        val inputWaitMs = if (wireless) 50L else 120L
+        val index = pollInputBuffer(generation, inputWaitMs)
         if (index == null) {
-            val waitedNs = System.nanoTime() - waitStartedNs
-            inputBufferWaitCount++
-            inputBufferWaitSumNs += waitedNs
-            if (waitedNs > inputBufferWaitMaxNs) inputBufferWaitMaxNs = waitedNs
-        }
-        if (index == null) {
+            if (!isRunning || generation != decoderGeneration) return
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
             // the visible cursor tear/glitch. Pause until the requested IDR.
@@ -598,7 +600,7 @@ class VideoDecoder(
             needsKeyframe = true
             if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
                 diagLog(
-                    "Dropping frame (no input buffer after ${INPUT_BUFFER_WAIT_MS}ms, " +
+                    "Dropping frame (no input buffer after ${inputWaitMs}ms, " +
                         "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)",
                 )
             }
@@ -622,19 +624,25 @@ class VideoDecoder(
      * MediaCodec callbacks may still enqueue after release(), so silently
      * discard those references while preserving the bounded wait budget.
      */
-    private fun pollInputBuffer(generation: Long): Int? {
-        val deadlineNs = System.nanoTime() + INPUT_BUFFER_WAIT_MS * 1_000_000L
+    private fun pollInputBuffer(generation: Long, waitMs: Long): Int? {
+        val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
         while (isRunning && decoderGeneration == generation) {
             val ref =
                 availableInputBuffers.poll()
                     ?: run {
-                        val remainingNs = deadlineNs - System.nanoTime()
+                        val waitStartedNs = System.nanoTime()
+                        val remainingNs = deadlineNs - waitStartedNs
                         if (remainingNs <= 0L) return null
                         try {
                             availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             return null
+                        } finally {
+                            val waitedNs = System.nanoTime() - waitStartedNs
+                            inputBufferWaitCount++
+                            inputBufferWaitSumNs += waitedNs
+                            inputBufferWaitMaxNs = maxOf(inputBufferWaitMaxNs, waitedNs)
                         }
                     }
                     ?: return null
@@ -704,6 +712,7 @@ class VideoDecoder(
             inputBuffer.clear()
             inputBuffer.put(frameData, 0, frameSize)
             codec.queueInputBuffer(index, 0, frameSize, frameTimestamp / 1000, 0)
+            newestQueuedPtsUs = frameTimestamp / 1000
             queuedInputCount++
             if (queuedInputCount == STALL_DETECT_INPUT_FRAMES && outputFrameCount == 0L && !stallReported) {
                 stallReported = true
@@ -849,7 +858,11 @@ class VideoDecoder(
     ) {
         val now = System.nanoTime()
         val interval =
-            if (force) FORCE_KEYFRAME_REQUEST_INTERVAL_NS else KEYFRAME_REQUEST_INTERVAL_NS
+            when {
+                force -> FORCE_KEYFRAME_REQUEST_INTERVAL_NS
+                wireless -> KEYFRAME_REQUEST_INTERVAL_NS
+                else -> WIRED_KEYFRAME_REQUEST_INTERVAL_NS
+            }
         if (now - lastKeyframeRequestNs < interval) {
             return
         }
@@ -875,6 +888,9 @@ class VideoDecoder(
                 diagLog("First output frame! size=${info.size}, flags=${info.flags}")
             }
 
+            // Codec progress counts even when an old output isn't presented.
+            feedPressure.onOutputDecoded(watchdogNowMs())
+
             // Decoder PTS is the Android receive timestamp encoded when the
             // frame entered MediaCodec. Releasing an old output without
             // rendering it keeps the codec reference chain intact while
@@ -893,6 +909,7 @@ class VideoDecoder(
                     hasValidLatency = hasValidLatency,
                     isFirstOutput = isFirstOutput,
                     wireless = wireless,
+                    newerFrameQueued = info.presentationTimeUs < newestQueuedPtsUs,
                     maxReasonableLatencyNs = MAX_REASONABLE_LATENCY_NS,
                     maxRenderLatencyNs = MAX_RENDER_LATENCY_NS,
                 )
@@ -910,13 +927,6 @@ class VideoDecoder(
                 updateStats()
                 return
             }
-
-            // The codec produced a frame, so it is demonstrably making
-            // progress: rearm the output-progress watchdog. This happens for
-            // every accepted output, before the CfL hand-off and the surface
-            // render, because the buffer being available is the proof that
-            // matters.
-            feedPressure.onOutputDecoded(watchdogNowMs())
 
             // ByteBuffer mode (CfL): hand the plane-accessible Image to the
             // renderer; it releases the buffer from its render thread via
@@ -1039,8 +1049,8 @@ class VideoDecoder(
         private const val TAG = "VideoDecoder"
         private const val STALL_DETECT_INPUT_FRAMES = 120L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 1_000_000_000L
+        private const val WIRED_KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val FORCE_KEYFRAME_REQUEST_INTERVAL_NS = 200_000_000L
-        private const val INPUT_BUFFER_WAIT_MS = 25L
         private const val MAX_RENDER_LATENCY_NS = 100_000_000L
         private const val MAX_REASONABLE_LATENCY_NS = 2_000_000_000L
         private const val MIN_MAX_INPUT_SIZE = 256 * 1024

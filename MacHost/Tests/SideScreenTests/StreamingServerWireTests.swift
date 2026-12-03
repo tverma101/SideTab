@@ -67,6 +67,9 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(WireMessage.serverSupportsStylus, 13)
         XCTAssertEqual(WireMessage.stylusEvent, 14)
         XCTAssertEqual(WireMessage.clientDecoderLimits, 15)
+        XCTAssertEqual(WireMessage.clientSupportsHostIdle, 16)
+        XCTAssertEqual(WireMessage.hostIdle, 17)
+        XCTAssertEqual(WireMessage.hostActive, 18)
     }
 
     /// Android builds from before the move to 15 still send decoder limits

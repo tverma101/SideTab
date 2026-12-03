@@ -7,6 +7,49 @@ import org.junit.Test
 
 class PowerPolicyTest {
     @Test
+    fun hostIdleDimsAndAllowsSleepThenRestoresTheActivePolicy() {
+        for (wireless in listOf(false, true)) {
+            val input =
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    wireless = wireless,
+                    hostIdle = true,
+                )
+            val standby = PowerPolicy.decide(input)
+            assertTrue(standby.dimWindow)
+            assertFalse(standby.keepScreenOn)
+            assertEquals(0f, standby.requestedRefreshRateHz, 0f)
+
+            val active = PowerPolicy.decide(input.copy(hostIdle = false))
+            assertFalse(active.dimWindow)
+            assertTrue(active.keepScreenOn)
+            assertEquals(if (wireless) 60f else 120f, active.requestedRefreshRateHz, 0f)
+        }
+    }
+
+    @Test
+    fun disconnectedAndBackgroundWindowsDoNotKeepTheDimOverride() {
+        val input =
+            PowerPolicyInput(
+                streaming = true,
+                foreground = true,
+                interactive = true,
+                externallyPowered = true,
+                powerSaveMode = false,
+                maxRefreshRateHz = 120f,
+                hostIdle = true,
+            )
+        assertFalse(PowerPolicy.decide(input.copy(streaming = false)).dimWindow)
+        assertFalse(PowerPolicy.decide(input.copy(foreground = false)).dimWindow)
+        assertFalse(PowerPolicy.decide(input.copy(interactive = false)).dimWindow)
+    }
+
+    @Test
     fun poweredStreamingKeeps120HzRequestDuringBatterySaver() {
         val decision =
             PowerPolicy.decide(
@@ -132,6 +175,30 @@ class PowerPolicyTest {
         assertTrue(decision.keepScreenOn)
         assertTrue(decision.seamlessOnly)
         assertEquals("wireless", decision.reason)
+    }
+
+    @Test
+    fun onlyAForegroundWirelessStreamHoldsTheLowLatencyWifiLock() {
+        fun input(
+            wireless: Boolean,
+            foreground: Boolean = true,
+            interactive: Boolean = true,
+            streaming: Boolean = true,
+        ) = PowerPolicyInput(
+            streaming = streaming,
+            foreground = foreground,
+            interactive = interactive,
+            externallyPowered = true,
+            powerSaveMode = false,
+            maxRefreshRateHz = 120f,
+            wireless = wireless,
+        )
+
+        assertTrue(PowerPolicy.decide(input(wireless = true)).wifiLowLatency)
+        assertFalse(PowerPolicy.decide(input(wireless = false)).wifiLowLatency)
+        assertFalse(PowerPolicy.decide(input(wireless = true, foreground = false)).wifiLowLatency)
+        assertFalse(PowerPolicy.decide(input(wireless = true, interactive = false)).wifiLowLatency)
+        assertFalse(PowerPolicy.decide(input(wireless = true, streaming = false)).wifiLowLatency)
     }
 
     @Test

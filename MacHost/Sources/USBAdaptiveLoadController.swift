@@ -186,7 +186,8 @@ final class USBAdaptiveLoadController {
         frameBytes _: Int,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        guard Int(availableBytes) < Self.criticallyLowSendHeadroomBytes else { return }
+        // Network.framework can return zero when headroom is unavailable.
+        guard availableBytes > 0, Int(availableBytes) < Self.criticallyLowSendHeadroomBytes else { return }
         // Headroom is corroboration, never a one-sample hard downshift. Healthy
         // contentProcessed completions decay this transport strike again.
         recordPressure(

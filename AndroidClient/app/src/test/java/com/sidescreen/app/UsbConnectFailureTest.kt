@@ -10,20 +10,20 @@ import java.net.UnknownHostException
 
 class UsbConnectFailureTest {
     @Test
-    fun refusedConnectionIsMacServerNotRunning() {
+    fun refusedConnectionCanMeanHostModeMismatchOrMissingServer() {
         val failure = UsbConnectFailure.from(ConnectException("Connection refused"))
 
-        assertEquals(UsbConnectFailure.MAC_SERVER_NOT_RUNNING, failure)
+        assertEquals(UsbConnectFailure.USB_BRIDGE_NOT_READY, failure)
     }
 
     @Test
     fun unroutableOrUnknownHostIsCannotReachMac() {
         assertEquals(
-            UsbConnectFailure.CANNOT_REACH_MAC,
+            UsbConnectFailure.USB_BRIDGE_UNREACHABLE,
             UsbConnectFailure.from(NoRouteToHostException("no route to host")),
         )
         assertEquals(
-            UsbConnectFailure.CANNOT_REACH_MAC,
+            UsbConnectFailure.USB_BRIDGE_UNREACHABLE,
             UsbConnectFailure.from(UnknownHostException("host")),
         )
     }
