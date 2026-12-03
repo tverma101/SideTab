@@ -139,9 +139,12 @@ staging, while the installer manages the single user-facing copy at
 
 For Android, the APK built from the current checkout is always
 `AndroidClient/app/build/outputs/apk/debug/app-debug.apk`. Run
-`./scripts/install_android.sh` to rebuild and install that exact output. Files
-under `backups/apk/` are recovery snapshots and should not be selected as
-installers.
+`./scripts/install_android.sh` to rebuild and install that exact output. The
+installer prefers a physical USB transport, can reuse an already-connected
+wireless ADB transport, and can discover a paired wireless-debugging target:
+run `./scripts/connect_wireless_adb.sh` once after pairing, or set
+`SIDESCREEN_ADB_SERIAL=host:port` explicitly. Files under `backups/apk/` are
+recovery snapshots and should not be selected as installers.
 
 > **⚠️ macOS Gatekeeper**
 > If macOS says the app is "damaged", open Terminal and run:
@@ -210,8 +213,8 @@ The backup helper creates a non-overwriting snapshot under
 tracked in Git. Each snapshot includes the available debug and
 release APK outputs, `installed-base.apk` when a connected ADB device has Side
 Screen installed, and `MANIFEST.txt` with version, signing-certificate, source
-revision, device, and SHA-256 details. Set `SIDESCREEN_ADB_SERIAL` when more
-than one Android device is connected.
+revision, device, and SHA-256 details. Set `SIDESCREEN_ADB_SERIAL` to select
+a USB or wireless ADB device when more than one Android device is connected.
 
 If the Mac status says **Authorize tablet**, ADB can see the USB device but
 the tablet has not trusted this Mac yet. Unlock the tablet and accept the USB
