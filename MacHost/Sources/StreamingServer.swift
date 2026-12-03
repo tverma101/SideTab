@@ -1053,9 +1053,21 @@ class StreamingServer {
             if supportsIdle {
                 sendHostIdle(idle, on: expected)
             } else if idle {
-                // Legacy clients clear their video UI on disconnect.
-                expected.cancel()
-                return false
+                // At first publication the absence of tag 16 means "unknown",
+                // not proof of a legacy client: the whole capability preamble
+                // can lose the 250 ms startup race on a cold wireless link.
+                // Standby already suppresses frames, so give the preamble a
+                // short bounded grace before disconnecting a genuinely old peer.
+                frameQueue.asyncAfter(deadline: .now() + .milliseconds(750)) { [weak self, weak expected] in
+                    guard let self, let expected else { return }
+                    guard self.frameSendConnection === expected, self.frameTransportReady else { return }
+                    let (stillIdle, nowSupportsIdle) = self.sessionState.withLock {
+                        ($0.standby, $0.clientSupportsHostIdle)
+                    }
+                    guard stillIdle, !nowSupportsIdle else { return }
+                    self.frameTransportReady = false
+                    expected.cancel()
+                }
             }
             if !idle { frameSendBudget.reset(generation: frameSendGeneration) }
             frameTransportReady = true
@@ -1841,7 +1853,24 @@ class StreamingServer {
 
             case WireMessage.clientSupportsHostIdle:
                 consumeInputBytes(1)
-                sessionState.withLock { $0.clientSupportsHostIdle = true }
+                let firstAdvert = !sessionState.withLock { state -> Bool in
+                    let wasSupported = state.clientSupportsHostIdle
+                    state.clientSupportsHostIdle = true
+                    return wasSupported
+                }
+                if firstAdvert {
+                    // If the startup fallback already published, the first
+                    // capability advertisement still owes the client the
+                    // current idle/active state. If startup is still pending
+                    // this is a no-op and first publication sends it instead.
+                    frameQueue.async { [weak self, weak connection] in
+                        guard let self, let connection,
+                              self.frameSendConnection === connection,
+                              self.frameTransportReady else { return }
+                        let idle = self.sessionState.withLock { $0.standby }
+                        self.sendHostIdle(idle, on: connection)
+                    }
+                }
 
             case WireMessage.clientSupportsFrameMetadata:
                 // One-byte opt-in from newer clients. Keeping this payload-free

@@ -92,6 +92,26 @@ final class DisplayStandbyTests: XCTestCase {
         XCTAssertEqual(configuration.last, 17)
     }
 
+
+    func testDelayedIdleCapabilityInStandbyReceivesCurrentStateInsteadOfDisconnect() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.start()
+        defer { server.stop() }
+
+        XCTAssertTrue(server.setStandby(true, disconnectUnsupported: true))
+
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        // Let the 250 ms startup fallback publish before the capability byte.
+        // The standby grace must treat missing support as unknown rather than
+        // immediately cancelling this capable client as a legacy peer.
+        let configuration = try await receive(13, from: client)
+        XCTAssertEqual(configuration.first, 1)
+        client.send(content: Data([16]), completion: .contentProcessed { _ in })
+        let idle = try await receive(1, from: client)
+        XCTAssertEqual(idle, Data([17]))
+    }
+
     private func connect(to server: StreamingServer) async throws -> NWConnection {
         for _ in 0..<100 {
             if let port = server.boundVideoPort, port != .any {
