@@ -563,7 +563,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc func showSettings() {
-        settingsWindow?.showWindow(nil)
+        settingsWindow?.present()
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor [weak self] in
             self?.refreshStatusIndicators()
