@@ -81,17 +81,34 @@ sidescreen_first_network_serial() {
     '
 }
 
+# Emit every ready transport, physical USB entries first and network entries
+# second. Keeping the complete list lets backup tooling warn when its first
+# target is ambiguous instead of silently discarding the other devices.
+sidescreen_ready_serials() {
+    awk '
+        NR > 1 && $2 == "device" {
+            is_usb = 0
+            for (i = 3; i <= NF; i++) {
+                if ($i ~ /^usb:/) is_usb = 1
+            }
+            if (is_usb) {
+                usb[++usb_count] = $1
+            } else if ($1 ~ /:[0-9]+$/) {
+                network[++network_count] = $1
+            }
+        }
+        END {
+            for (i = 1; i <= usb_count; i++) print usb[i]
+            for (i = 1; i <= network_count; i++) print network[i]
+        }
+    '
+}
+
 # Prefer a physical USB transport, then fall back to a connected network one.
 # Install/backup helpers can target either transport; USB remains first because
 # it is the lower-latency wired validation path.
 sidescreen_first_ready_serial() {
-    local usb
-    usb="$(sidescreen_first_usb_serial)"
-    if [[ -n "$usb" ]]; then
-        printf '%s\n' "$usb"
-        return 0
-    fi
-    sidescreen_first_network_serial
+    sidescreen_ready_serials | awk 'NR == 1 { print; exit }'
 }
 
 # Resolve the first ready transport directly, USB first.

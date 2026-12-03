@@ -109,7 +109,7 @@ if command -v "$ADB_BIN" >/dev/null 2>&1; then
     if [[ -z "$adb_serial" ]]; then
         # USB first, then a Wi-Fi transport: the pre-install snapshot must
         # capture the on-device APK whether the tablet is tethered or paired.
-        ready_devices="$("$ADB_BIN" devices -l 2>/dev/null | sidescreen_first_ready_serial)"
+        ready_devices="$("$ADB_BIN" devices -l 2>/dev/null | sidescreen_ready_serials)"
         ready_count="$(printf '%s\n' "$ready_devices" | sed '/^$/d' | wc -l | tr -d ' ')"
         if [[ "$ready_count" -gt 1 ]]; then
             echo "warning: multiple ADB devices found; backing up the first. Set SIDESCREEN_ADB_SERIAL to choose one." >&2
