@@ -60,12 +60,7 @@ enum LANAddressResolver {
         let now = Date()
         let current = interfaceCandidates()
         let established = recentAddresses.withLock { recorded -> Set<String> in
-            var kept = recorded.filter { now.timeIntervalSince($0.value) <= establishmentTTL }
-            let previouslySeen = Set(kept.keys)
-            for candidate in current where kept[candidate.address] == nil {
-                kept[candidate.address] = now
-            }
-            return previouslySeen
+            noteTenure(&recorded, currentAddresses: current.map(\.address), now: now)
         }
         return current
             .map { candidate in
@@ -77,6 +72,32 @@ enum LANAddressResolver {
                 )
             }
             .sorted { rank($0) < rank($1) }
+    }
+
+    /// Records which of `currentAddresses` were already inside the tenure window
+    /// and writes that window back. `withLock` passes the dictionary `inout`;
+    /// updating a local copy leaves every later pass believing nothing has
+    /// ever been seen, so a just-appeared temporary ranks with an address that
+    /// has been up the whole session.
+    ///
+    /// Addresses still present have their last-seen time moved to `now`. The
+    /// TTL is how long a *missing* address keeps its credit, not a cap on how
+    /// long a stable address may stay established.
+    static func noteTenure(
+        _ recorded: inout [String: Date],
+        currentAddresses: [String],
+        now: Date,
+        ttl: TimeInterval = establishmentTTL
+    ) -> Set<String> {
+        let present = Set(currentAddresses)
+        recorded = recorded.filter { entry in
+            present.contains(entry.key) || now.timeIntervalSince(entry.value) <= ttl
+        }
+        let previouslySeen = Set(recorded.keys)
+        for address in present {
+            recorded[address] = now
+        }
+        return previouslySeen
     }
 
     /// Lowest sorts first: a physical LAN interface, then the address family the

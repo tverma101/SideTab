@@ -434,6 +434,16 @@ class MainActivity : AppCompatActivity() {
         powerSaveMode = powerManager.isPowerSaveMode
         applyPowerPolicy()
 
+        if (!powerManager.isInteractive) {
+            // A dropped USB session is already isConnected == false, so the
+            // branch below never runs. Without this the resume job dials again
+            // when the screen comes back, or recordAttempt spends a retry that
+            // the screen-off was supposed to cancel.
+            usbReconnectJob?.cancel()
+            usbReconnectJob = null
+            usbReconnectPolicy.onSessionEnded()
+        }
+
         if (!isConnected) return
         if (!powerManager.isInteractive) {
             // A screen-off broadcast does not always stop a fullscreen
@@ -1555,8 +1565,16 @@ class MainActivity : AppCompatActivity() {
             val height = displayHeight
             val generation = videoPipelineGeneration
             lifecycleScope.launch(Dispatchers.Default) {
-                decoder.updateResolution(width, height)
+                // releaseVideoPipeline advances this generation and releases the
+                // published decoder. Rebuilding first would attach a new codec
+                // to an instance nobody will publish, and the full-rebuild path
+                // already refuses to do that.
                 if (generation != videoPipelineGeneration) return@launch
+                decoder.updateResolution(width, height)
+                if (generation != videoPipelineGeneration) {
+                    decoder.release()
+                    return@launch
+                }
                 mainDiag("Decoder resolution updated to ${width}x$height")
             }
             return
@@ -2200,7 +2218,6 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 // Let the Mac finish repairing adb reverse before dialing again.
                 delay(USB_RESUME_GRACE_MS)
-                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
                 val stillEligible =
                     dropBelongsToCurrentSession &&
                         activeConnectionGeneration == expectedGeneration &&
@@ -2208,7 +2225,11 @@ class MainActivity : AppCompatActivity() {
                         (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
                         prefs.connectionMode == ConnectionMode.USB &&
                         streamClient == null
+                // Screen-off, background, and a user Disconnect make this
+                // ineligible. Recording first spent one of the four attempts
+                // and then returned without connecting or prompting.
                 if (!stillEligible) return@launch
+                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
                 mainDiag(
                     "USB session resume attempt ${usbReconnectPolicy.attemptCount} " +
                         "(grace ${USB_RESUME_GRACE_MS}ms)",
@@ -2227,12 +2248,17 @@ class MainActivity : AppCompatActivity() {
     private fun connectUsb(
         session: UsbSession,
     ) {
+        // A manual Connect starts from a fresh decoder budget. An auto-resume
+        // that inherited a spent one called disconnect() on the next codec
+        // failure. The USB attempt budget below is separate and stays put.
+        videoRecoveryPolicy.reset()
+        videoFailureNotified = false
         val generation = activeConnectionGeneration + 1
         activeConnectionGeneration = generation
         // session.everConnected stays true on purpose: this IS the resume of a
         // previously live session, so if this attempt also fails to establish, the
         // resulting status(false) drop must still be eligible for the next
-        // bounded attempt. The recovery budget is intentionally not reset here.
+        // bounded attempt. The USB recovery budget is intentionally not reset here.
         streamClient?.disconnect()
         streamClient = null
         releaseVideoPipeline()
@@ -2429,6 +2455,13 @@ class MainActivity : AppCompatActivity() {
         // undone by a backgrounded status callback from the dead client.
         lastUsbSession?.everConnected = false
         stopPingTimer()
+        // The generation bump makes the client's status(false) callback inert,
+        // so it never reaches onStreamDisconnected. Settings Disconnect,
+        // auto-disconnect, and a terminal decoder failure all come through
+        // here; without this the wireless tab stays on Connected and Reconnect
+        // never appears. The wireless Disconnect button calls the same method
+        // again, which is idempotent.
+        val wirelessSession = streamClient?.isWirelessSession == true
         streamClient?.disconnect()
         streamClient = null
         releaseVideoPipeline()
@@ -2468,6 +2501,9 @@ class MainActivity : AppCompatActivity() {
             applyDirectPixelMapping(0, 0)
             binding.textureView.visibility = View.GONE
             applyTextureTransform()
+            if (wirelessSession && ::wirelessController.isInitialized) {
+                wirelessController.onUserDisconnected()
+            }
             if (prefs.connectionMode == ConnectionMode.USB) {
                 startChecklistUpdates()
             }

@@ -236,6 +236,11 @@ alternateHosts = parsed.alternateHosts,
             }
 
             is StreamClient.WirelessConnectError.TokenRejected -> {
+                // status(false) may already have armed Bonjour. Cancel it
+                // before showing the token panel, or the lookup completes and
+                // reconnects with the credential the Mac just rejected.
+                discovery.cancel()
+                discoveryRecoveryInFlight = false
                 discoveryRecoveryArmed = false
                 views.repairTitle.text = activity.getString(R.string.wireless_repair_token_title)
                 views.repairMessage.text =
@@ -249,6 +254,8 @@ alternateHosts = parsed.alternateHosts,
             }
 
             is StreamClient.WirelessConnectError.ProtocolError -> {
+                discovery.cancel()
+                discoveryRecoveryInFlight = false
                 discoveryRecoveryArmed = false
                 views.repairTitle.text = activity.getString(R.string.wireless_repair_protocol_title)
                 views.repairMessage.text =

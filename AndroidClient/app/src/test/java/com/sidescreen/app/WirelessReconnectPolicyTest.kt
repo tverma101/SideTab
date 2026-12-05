@@ -7,6 +7,69 @@ import org.junit.Test
 
 class WirelessReconnectPolicyTest {
     @Test
+    fun theFirstRetryAfterALiveDropIsPatient() {
+        assertEquals(
+            StreamClient.Companion.WirelessReconnectBudget.INITIAL,
+            StreamClient.wirelessReconnectBudget(reconnecting = false, reconnectAttempt = 0),
+        )
+        // The counter increments after the drop, so the first retry is 1.
+        assertEquals(
+            StreamClient.Companion.WirelessReconnectBudget.PATIENT,
+            StreamClient.wirelessReconnectBudget(reconnecting = true, reconnectAttempt = 1),
+        )
+        assertEquals(
+            StreamClient.Companion.WirelessReconnectBudget.SHORT,
+            StreamClient.wirelessReconnectBudget(reconnecting = true, reconnectAttempt = 2),
+        )
+    }
+
+    @Test
+    fun openingTheSocketWithoutAVideoFrameDoesNotRestartTheBudget() {
+        var reconnectAttempt = 0
+        var everConnected = false
+        var iterations = 0
+        var sawPatientRetry = false
+        while (iterations < 30) {
+            val reconnecting = everConnected
+            val budget = StreamClient.wirelessReconnectBudget(reconnecting, reconnectAttempt)
+            if (reconnecting && reconnectAttempt == 1) {
+                assertEquals(StreamClient.Companion.WirelessReconnectBudget.PATIENT, budget)
+                sawPatientRetry = true
+            }
+            if (reconnecting && reconnectAttempt > 1) {
+                assertEquals(StreamClient.Companion.WirelessReconnectBudget.SHORT, budget)
+            }
+            everConnected = true
+            reconnectAttempt =
+                StreamClient.reconnectAttemptAfterSession(
+                    reconnectAttempt,
+                    receivedVideoFrame = false,
+                )
+            reconnectAttempt += 1
+            iterations += 1
+            if (reconnectAttempt >= StreamClient.MAX_WIRELESS_RECONNECT_ATTEMPTS) break
+        }
+        assertTrue(sawPatientRetry)
+        assertEquals(8, iterations)
+        assertEquals(8, reconnectAttempt)
+    }
+
+    @Test
+    fun aDeliveredFrameRearmsASinglePatientRetry() {
+        val afterFrame =
+            StreamClient.reconnectAttemptAfterSession(
+                reconnectAttempt = 6,
+                receivedVideoFrame = true,
+            )
+        val next = afterFrame + 1
+        assertEquals(1, next)
+        assertEquals(
+            StreamClient.Companion.WirelessReconnectBudget.PATIENT,
+            StreamClient.wirelessReconnectBudget(reconnecting = true, reconnectAttempt = next),
+        )
+    }
+
+    @Test
     fun briefWirelessOutageGetsSeveralRecoveryAttempts() {
         assertEquals(8, StreamClient.MAX_WIRELESS_RECONNECT_ATTEMPTS)
     }
@@ -29,6 +92,62 @@ class WirelessReconnectPolicyTest {
         val previous = 10_000_000_000L
         assertFalse(StreamClient.isLongVideoGap(previous, previous + 6_000_000_000L))
         assertTrue(StreamClient.isLongVideoGap(previous, previous + 6_000_000_001L))
+    }
+
+    @Test
+    fun aLiveNetworkLossOnlyUpdatesStatus() {
+        assertEquals(
+            StreamClient.Companion.WirelessLoopOutcome.REPORT_DISCONNECT,
+            StreamClient.wirelessLoopOutcome(
+                cancelled = false,
+                everConnected = true,
+                terminal = StreamClient.WirelessConnectError.NetworkUnreachable,
+            ),
+        )
+    }
+
+    @Test
+    fun aLiveTokenRejectionDropsTheStreamUiAndStillThrows() {
+        assertEquals(
+            StreamClient.Companion.WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW,
+            StreamClient.wirelessLoopOutcome(
+                cancelled = false,
+                everConnected = true,
+                terminal = StreamClient.WirelessConnectError.TokenRejected,
+            ),
+        )
+        assertEquals(
+            StreamClient.Companion.WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW,
+            StreamClient.wirelessLoopOutcome(
+                cancelled = false,
+                everConnected = true,
+                terminal = StreamClient.WirelessConnectError.ProtocolError,
+            ),
+        )
+    }
+
+    @Test
+    fun aConnectThatNeverSucceededStillThrowsWithoutAStatusCallback() {
+        assertEquals(
+            StreamClient.Companion.WirelessLoopOutcome.THROW,
+            StreamClient.wirelessLoopOutcome(
+                cancelled = false,
+                everConnected = false,
+                terminal = StreamClient.WirelessConnectError.TokenRejected,
+            ),
+        )
+    }
+
+    @Test
+    fun userCancelSuppressesTheTerminalSignal() {
+        assertEquals(
+            StreamClient.Companion.WirelessLoopOutcome.CANCELLED,
+            StreamClient.wirelessLoopOutcome(
+                cancelled = true,
+                everConnected = true,
+                terminal = StreamClient.WirelessConnectError.TokenRejected,
+            ),
+        )
     }
 
     @Test

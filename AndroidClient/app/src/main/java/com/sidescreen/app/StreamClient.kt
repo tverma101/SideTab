@@ -425,15 +425,23 @@ class StreamClient(
                     // Later attempts stay short on purpose: by then a cached IP
                     // is probably stale and failing over to the next candidate
                     // quickly is more useful than waiting on it again.
-                    val patient = reconnecting && reconnectAttempt == 0
+                    // The counter is incremented after a drop, so the first
+                    // retry enters as 1, not 0. Comparing with zero made the
+                    // 8 s budget unreachable and every blip gave up inside the
+                    // host's 5 s contender window.
+                    val budget = wirelessReconnectBudget(reconnecting, reconnectAttempt)
                     val connectTimeout =
-                        if (patient) RECONNECT_PATIENT_CONNECT_TIMEOUT_MS
-                        else if (reconnecting) RECONNECT_CONNECT_TIMEOUT_MS
-                        else CONNECT_TIMEOUT_MS
+                        when (budget) {
+                            WirelessReconnectBudget.INITIAL -> CONNECT_TIMEOUT_MS
+                            WirelessReconnectBudget.PATIENT -> RECONNECT_PATIENT_CONNECT_TIMEOUT_MS
+                            WirelessReconnectBudget.SHORT -> RECONNECT_CONNECT_TIMEOUT_MS
+                        }
                     val handshakeTimeout =
-                        if (patient) RECONNECT_PATIENT_HANDSHAKE_TIMEOUT_MS
-                        else if (reconnecting) RECONNECT_HANDSHAKE_TIMEOUT_MS
-                        else HANDSHAKE_TIMEOUT_MS
+                        when (budget) {
+                            WirelessReconnectBudget.INITIAL -> HANDSHAKE_TIMEOUT_MS
+                            WirelessReconnectBudget.PATIENT -> RECONNECT_PATIENT_HANDSHAKE_TIMEOUT_MS
+                            WirelessReconnectBudget.SHORT -> RECONNECT_HANDSHAKE_TIMEOUT_MS
+                        }
                     val generation =
                         openWirelessTransport(
                             token,
@@ -446,7 +454,6 @@ class StreamClient(
 
                     val wasReconnect = everConnected
                     everConnected = true
-                    reconnectAttempt = 0
                     diagLog(
                         if (wasReconnect) {
                             "Wireless session recovered to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
@@ -457,36 +464,54 @@ class StreamClient(
                     onConnectionStatus?.invoke(true)
                     connectControlChannel()
 
-                    receiveData(generation)
+                    // Opening TCP is not a recovered session. Resetting the
+                    // counter here let a host that accepts the handshake and
+                    // then drops before any video frame restart the 8-attempt
+                    // budget forever. A delivered frame is the proof.
+                    try {
+                        receiveData(generation)
+                    } finally {
+                        reconnectAttempt =
+                            reconnectAttemptAfterSession(
+                                reconnectAttempt,
+                                receivedVideoFrame = lastVideoFrameReceivedNs != 0L,
+                            )
+                    }
                     if (!connectionAttemptCancelled) {
                         throw IOException("Wireless stream ended")
                     }
                 } catch (e: WirelessConnectError) {
                     cleanupTransport(stopControl = false)
+                    terminalError = e
+                    // Stop retrying a rejected token or a framing mismatch, and
+                    // stop retrying a host we never reached. Breaking (instead
+                    // of throwing) lets the shared terminal path below emit
+                    // status(false) for a session that had already connected.
+                    // Throwing from here skipped that callback, so the stream
+                    // UI stayed up over the repair panel.
                     if (!everConnected ||
                         e is WirelessConnectError.TokenRejected ||
                         e is WirelessConnectError.ProtocolError
                     ) {
-                        throw e
+                        break
                     }
-                    terminalError = e
                 } catch (e: VideoStreamDesyncException) {
                     // Reachable and recoverable, but not a network problem. It
                     // gets its own arm so the user-facing message and the logs
                     // stop claiming the Mac was unreachable when the truth is
                     // that the two ends disagreed about framing.
                     cleanupTransport(stopControl = false)
-                    if (!everConnected) {
-                        throw WirelessConnectError.ProtocolError
-                    }
                     terminalError = WirelessConnectError.ProtocolError
+                    if (!everConnected) {
+                        break
+                    }
                     Log.w(TAG, "Video stream desynchronised on type ${e.messageType} — reconnecting")
                 } catch (e: IOException) {
                     cleanupTransport(stopControl = false)
-                    if (!everConnected) {
-                        throw WirelessConnectError.NetworkUnreachable
-                    }
                     terminalError = WirelessConnectError.NetworkUnreachable
+                    if (!everConnected) {
+                        break
+                    }
                     Log.w(TAG, "Wireless stream lost: ${e.javaClass.simpleName}: ${e.message}")
                 }
 
@@ -508,14 +533,26 @@ class StreamClient(
             shutdownTouchExecutor()
         }
 
-        if (connectionAttemptCancelled) {
-            return@withContext
+        when (
+            wirelessLoopOutcome(
+                cancelled = connectionAttemptCancelled,
+                everConnected = everConnected,
+                terminal = terminalError,
+            )
+        ) {
+            WirelessLoopOutcome.CANCELLED -> return@withContext
+            // The status callback is the handoff to Bonjour recovery. Also
+            // throwing made MainActivity call onConnectError, which replaced
+            // that recovery with the repair panel and then let the in-flight
+            // lookup connect again anyway.
+            WirelessLoopOutcome.REPORT_DISCONNECT -> onConnectionStatus?.invoke(false)
+            WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW -> {
+                onConnectionStatus?.invoke(false)
+                throw terminalError ?: WirelessConnectError.NetworkUnreachable
+            }
+            WirelessLoopOutcome.THROW ->
+                throw terminalError ?: WirelessConnectError.NetworkUnreachable
         }
-
-        if (everConnected) {
-            onConnectionStatus?.invoke(false)
-        }
-        throw terminalError ?: WirelessConnectError.NetworkUnreachable
     }
 
     private fun openWirelessTransport(
@@ -1731,6 +1768,78 @@ class StreamClient(
         private const val FRAME_FLAG_KEYFRAME = 1
         private const val KEYFRAME_REQUEST_FLAG_FORCE = 1
         private const val PAIRING_TOKEN_SIZE = 32
+
+        /**
+         * How [connectWireless] finishes.
+         *
+         * A session that already reached the receive loop must always emit
+         * `onConnectionStatus(false)` so the activity leaves fullscreen.
+         * A plain network loss stops there: the status callback owns Bonjour
+         * recovery, and a second thrown error starts a competing one.
+         * Token rejection and protocol failure still throw after that status
+         * update, because the repair panel is specific and must not be
+         * replaced by a reconnect to the same rejected credential.
+         * A connect that never succeeded has no status callback to clear.
+         */
+        /**
+         * Timeouts for one wireless connect attempt.
+         *
+         * [INITIAL] is the first try, before any session has existed.
+         * [PATIENT] is the first retry after a live drop: it has to outlast
+         * the host's 5 s authenticated-contender window.
+         * [SHORT] is every later retry, so a stale cached address fails over.
+         */
+        internal enum class WirelessReconnectBudget {
+            INITIAL,
+            PATIENT,
+            SHORT,
+        }
+
+        internal fun wirelessReconnectBudget(
+            reconnecting: Boolean,
+            reconnectAttempt: Int,
+        ): WirelessReconnectBudget {
+            if (!reconnecting) return WirelessReconnectBudget.INITIAL
+            return if (reconnectAttempt <= 1) {
+                WirelessReconnectBudget.PATIENT
+            } else {
+                WirelessReconnectBudget.SHORT
+            }
+        }
+
+        /**
+         * Attempt count to keep after a transport that opened.
+         * A video frame means the session worked, so the next drop gets a
+         * fresh budget. A handshake that never delivered video does not.
+         */
+        internal fun reconnectAttemptAfterSession(
+            reconnectAttempt: Int,
+            receivedVideoFrame: Boolean,
+        ): Int = if (receivedVideoFrame) 0 else reconnectAttempt
+
+        internal enum class WirelessLoopOutcome {
+            CANCELLED,
+            REPORT_DISCONNECT,
+            REPORT_DISCONNECT_AND_THROW,
+            THROW,
+        }
+
+        internal fun wirelessLoopOutcome(
+            cancelled: Boolean,
+            everConnected: Boolean,
+            terminal: WirelessConnectError?,
+        ): WirelessLoopOutcome {
+            if (cancelled) return WirelessLoopOutcome.CANCELLED
+            if (!everConnected) return WirelessLoopOutcome.THROW
+            val identityFailure =
+                terminal is WirelessConnectError.TokenRejected ||
+                    terminal is WirelessConnectError.ProtocolError
+            return if (identityFailure) {
+                WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW
+            } else {
+                WirelessLoopOutcome.REPORT_DISCONNECT
+            }
+        }
 
         internal fun reconnectDelayMs(attempt: Int): Long {
             val shift = (attempt - 1).coerceIn(0, 20)

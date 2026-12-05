@@ -563,10 +563,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Adopt a freshly minted pairing token on a listener that is already up.
     /// Without this the settings window can only show the new QR after a full
-    /// Stop/Start, because the listener snapshots the token at start.
+    /// Stop/Start, because the listener snapshots the token at start. The
+    /// Bonjour instance name is that same token, so the advertisement has to
+    /// move with it; auth alone leaves discovery searching for the old name.
     @MainActor
     func adoptPairingToken(_ token: Data) {
         streamingServer?.expectedAuthToken = token
+        streamingServer?.updateAdvertisedServiceName(WirelessServiceIdentity.name(for: token))
     }
 
     /// Refresh permission state without opening a system prompt. Screen capture

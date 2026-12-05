@@ -202,15 +202,19 @@ final class USBAdaptiveLoadController {
     /// work is spending multiple frame periods inside the host capture/encode
     /// pipeline even when TCP itself is draining normally. Two consecutive
     /// over-budget encoded frames are required before a one-tier downshift.
+    ///
+    /// `generation` is the transport generation captured when the frame was
+    /// submitted. A callback from a connection that has already been replaced
+    /// must not strike, or downshift, the session that is live now.
     func observeEncodedFrameAge(
+        generation: UInt64,
         ageNs: UInt64,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        var generation: UInt64 = 0
         var shouldDownshift = false
 
         lock.lock()
-        guard state.active, state.generation != 0 else {
+        guard state.active, state.generation == generation else {
             lock.unlock()
             return
         }
@@ -237,7 +241,6 @@ final class USBAdaptiveLoadController {
             state.encodeAgeStrikes + 1
         )
         if state.encodeAgeStrikes >= Self.encodeAgeStrikesForDownshift {
-            generation = state.generation
             state.encodeAgeStrikes = 0
             shouldDownshift = true
         }

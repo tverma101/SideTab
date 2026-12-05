@@ -48,6 +48,9 @@ object WirelessFreshnessPolicy {
             val effective = if (hasValidLatency) decodedLatencyNs else Long.MAX_VALUE
             return shouldRender(effective, isFirstFrame = false)
         }
-        return !hasValidLatency || decodedLatencyNs <= maxRenderLatencyNs
+        // USB's looser ceiling is maxRenderLatencyNs. An age past the
+        // decoder's own comparable range is still not a frame to paint: the
+        // old `!hasValidLatency` short-circuit rendered exactly those.
+        return hasValidLatency && decodedLatencyNs <= maxRenderLatencyNs
     }
 }

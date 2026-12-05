@@ -152,7 +152,10 @@ struct SettingsView: View {
                 // Connection mode picker — pinned, NOT scrollable.
                 HStack(spacing: 6) {
                     ForEach(ConnectionMode.allCases, id: \.self) { mode in
-                        Button(action: { settings.connectionMode = mode }) {
+                        Button(action: {
+                            guard settings.connectionMode != mode else { return }
+                            settings.connectionMode = mode
+                        }) {
                             HStack(spacing: 4) {
                                 Image(systemName: mode == .usb ? "cable.connector" : "wifi")
                                 Text(mode == .usb ? "USB" : "Wireless")
@@ -1641,7 +1644,7 @@ struct WirelessSection: View {
             Button("Reset", role: .destructive) { resetToken() }
         } message: {
             Text(runtime.isRunning
-                 ? "This forgets every paired device and mints a new pairing token. The listener that is running right now keeps accepting the current token, so stop the server and start it again before anyone scans the new QR."
+                 ? "This forgets every paired device and mints a new pairing token. The server keeps running and advertises the new token. Paired tablets need to scan the new QR before they can reconnect."
                  : "This will disconnect all paired devices. They will need to scan the new QR to connect again.")
         }
     }
