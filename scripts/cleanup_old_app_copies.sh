@@ -4,7 +4,7 @@ set -euo pipefail
 # Remove only SideScreen installer snapshots from the user install directory.
 # The helper is intentionally narrow: it does not search the whole disk, touch
 # other applications, or empty the Trash.
-INSTALL_ROOT="${SIDESCREEN_INSTALL_ROOT:-${HOME:?HOME is not set}/Applications}"
+INSTALL_ROOT="${SIDESCREEN_INSTALL_ROOT:-/Applications}"
 MODE="dry-run"
 
 usage() {

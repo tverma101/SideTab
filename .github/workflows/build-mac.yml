@@ -21,6 +21,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Validate menu-bar packaging invariants
+        run: scripts/check_macos_menu_bar_packaging.sh
+
       - name: Verify repository version metadata
         run: |
           set -euo pipefail

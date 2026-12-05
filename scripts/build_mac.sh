@@ -24,6 +24,8 @@ if [[ "$PLIST_VERSION" != "$VERSION" || "$PLIST_BUILD_VERSION" != "$VERSION" ]];
   exit 1
 fi
 
+"$SCRIPT_DIR/check_macos_menu_bar_packaging.sh"
+
 SOURCE_COMMIT=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 SOURCE_BRANCH=$(git -C "$ROOT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 SOURCE_TREE_STATE=dirty
@@ -87,47 +89,10 @@ if [ -f "$ROOT_DIR/MacHost/Resources/AppIcon.icns" ]; then
     echo "  ✓ App icon copied"
 fi
 
-# Create Info.plist
-cat > "$APP_DIR/Contents/Info.plist" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>SideScreen</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.sidescreen.app</string>
-    <key>CFBundleName</key>
-    <string>Side Screen</string>
-    <key>CFBundleDisplayName</key>
-    <string>SideTab</string>
-    <key>CFBundleVersion</key>
-    <string>$VERSION</string><!-- VERSION -->
-    <key>CFBundleShortVersionString</key>
-    <string>$VERSION</string><!-- VERSION -->
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSUIElement</key>
-    <false/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSSupportsAutomaticGraphicsSwitching</key>
-    <true/>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>SideTab needs screen recording access to capture your virtual display and stream it to your Android device.</string>
-    <key>NSLocalNetworkUsageDescription</key>
-    <string>SideTab needs Local Network access so your Android tablet can connect to the Mac over WiFi for wireless mode. Without this, only USB-tethered connections work.</string>
-    <key>NSBonjourServices</key>
-    <array>
-        <string>_sidescreen._tcp</string>
-    </array>
-</dict>
-</plist>
-EOF
+# Copy the canonical bundle metadata. Keeping one plist prevents dev and
+# release builds from drifting back to a Dock-app/menu-bar-breaking identity.
+cp "$ROOT_DIR/MacHost/Info.plist" "$APP_DIR/Contents/Info.plist"
+"$SCRIPT_DIR/check_macos_menu_bar_packaging.sh" --app "$APP_DIR"
 
 # Keep a stable designated requirement so TCC approval survives rebuilds.
 echo "Code signing (stable local identity)..."
