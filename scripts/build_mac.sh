@@ -38,13 +38,6 @@ echo "Building version $VERSION..."
 
 cd "$ROOT_DIR/MacHost"
 
-# Kill running instance
-echo "Stopping running SideTab..."
-# Match the executable name only; a broad `pkill -f SideScreen` can also
-# match this build script because the checkout path contains SideScreen.
-pkill -x SideScreen 2>/dev/null || true
-sleep 0.5
-
 # Keep each architecture in its own SwiftPM scratch tree. SwiftPM's current
 # `out/Products/Release` layout is shared by sequential `--arch` builds, so a
 # single scratch path silently overwrites the first architecture before lipo.
@@ -98,9 +91,6 @@ cp "$ROOT_DIR/MacHost/Info.plist" "$APP_DIR/Contents/Info.plist"
 echo "Code signing (stable local identity)..."
 "$SCRIPT_DIR/sign_mac_app.sh" "$APP_DIR"
 echo "  ✓ App signed"
-
-echo "Cleaning stale installed app snapshots..."
-"$SCRIPT_DIR/cleanup_old_app_copies.sh" --apply
 
 echo ""
 echo "Build successful!"

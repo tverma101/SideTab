@@ -2,7 +2,7 @@ import XCTest
 @testable import SideScreen
 
 final class EncoderGOPPolicyTests: XCTestCase {
-    func testLegacyUSBThirtyAndSixtyKeepOneSecondSafetyGOP() {
+    func testUSBThirtyAndSixtyUseDifferentSafetyGOPs() {
         XCTAssertEqual(
             EncoderGOPPolicy.safetySeconds(
                 isWireless: false,
@@ -17,7 +17,7 @@ final class EncoderGOPPolicyTests: XCTestCase {
                 frameRate: 60,
                 adaptiveUSBEnabled: true
             ),
-            1
+            3
         )
     }
 

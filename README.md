@@ -107,6 +107,10 @@ Configure resolution (up to 4K/8K), frame rate (30–120 FPS; 60 FPS is the curr
 
 While SideTab is streaming in the foreground over USB, the Android client requests the panel's 120 Hz mode when the tablet is externally powered — even with Android Battery Saver on — and 60 Hz on battery to reduce display, decoder and thermal load. Wireless streams keep a seamless-only 60 Hz request. When the app is backgrounded, the screen is off, or the session ends, SideTab clears its frame-rate and screen-on requests; an unattended session disconnects after the configured grace period (`adb shell settings put system sidescreen_auto_disconnect_secs <N>`, default 300), capped at 30 seconds on battery. The Mac host must still be set to 120 FPS for the stream itself to carry 120 frames per second.
 
+### macOS Hot Corners
+
+To pause Mac capture with a native Hot Corner, open **System Settings > Desktop & Dock > Hot Corners** and assign **Put Display to Sleep**. SideTab pauses capture when macOS puts its displays to sleep, then requests a fresh keyframe on wake. This is a system display action, not a tablet-only dimmer; SideTab does not register or change any corner assignments. If the Mac itself goes to sleep, SideTab also pauses the stream until the Mac and its displays wake. Older tablet builds reconnect instead of showing standby.
+
 ### Headless / portable Mac
 
 Run a Mac with no display of its own — a Mac Studio or Mini on the go, or a laptop in clamshell — using the tablet as its only screen. Enable Launch at Login and Auto-start streaming, and the Mac boots straight into serving the tablet, with nothing to press on the Mac.
@@ -173,7 +177,7 @@ installers.
 git clone https://github.com/tverma101/SideTab.git
 cd SideTab
 
-# macOS (universal signed app bundle; also removes stale local app snapshots)
+# macOS (universal signed app bundle; does not stop or replace the installed app)
 ./scripts/build_mac.sh
 
 # Optional: install exactly one user-facing copy under /Applications

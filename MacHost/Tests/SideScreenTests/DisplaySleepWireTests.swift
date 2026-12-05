@@ -1,0 +1,193 @@
+import Foundation
+import Network
+import XCTest
+@testable import SideScreen
+
+final class DisplaySleepWireTests: XCTestCase {
+    func testSleepAndWakeOrderOnCapableConnection() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.start()
+        defer { server.stop() }
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        client.send(content: Data([16]), completion: .contentProcessed { _ in })
+
+        let config = try await receive(13, from: client)
+        XCTAssertEqual(config.first, 1)
+        client.send(content: Data([4, 0, 0, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { _ in })
+        let pong = try await receive(9, from: client)
+        XCTAssertEqual(pong, Data([5, 0, 0, 0, 0, 0, 0, 0, 0]))
+
+        var live = false
+        for _ in 0..<100 where !live {
+            live = server.currentSessionSnapshot().live
+            if !live {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        XCTAssertTrue(live)
+
+        let beforeSleep = WirelessTransportPressure.currentGeneration
+        server.setDisplaySleeping(true)
+        server.sendFrame(Data([0x11]), timestamp: 0, isKeyframe: true, transportGeneration: beforeSleep)
+        let idle = try await receive(1, from: client)
+        XCTAssertEqual(idle, Data([17]))
+        server.setDisplaySleeping(false)
+        let afterWake = WirelessTransportPressure.currentGeneration
+        XCTAssertNotEqual(beforeSleep, afterWake)
+        server.sendFrame(Data([0x22]), timestamp: 0, isKeyframe: true, transportGeneration: beforeSleep)
+        server.sendFrame(Data([0x33]), timestamp: 0, isKeyframe: false, transportGeneration: afterWake)
+        server.sendFrame(Data([0x44]), timestamp: 0, isKeyframe: true, transportGeneration: afterWake)
+        let resumed = try await receive(7, from: client)
+        XCTAssertEqual(resumed, Data([18, 0, 0, 0, 0, 1, 0x44]))
+        // Check after the new chain is established: a stale marker at this
+        // point would suppress the next dependent frame, not just be masked by the wake IDR.
+        server.sendFrame(Data(count: StreamingServer.maxFrameBytes + 1), timestamp: 0, isKeyframe: false, transportGeneration: beforeSleep)
+        server.sendFrame(Data([0x55]), timestamp: 0, isKeyframe: false, transportGeneration: afterWake)
+        let dependent = try await receive(6, from: client)
+        XCTAssertEqual(dependent, Data([0, 0, 0, 0, 1, 0x55]))
+    }
+
+    func testOversizedReferenceIsNotSentAndBlocksDependentFramesUntilSync() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let reduced = expectation(description: "oversized frame requests bitrate fallback")
+        let recovery = expectation(description: "stationary stream requests a fresh IDR")
+        server.start()
+        defer { server.stop() }
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        client.send(content: Data([4, 0, 0, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { _ in })
+        _ = try await receive(13, from: client)
+        _ = try await receive(9, from: client)
+
+        var live = false
+        for _ in 0..<100 where !live {
+            live = server.currentSessionSnapshot().live
+            if !live {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        XCTAssertTrue(live)
+
+        let generation = WirelessTransportPressure.currentGeneration
+        server.sendFrame(Data([0x11]), timestamp: 0, isKeyframe: true, transportGeneration: generation)
+        let initial = try await receive(6, from: client)
+        XCTAssertEqual(initial, Data([0, 0, 0, 0, 1, 0x11]))
+        server.onOversizedFrame = { token in
+            XCTAssertEqual(token, generation)
+            reduced.fulfill()
+        }
+        server.onKeyframeRequested = { force in
+            XCTAssertTrue(force)
+            recovery.fulfill()
+        }
+        server.sendFrame(Data(count: StreamingServer.maxFrameBytes + 1), timestamp: 0, isKeyframe: false, transportGeneration: generation)
+        server.sendFrame(Data([0x22]), timestamp: 0, isKeyframe: false, transportGeneration: generation)
+        await fulfillment(of: [reduced, recovery], timeout: 2)
+        server.sendFrame(Data([0x33]), timestamp: 0, isKeyframe: true, transportGeneration: generation)
+        server.sendFrame(Data([0x44]), timestamp: 0, isKeyframe: false, transportGeneration: generation)
+        let after = try await receive(12, from: client)
+        XCTAssertEqual(after, Data([0, 0, 0, 0, 1, 0x33, 0, 0, 0, 0, 1, 0x44]))
+    }
+
+    func testLegacyPeerReceivesNoUnknownStateMessage() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.setDisplaySleeping(true)
+        server.start()
+        defer { server.stop() }
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        let config = try await receive(13, from: client)
+        XCTAssertEqual(config.first, 1)
+        let eof = try await receive(1, from: client)
+        XCTAssertTrue(eof.isEmpty)
+    }
+
+    func testLateCapabilityWhileAsleepReceivesIdleBeforeAnyVideo() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.setDisplaySleeping(true)
+        server.start()
+        defer { server.stop() }
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        let config = try await receive(13, from: client)
+        XCTAssertEqual(config.first, 1)
+        client.send(content: Data([16]), completion: .contentProcessed { _ in })
+        let idle = try await receive(1, from: client)
+        XCTAssertEqual(idle, Data([17]))
+    }
+
+    func testTouchIsIgnoredDuringDisplaySleepButPingsAndWakeInputStillWork() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let awakeInput = expectation(description: "awake touch")
+        let idleInput = expectation(description: "standby touch must not reach the host")
+        idleInput.isInverted = true
+        server.onTouchEvent = { x, _, _, _, _, _ in
+            if x == 0.5 { idleInput.fulfill() } else { awakeInput.fulfill() }
+        }
+        server.start()
+        defer { server.stop() }
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+        client.send(content: Data([16]), completion: .contentProcessed { _ in })
+        _ = try await receive(13, from: client)
+
+        server.setDisplaySleeping(true)
+        let idle = try await receive(1, from: client)
+        XCTAssertEqual(idle, Data([17]))
+        let ping: [UInt8] = [4, 0, 0, 0, 0, 0, 0, 0, 0]
+        client.send(content: touchPacket(x: 0.5) + Data(ping), completion: .contentProcessed { _ in })
+        let pong = try await receive(9, from: client)
+        XCTAssertEqual(pong, Data([5, 0, 0, 0, 0, 0, 0, 0, 0]))
+
+        server.setDisplaySleeping(false)
+        let active = try await receive(1, from: client)
+        XCTAssertEqual(active, Data([18]))
+        client.send(content: touchPacket(x: 0.25), completion: .contentProcessed { _ in })
+        await fulfillment(of: [awakeInput, idleInput], timeout: 1)
+    }
+
+    private func touchPacket(x: Float) -> Data {
+        var result = Data([2, 1])
+        for value in [x.bitPattern, Float(0.5).bitPattern, UInt32(0)] {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { result.append(contentsOf: $0) }
+        }
+        return result
+    }
+
+    private func connect(to server: StreamingServer) async throws -> NWConnection {
+        for _ in 0..<100 {
+            if let port = server.boundVideoPort, port != .any {
+                let client = NWConnection(host: .ipv4(.loopback), port: port, using: .tcp)
+                client.start(queue: .global())
+                return client
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw TestError.bindTimedOut
+    }
+
+    private func receive(_ bytes: Int, from client: NWConnection) async throws -> Data {
+        try await ScreenCapture.withBoundedTimeout(seconds: 3, description: "display sleep test receive") {
+            try await withCheckedThrowingContinuation { continuation in
+                client.receive(minimumIncompleteLength: bytes, maximumLength: bytes) { data, _, complete, error in
+                    if let error, !(error == .posix(.ECONNRESET) && data == nil) {
+                        continuation.resume(throwing: error)
+                    } else if let data {
+                        continuation.resume(returning: data)
+                    } else if complete || error == .posix(.ECONNRESET) {
+                        continuation.resume(returning: Data())
+                    } else {
+                        continuation.resume(throwing: TestError.missingPacket)
+                    }
+                }
+            }
+        }
+    }
+
+    private enum TestError: Error {
+        case bindTimedOut
+        case missingPacket
+    }
+}

@@ -166,13 +166,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatusIndicators() {
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
+        let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
 
         // A hidden, disconnected service still checks for a replug so it can
         // repair adb reverse, but it does not need the visible checklist's
-        // two-second cadence. Skip completed live sessions entirely; the
-        // disconnect callback re-enables the background probe on the next tick.
+        // two-second cadence. Skip actively streaming sessions; a standby
+        // session's quiet socket is not proof that the USB cable and reverse
+        // mapping are still present, so it keeps the existing 10s probe cadence.
         if !settingsVisible {
-            if runtime.clientConnected { return }
+            if runtime.clientConnected && !usbDisplaySleeping { return }
             let now = DispatchTime.now().uptimeNanoseconds
             if lastBackgroundStatusRefreshNs > 0,
                now >= lastBackgroundStatusRefreshNs,
@@ -207,12 +209,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Once the loopback stream is live, it is already proof that the
-        // selected USB reverse mapping works. Do not keep spawning adb while
-        // the latency-sensitive capture/send path is active. If the cable or
-        // reverse socket actually disappears, the Network.framework terminal
-        // callback clears clientConnected and the next tick resumes repair.
-        if runtime.isRunning && runtime.clientConnected {
+        // Once the loopback stream is actively streaming, it is already proof
+        // that the selected USB reverse mapping works. Do not keep spawning adb
+        // while the latency-sensitive capture/send path is active. During
+        // display standby there are no video bytes to prove the cable path, so
+        // the existing cadenced probe continues instead of trusting a quiet socket.
+        if runtime.isRunning && runtime.clientConnected && !usbDisplaySleeping {
             runtime.adbInstalled = true
             runtime.usbDeviceConnected = true
             runtime.usbDeviceStatus = .connected(serial: nil)
@@ -898,6 +900,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let published = await MainActor.run { () -> Bool in
                 guard self.startGeneration.isCurrent(token) else { return false }
                 self.streamingServer = server
+                capture.onDisplaySleepChanged = { [weak self, weak server, weak capture] sleeping in
+                    guard let self, let server, let capture,
+                          self.streamingServer === server, self.screenCapture === capture else { return }
+                    server.setDisplaySleeping(sleeping)
+                    if sleeping { self.releaseActiveInput() }
+                }
+                server.setDisplaySleeping(capture.displaySleeping)
                 self.serverEventGate.adopt(server)
                 return true
             }
@@ -948,10 +957,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
-                    // Stylus state is main-confined and this posts a mouse-up:
-                    // a disconnect in the middle of an S Pen drag otherwise left
-                    // the button logically down until the user clicked again.
-                    self.releaseStylusIfNeeded()
+                    self.releaseActiveInput()
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
@@ -1176,7 +1182,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if virtualDisplayManager === attempt.virtualDisplayManager { virtualDisplayManager = nil }
 
         guard clearingSettings else { return }
-        releaseStylusIfNeeded()
+        releaseActiveInput()
         runtime.isRunning = false
         runtime.displayCreated = false
         runtime.clientConnected = false
@@ -1393,6 +1399,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         stylusIsDown = false
         stylusUsesRightButton = false
         debugLog("S PEN released during connection/server cleanup")
+    }
+
+    @MainActor
+    private func releaseActiveInput() {
+        releaseStylusIfNeeded()
+        cancelLongPressTimer()
+        stopMomentumScroll()
+        if gestureState == .dragging { injectMouseUp(at: touchLastPosition) }
+        gestureState = .idle
+        lastTapTime = 0
     }
 
     private func injectStylusMouseDown(at point: CGPoint, pressure: Float, tilt: Float, orientation: Float) {

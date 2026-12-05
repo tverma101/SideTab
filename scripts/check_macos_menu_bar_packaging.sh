@@ -98,6 +98,9 @@ grep -Fq 'INSTALL_ROOT="${SIDESCREEN_INSTALL_ROOT:-/Applications}"' "$INSTALL_SC
 if grep -Fq '<key>LSUIElement</key>' "$ROOT_DIR/scripts/build_mac.sh" "$ROOT_DIR/scripts/dev-test.sh"; then
     fail "build scripts must copy MacHost/Info.plist instead of embedding a divergent plist"
 fi
+if grep -Eq 'pkill|cleanup_old_app_copies\.sh' "$ROOT_DIR/scripts/build_mac.sh"; then
+    fail "build_mac.sh must not stop the running app or prune installed app copies"
+fi
 
 if [ -n "$APP_PATH" ]; then
     BUNDLE_PLIST="$APP_PATH/Contents/Info.plist"

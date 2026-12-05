@@ -101,7 +101,7 @@ class VideoEncoder {
         var config: SessionConfig
         /// The VT output callback is documented to run on another thread, so the
         /// sink is read under the same lock that publishes it.
-        var onEncodedFrame: ((Data, UInt64, Bool) -> Void)?
+        var onEncodedFrame: ((Data, UInt64, Bool, UInt64) -> Void)?
     }
 
     /// The session handle is swapped by the settings thread while the encode
@@ -111,6 +111,8 @@ class VideoEncoder {
     private struct SessionHandle: @unchecked Sendable {
         let session: VTCompressionSession
         let hdrSignalled: Bool
+        var targetMbps: Int
+        var lastSafetyAttemptNs: UInt64? = nil
     }
 
     private let width: Int
@@ -165,8 +167,8 @@ class VideoEncoder {
 
     private let submittedFrames = OSAllocatedUnfairLock(initialState: SubmittedFrameTable())
 
-    /// data, timestamp, isKeyframe
-    var onEncodedFrame: ((Data, UInt64, Bool) -> Void)? {
+    /// data, timestamp, isKeyframe, submitted transport generation
+    var onEncodedFrame: ((Data, UInt64, Bool, UInt64) -> Void)? {
         get { stateLock.withLock { $0.onEncodedFrame } }
         set { stateLock.withLock { $0.onEncodedFrame = newValue } }
     }
@@ -225,6 +227,41 @@ class VideoEncoder {
         }
     }
 
+    /// Reduce the live target before retrying a USB frame that exceeded the
+    /// client's size limit. The next encoder session uses the saved setting.
+    @discardableResult
+    func reduceBitrateForOversizedFrame(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Int? {
+        guard !wireless else { return nil }
+        let reducedTarget = sessionLock.withLock { handle -> Int? in
+            guard var current = handle else { return nil }
+            if let last = current.lastSafetyAttemptNs,
+               nowNs < last || nowNs - last < 1_000_000_000 { return nil }
+            let next = min(100, max(6, current.targetMbps / 2))
+            guard next < current.targetMbps else { return nil }
+            handle?.lastSafetyAttemptNs = nowNs
+
+            let rate = (next * 1_000_000) as CFNumber
+            let status = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_AverageBitRate, value: rate)
+            guard status == noErr else {
+                debugLog("USB oversized-frame recovery: rate change failed (status=\(status))")
+                return nil
+            }
+            let limits = [(next + next / 2) * 1_000_000 / 8, 1] as CFArray
+            let limitStatus = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+            if limitStatus != noErr {
+                debugLog("USB oversized-frame recovery: peak limit rejected (status=\(limitStatus))")
+            }
+            current.targetMbps = next
+            current.lastSafetyAttemptNs = nowNs
+            handle = current
+            return next
+        }
+        if let reducedTarget {
+            debugLog("USB oversized-frame recovery: encoder target limited to \(reducedTarget)Mbps")
+        }
+        return reducedTarget
+    }
+
     /// Force the next encoded frame to be an IDR (sync) frame.
     /// Used when a fresh client connects so its decoder can start immediately
     /// instead of waiting up to one full GOP for the next scheduled keyframe.
@@ -259,7 +296,11 @@ class VideoEncoder {
         case noSession
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime) {
+    func encode(
+        pixelBuffer: CVPixelBuffer,
+        presentationTimeStamp: CMTime,
+        transportGeneration: UInt64 = WirelessTransportPressure.currentGeneration
+    ) {
         // A pooled HDR buffer must not go back into the pool until VideoToolbox
         // is done reading it. The lease rides along as sourceFrameRefcon and is
         // released by the output callback; a skipped or failed encode has no
@@ -299,7 +340,6 @@ class VideoEncoder {
         // the closure stays Sendable: the lock, not the wrapper, is what orders
         // the submit against a concurrent teardown.
         let image = SendableImageBuffer(pixelBuffer)
-        let transportGeneration = WirelessTransportPressure.currentGeneration
         let inserted = submittedFrames.withLock {
             $0.insert(generation: transportGeneration, leaseID: leaseID)
         }
@@ -573,9 +613,9 @@ class VideoEncoder {
         // input. Wi-Fi already uses a five-second periodic safety GOP. Adaptive
         // high-refresh USB now uses the same interval: at a 1-FPS clean-screen
         // keepalive, a one-second keyframe-duration limit would otherwise turn
-        // essentially every idle frame into an IDR. Legacy 30/60-Hz USB keeps
-        // its existing one-second cadence. SideScreen_exp_gop still overrides
-        // the frame-count interval explicitly.
+        // essentially every idle frame into an IDR. USB at 60 Hz spreads
+        // large keyframes across three seconds; 30 Hz still uses one second.
+        // SideScreen_exp_gop still overrides the frame-count interval.
         let expGop = UserDefaults.standard.object(forKey: "SideScreen_exp_gop") as? Int
         let adaptiveUSBEnabled = !isWireless && USBAdaptiveFramePacer.isEnabled(maxFPS: config.frameRate)
         let safetyGopSeconds = EncoderGOPPolicy.safetySeconds(
@@ -620,7 +660,7 @@ class VideoEncoder {
         let mode = config.gamingBoost ? "🎮 GAMING BOOST" : config.quality.uppercased()
         let codecName = codec == .hevc ? "H.265" : "H.264"
         debugLog("VideoToolbox encoder configured (" + codecName + ", quality=" + mode + ", " + String(config.frameRate) + "fps)")
-        return SessionHandle(session: session, hdrSignalled: hdrSignalled)
+        return SessionHandle(session: session, hdrSignalled: hdrSignalled, targetMbps: targetMbps)
     }
 
     private static func clampBitrateMbps(_ value: Int?) -> Int? {
@@ -712,7 +752,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         HDRConverter.release(leaseID: leaseID)
     }
 
-    guard status == noErr,
+    guard status == noErr, let submitted,
           let sampleBuffer = sampleBuffer else {
         return
     }
@@ -727,9 +767,9 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
 
     let timestamp = frameTimestampNanoseconds(sampleBuffer)
     let encodeCompletedNs = DispatchTime.now().uptimeNanoseconds
-    if let generation = submitted?.transportGeneration, encodeCompletedNs >= timestamp {
+    if encodeCompletedNs >= timestamp {
         USBAdaptiveLoadController.shared.observeEncodedFrameAge(
-            generation: generation,
+            generation: submitted.transportGeneration,
             ageNs: encodeCompletedNs - timestamp,
             nowNs: encodeCompletedNs
         )
@@ -773,7 +813,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     )
 
     encoder.noteEncodedOutput()
-    encoder.onEncodedFrame?(frameData, timestamp, isKeyframe)
+    encoder.onEncodedFrame?(frameData, timestamp, isKeyframe, submitted.transportGeneration)
 }
 
 extension VideoEncoder {

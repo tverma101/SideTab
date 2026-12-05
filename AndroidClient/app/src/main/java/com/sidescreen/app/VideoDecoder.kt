@@ -57,9 +57,10 @@ class VideoDecoder(
     // checks the queue. Treating that normal hand-off race as frame loss is
     // especially destructive for HEVC: one discarded P-frame invalidates the
     // reference chain and the forced IDR used to recover creates another large
-    // decode burst. Wait for at most three 120-Hz frame periods instead. The wait
-    // also provides bounded backpressure to the socket when a producer burst
-    // briefly outruns the hardware decoder.
+    // decode burst. USB waits long enough for post-IDR slots to return, while
+    // wireless keeps its tighter latency bound. The wait also provides bounded
+    // backpressure to the socket when a producer burst briefly outruns the
+    // hardware decoder.
     private var inputBufferWaitCount = 0L
     private var inputBufferWaitSumNs = 0L
     private var inputBufferWaitMaxNs = 0L
@@ -560,17 +561,22 @@ class VideoDecoder(
                     "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}",
             )
         }
+        val generation = decoderGeneration
         val codec =
             decoder ?: run {
                 diagLog("decoder is null in decode()")
                 return
             }
+        if (!isRunning || generation != decoderGeneration) return
 
         if (needsKeyframe && !isKeyframe) {
             dropFrame(
                 isKeyframe,
                 "waiting for keyframe",
                 waitForKeyframe = true,
+                // Avoid asking the host for a large refresh while the wired
+                // decoder still has no input slot to accept it.
+                requestRefresh = wireless || availableInputBuffers.any { it.generation == generation },
             )
             // Waiting for an IDR looks like silence but is a normal state: the
             // host may take a few hundred ms to answer a forced keyframe, and
@@ -584,17 +590,11 @@ class VideoDecoder(
             return
         }
 
-        // Fast path is still non-blocking. Only wait when the callback hand-off
-        // queue is momentarily empty, and never for longer than one 60-Hz frame.
-        val generation = decoderGeneration
-        val waitStartedNs = System.nanoTime()
-        var index = pollInputBuffer(generation)
-        if (index == null) {
-            val waitedNs = System.nanoTime() - waitStartedNs
-            inputBufferWaitCount++
-            inputBufferWaitSumNs += waitedNs
-            if (waitedNs > inputBufferWaitMaxNs) inputBufferWaitMaxNs = waitedNs
-        }
+        // Wait only when the callback queue is empty. USB can briefly exhaust
+        // its input slots after a large keyframe; Wi-Fi keeps its latency bound.
+        val inputWaitMs = if (wireless) WIRELESS_INPUT_BUFFER_WAIT_MS else WIRED_INPUT_BUFFER_WAIT_MS
+        val index = pollInputBuffer(generation, inputWaitMs)
+        if (!isRunning || generation != decoderGeneration || decoder !== codec || Thread.currentThread().isInterrupted) return
         if (index == null) {
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
@@ -604,7 +604,7 @@ class VideoDecoder(
             needsKeyframe = true
             if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
                 diagLog(
-                    "Dropping frame (no input buffer after ${INPUT_BUFFER_WAIT_MS}ms, " +
+                    "Dropping frame (no input buffer after ${inputWaitMs}ms, " +
                         "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)",
                 )
             }
@@ -628,19 +628,25 @@ class VideoDecoder(
      * MediaCodec callbacks may still enqueue after release(), so silently
      * discard those references while preserving the bounded wait budget.
      */
-    private fun pollInputBuffer(generation: Long): Int? {
-        val deadlineNs = System.nanoTime() + INPUT_BUFFER_WAIT_MS * 1_000_000L
+    private fun pollInputBuffer(generation: Long, waitMs: Long): Int? {
+        val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
         while (isRunning && decoderGeneration == generation) {
             val ref =
                 availableInputBuffers.poll()
                     ?: run {
-                        val remainingNs = deadlineNs - System.nanoTime()
+                        val waitStartedNs = System.nanoTime()
+                        val remainingNs = deadlineNs - waitStartedNs
                         if (remainingNs <= 0L) return null
                         try {
                             availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             return null
+                        } finally {
+                            val waitedNs = System.nanoTime() - waitStartedNs
+                            inputBufferWaitCount++
+                            inputBufferWaitSumNs += waitedNs
+                            inputBufferWaitMaxNs = maxOf(inputBufferWaitMaxNs, waitedNs)
                         }
                     }
                     ?: return null
@@ -855,7 +861,11 @@ class VideoDecoder(
     ) {
         val now = System.nanoTime()
         val interval =
-            if (force) FORCE_KEYFRAME_REQUEST_INTERVAL_NS else KEYFRAME_REQUEST_INTERVAL_NS
+            when {
+                force -> FORCE_KEYFRAME_REQUEST_INTERVAL_NS
+                wireless -> KEYFRAME_REQUEST_INTERVAL_NS
+                else -> WIRED_KEYFRAME_REQUEST_INTERVAL_NS
+            }
         if (now - lastKeyframeRequestNs < interval) {
             return
         }
@@ -1053,8 +1063,10 @@ class VideoDecoder(
         private const val TAG = "VideoDecoder"
         private const val STALL_DETECT_INPUT_FRAMES = 120L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 1_000_000_000L
+        private const val WIRED_KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val FORCE_KEYFRAME_REQUEST_INTERVAL_NS = 200_000_000L
-        private const val INPUT_BUFFER_WAIT_MS = 25L
+        private const val WIRELESS_INPUT_BUFFER_WAIT_MS = 25L
+        private const val WIRED_INPUT_BUFFER_WAIT_MS = 120L
         private const val MAX_RENDER_LATENCY_NS = 100_000_000L
         private const val MAX_REASONABLE_LATENCY_NS = 2_000_000_000L
         private const val MIN_MAX_INPUT_SIZE = 256 * 1024

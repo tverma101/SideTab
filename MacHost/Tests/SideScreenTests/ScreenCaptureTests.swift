@@ -145,6 +145,13 @@ final class ScreenCaptureTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
     }
 
+    func testWiredNativeSixtySamplesWithHeadroomWithoutRaisingOtherModes() {
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .usb), CMTime(value: 1, timescale: 120))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 60))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 120, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 120))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless), CMTime(value: 1, timescale: 60))
+    }
+
     // MARK: - Encode backpressure
 
     func testBackpressureAdmitsUpToTheLimit() {
@@ -212,6 +219,87 @@ final class ScreenCaptureTests: XCTestCase {
         XCTAssertFalse(capture.idlePaused, "pause must not latch with no live stream")
         capture.resumeFromIdle()
         XCTAssertFalse(capture.idlePaused)
+    }
+
+    func testDisplaySleepAndNoClientPauseAreIndependent() async throws {
+        let capture = try await ScreenCapture()
+        capture.markSessionLiveForTests()
+        defer { capture.stopStreaming() }
+
+        capture.pauseForDisplaySleep()
+        capture.resumeFromIdle()
+        XCTAssertTrue(capture.idlePaused, "A reconnect cannot resume capture while displays sleep")
+
+        capture.pauseForIdle()
+        XCTAssertTrue(capture.resumeFromDisplaySleep())
+        XCTAssertTrue(capture.idlePaused, "Wake cannot override a no-client pause")
+
+        capture.resumeFromIdle()
+        XCTAssertFalse(capture.idlePaused)
+        XCTAssertFalse(capture.resumeFromDisplaySleep(), "A duplicate wake cannot restart capture")
+    }
+
+    @MainActor
+    func testSystemAndDisplaySleepHoldsPublishOnlyAggregateEdges() async throws {
+        let capture = try await ScreenCapture()
+        var transitions: [Bool] = []
+        capture.onDisplaySleepChanged = { transitions.append($0) }
+        defer { capture.stopStreaming() }
+
+        capture.pauseForSystemSleep()
+        capture.pauseForDisplaySleep()
+        capture.markSessionLiveForTests()
+        capture.pauseForIdle()
+        capture.resumeFromSystemSleep()
+        XCTAssertTrue(capture.displaySleeping)
+        XCTAssertEqual(transitions, [true])
+
+        capture.resumeFromDisplaySleep()
+        XCTAssertFalse(capture.displaySleeping)
+        XCTAssertTrue(capture.idlePaused, "The absent-client pause survives both wakes")
+        capture.resumeFromDisplaySleep()
+        XCTAssertEqual(transitions, [true, false])
+    }
+
+    func testDisplaySleepBeforeCaptureStartsStillHoldsThePause() async throws {
+        let capture = try await ScreenCapture()
+        capture.pauseForDisplaySleep()
+        capture.markSessionLiveForTests()
+        defer { capture.stopStreaming() }
+        capture.requestRestartForTests(reason: "codec negotiated during sleep")
+        XCTAssertTrue(capture.idlePaused)
+        XCTAssertEqual(capture.restartDebugState.attempts, 0)
+        XCTAssertFalse(capture.restartDebugState.inFlight)
+    }
+
+    func testIdlePauseFencesARebuildBeforeItPublishesACaptureSource() async throws {
+        let capture = try await ScreenCapture()
+        capture.markSessionLiveForTests()
+        let entered = expectation(description: "rebuild entered")
+        let gate = ManualGate()
+        capture.restartTestGate = {
+            entered.fulfill()
+            try? await gate.wait()
+        }
+        defer {
+            capture.stopStreaming()
+            gate.open()
+        }
+
+        capture.requestRestartForTests(reason: "in flight")
+        await fulfillment(of: [entered], timeout: 5)
+        let rebuildingGeneration = capture.restartDebugState.generation
+        capture.pauseForIdle()
+        XCTAssertTrue(capture.idlePaused)
+        XCTAssertGreaterThan(capture.restartDebugState.generation, rebuildingGeneration)
+        capture.requestRestartForTests(reason: "stale wake")
+        XCTAssertFalse(capture.restartDebugState.pending)
+        gate.open()
+        for _ in 0..<100 where capture.restartDebugState.inFlight {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(capture.restartDebugState.inFlight)
+        XCTAssertEqual(capture.restartDebugState.attempts, 1)
     }
 
     func testStopIsIdempotentWithoutASession() async throws {
