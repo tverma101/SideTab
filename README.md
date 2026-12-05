@@ -135,7 +135,9 @@ macOS build script writes each DMG and its source/checksum manifest under
 identifiable. After a successful build, `dist/current/` points to the newest
 build. Use that DMG when installing; the root `SideScreen.app` is build
 staging, while the installer manages the single user-facing copy at
-`~/Applications/SideScreen.app`.
+`/Applications/SideScreen.app`. Running the host from `/Applications`
+also keeps its status item eligible to stay visible when a macOS 27
+menu-bar manager such as Hidden Bar collapses other icons.
 
 For Android, the APK built from the current checkout is always
 `AndroidClient/app/build/outputs/apk/debug/app-debug.apk`. Run
@@ -174,7 +176,7 @@ cd SideTab
 # macOS (universal signed app bundle; also removes stale local app snapshots)
 ./scripts/build_mac.sh
 
-# Optional: install exactly one user-facing copy under ~/Applications
+# Optional: install exactly one user-facing copy under /Applications
 ./scripts/install_mac.sh --launch
 
 # Android debug APK (JDK 17–21; Android Studio runtime or JAVA_HOME)
@@ -218,11 +220,15 @@ the tablet has not trusted this Mac yet. Unlock the tablet and accept the USB
 debugging prompt. The USB reverse tunnel and Android connection cannot start
 until ADB reports the tablet as `device` rather than `unauthorized`.
 
-The macOS installer replaces the exact `~/Applications/SideScreen.app` target
-without creating `SideScreen.app.previous.*` copies. Successful macOS builds,
-runs, and installs also move any verified stale snapshots left by older
-installers to the macOS Trash. The Trash is not emptied automatically, and
-unrelated applications are never searched or changed.
+The macOS installer replaces the exact `/Applications/SideScreen.app` target
+without creating `SideScreen.app.previous.*` copies. Set
+`SIDESCREEN_INSTALL_ROOT` only for an intentional nonstandard install; on
+macOS 27, copies outside `/Applications` (including `~/Applications`) can
+remain hidden whenever Hidden Bar or another native menu-bar hider collapses
+icons. Successful macOS builds, runs, and installs also move any verified
+stale snapshots left by older installers to the macOS Trash. The Trash is
+not emptied automatically, and unrelated applications are never searched
+or changed.
 </details>
 
 ---
