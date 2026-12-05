@@ -332,6 +332,32 @@ class StreamingServer {
     /// Read-only mirror of the control listener's port, for the pairing tests.
     var controlPortNumber: UInt16 { controlPort }
 
+    /// Bonjour registration for a pairing token. `noAutoRename` keeps the
+    /// instance name equal to the token hash; a renamed advertisement would
+    /// no longer match the name the tablet derived from that token.
+    private static func advertisedService(name: String) -> NWListener.Service {
+        var service = NWListener.Service(
+            name: name,
+            type: WirelessServiceIdentity.serviceType
+        )
+        service.noAutoRename = true
+        return service
+    }
+
+    /// Replace the name a live listener is advertising. `NWListener` accepts a
+    /// new advertise descriptor after it is already running; the descriptor is
+    /// the instance name, so a token reset has to publish a new one or
+    /// discovery keeps looking up the name of the token that was retired.
+    /// USB listeners that were never advertised stay that way.
+    func updateAdvertisedServiceName(_ name: String) {
+        networkQueue.async { [weak self] in
+            guard let self, let listener = self.listener, !self.isStopped else { return }
+            if listener.service == nil, self.transportMode != .wireless { return }
+            listener.service = Self.advertisedService(name: name)
+            debugLog("Re-advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
+        }
+    }
+
     func start(wireless: Bool = false) {
         sessionState.withLock { $0.stopped = false }
         transportMode = wireless ? .wireless : .usb
@@ -366,13 +392,9 @@ class StreamingServer {
 
             listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: port))
             if let token = expectedAuthToken {
-                var service = NWListener.Service(
-                    name: WirelessServiceIdentity.name(for: token),
-                    type: WirelessServiceIdentity.serviceType
-                )
-                service.noAutoRename = true
-                listener?.service = service
-                debugLog("Advertising Bonjour service \(WirelessServiceIdentity.name(for: token)).\(WirelessServiceIdentity.serviceType)")
+                let name = WirelessServiceIdentity.name(for: token)
+                listener?.service = Self.advertisedService(name: name)
+                debugLog("Advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
             }
 
             listener?.newConnectionHandler = { [weak self] newConnection in
@@ -1147,8 +1169,14 @@ class StreamingServer {
             state.sessionGeneration &+= 1
         }
         retireFrameTransport(disconnectedConnection)
+        // Nil before cancel. The state handler and the receive closure both
+        // retain this socket, and a half-open peer never delivers .failed, so
+        // stop() cannot cancel a property that was already cleared. Cancelling
+        // after the nil makes a re-entrant .cancelled fail the identity guard
+        // instead of ending the session a second time.
         connection = nil
         inputBuffer.removeAll(keepingCapacity: true)
+        disconnectedConnection?.cancel()
         let sessionGeneration = sessionState.withLock { $0.sessionGeneration }
         onClientDisconnected?(
             SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration)
@@ -1172,12 +1200,20 @@ class StreamingServer {
         controlConnection = nil
         controlAuthenticated = false
         c.cancel()
-        let videoLive = sessionState.withLock { $0.connectionReady }
-        if !videoLive {
+        // connectionReady is cleared for the whole of installConnection, while
+        // `connection` already points at the replacement. Treating that window
+        // as "no video" ends a session that is still coming up and bumps the
+        // generation out from under finishProtocolStartup. Video is present
+        // when the socket is. This runs on controlQueue, so the read and any
+        // teardown hop to networkQueue, which owns `connection`.
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            if self.connection != nil {
+                debugLog("Control socket closed; video still live — session continues")
+                return
+            }
             debugLog("Control socket closed with no live video — ending session")
-            markDisconnected()
-        } else {
-            debugLog("Control socket closed; video still live — session continues")
+            self.markDisconnected()
         }
     }
 
@@ -1380,8 +1416,21 @@ class StreamingServer {
             ? "Client connected - sending display config first"
             : "Client capability update - re-sending display config")
         sendDisplaySize()
+        // onCodecNegotiated and the display-config send are an unlocked gap.
+        // A disconnect that landed there has already nilled the socket and
+        // bumped the generation; publishing now would stamp a connect newer
+        // than that disconnect and the host would keep a dead session.
+        guard !isStopped, connection === conn else {
+            debugLog("Protocol startup aborted — session ended during negotiation")
+            return
+        }
         sessionState.withLock { $0.connectionReady = true }
         markFrameTransportReady(conn, firstPublish: plan.firstPublish)
+        guard !isStopped, connection === conn else {
+            sessionState.withLock { $0.connectionReady = false }
+            debugLog("Protocol startup aborted — session ended before publish")
+            return
+        }
         if plan.firstPublish {
             let metadata = sessionState.withLock { $0.clientSupportsFrameMetadata }
             debugLog("Connection ready for frames (metadata=\(metadata ? "on" : "off"), codec=\(plan.codec))")

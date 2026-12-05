@@ -23,6 +23,15 @@ enum WirelessTransportPressure {
     private static let lock = NSLock()
     private static var state = State()
 
+    /// Generation of the transport that is live at this instant. Encode
+    /// submission captures it so a later VideoToolbox callback can be ignored
+    /// once `reset` or `retire` has moved on.
+    static var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.generation
+    }
+
     /// Start a new video transport generation and return its pressure token.
     @discardableResult
     static func reset(wireless: Bool) -> UInt64 {

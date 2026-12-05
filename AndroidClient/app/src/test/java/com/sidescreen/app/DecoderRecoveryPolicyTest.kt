@@ -126,6 +126,54 @@ class DecoderRecoveryPolicyTest {
     }
 
     @Test
+    fun timeoutsAfterTheLastOutputAreAWedgeEvenWithNothingAccepted() {
+        // The output that preceded the hang zeroes fedSinceOutput. The codec
+        // then offers no input buffer, so only the timeout clause is left.
+        assertTrue(
+            DecoderRecoveryPolicy.shouldReportNoOutput(
+                inputFramesSinceOutput = 0,
+                feedAttemptsSinceOutput = 6,
+                inputWaitTimeoutsSinceOutput = 3,
+                msSinceLastOutput = 4_000,
+                alreadyReported = false,
+            ),
+        )
+        // Waiting for an IDR increments attempts and does not time out.
+        assertFalse(
+            DecoderRecoveryPolicy.shouldReportNoOutput(
+                inputFramesSinceOutput = 0,
+                feedAttemptsSinceOutput = 6,
+                inputWaitTimeoutsSinceOutput = 0,
+                msSinceLastOutput = 4_000,
+                alreadyReported = false,
+            ),
+        )
+    }
+
+    @Test
+    fun aRearmedOutputKeepsSilenceBelowTheWatchdog() {
+        // Stale drops are still decoded outputs. Each one moves the silence
+        // clock forward, so a stream of frames the panel will not paint does
+        // not accumulate into a no-output report.
+        for (now in longArrayOf(2_000L, 6_000L, 12_000L)) {
+            val silence =
+                DecoderRecoveryPolicy.outputSilenceMs(
+                    nowMs = now,
+                    lastOutputMs = now,
+                    firstDemandMs = now,
+                )
+            assertEquals(0L, silence)
+            assertFalse(
+                DecoderRecoveryPolicy.shouldReportNoOutput(
+                    inputFramesSinceOutput = 30,
+                    msSinceLastOutput = silence,
+                    alreadyReported = false,
+                ),
+            )
+        }
+    }
+
+    @Test
     fun fourExhaustedInputSlotsStillTriggerRecovery() {
         assertTrue(DecoderRecoveryPolicy.shouldReportNoOutput(
             inputFramesSinceOutput = 4,
@@ -267,6 +315,23 @@ class DecoderRecoveryPolicyTest {
         sink.report("codec-error: later")
         assertEquals(listOf("no-output: 240 frames fed, no output for 9000ms"), received)
         assertTrue(sink.hasReported)
+    }
+
+    @Test
+    fun resetDoesNotLetANewReportReplaceAFailureTheOwnerHasNotSeen() {
+        val sink = DecoderRecoveryPolicy.FailureSink()
+        sink.report("codec-error: held")
+        sink.reset()
+        sink.report("no-output: must-not-replace-held")
+        val received = mutableListOf<String>()
+        sink.bind { received.add(it) }
+        assertEquals(listOf("codec-error: held"), received)
+        // Delivery re-opens the latch for the codec that replaced this one.
+        sink.report("no-output: after bind")
+        assertEquals(
+            listOf("codec-error: held", "no-output: after bind"),
+            received,
+        )
     }
 
     @Test

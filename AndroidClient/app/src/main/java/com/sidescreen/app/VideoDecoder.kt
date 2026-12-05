@@ -199,9 +199,9 @@ class VideoDecoder(
          * handful of input buffers: it absorbs four frames, produces nothing,
          * and then every later `queueInputBuffer` is impossible, so the accepted
          * count freezes below any threshold while the screen is black. Attempts
-         * are what keeps that case provable, and the accepted count stays in
-         * the rule too so a pure stream of empty offers without a single
-         * accepted frame still cannot trip it.
+         * are what keeps that case provable. Offers that never time out still
+         * cannot trip the watchdog; repeated input-wait timeouts can, because
+         * the output that preceded a hang zeroes the accepted count.
          */
         val attemptsSinceOutput = AtomicLong(0L)
 
@@ -265,6 +265,8 @@ class VideoDecoder(
      * Reconfigure for a new stream size. Serialized because a resolution
      * change can now arrive from a background dispatcher: two overlapping
      * rebuilds would interleave release() and setupDecoder() on one codec.
+     * [release] takes the same monitor; otherwise a teardown that lands during
+     * [setupDecoder] quits the new looper and publishes a codec nobody releases.
      */
     @Synchronized
     fun updateResolution(
@@ -274,7 +276,10 @@ class VideoDecoder(
         if (width != currentWidth || height != currentHeight) {
             currentWidth = width
             currentHeight = height
-            release()
+            // Same instance, same owner. Detaching here dropped onDecoderFailure,
+            // so a codec that wedged after a resolution change never asked the
+            // activity to rebuild or disconnect and the panel stayed black.
+            releaseCodec(detachFailureCallback = false)
             setupDecoder()
             requestKeyframe("resolution changed", force = true)
         }
@@ -287,6 +292,7 @@ class VideoDecoder(
         height: Int,
     ): Boolean = width != currentWidth || height != currentHeight
 
+    @Synchronized
     private fun setupDecoder() {
         val generation = decoderGeneration + 1L
         decoderGeneration = generation
@@ -897,6 +903,12 @@ class VideoDecoder(
                     maxRenderLatencyNs = MAX_RENDER_LATENCY_NS,
                 )
 
+            // A buffer the freshness gate will not paint is still a decoded
+            // output. Rearming only the rendered path lets a wireless session
+            // whose frames are all past the age budget look wedged, burn the
+            // rebuild budget, and disconnect a codec that is producing frames.
+            feedPressure.onOutputDecoded(watchdogNowMs())
+
             if (!shouldRender) {
                 droppedFrames++
                 staleOutputDrops++
@@ -910,13 +922,6 @@ class VideoDecoder(
                 updateStats()
                 return
             }
-
-            // The codec produced a frame, so it is demonstrably making
-            // progress: rearm the output-progress watchdog. This happens for
-            // every accepted output, before the CfL hand-off and the surface
-            // render, because the buffer being available is the proof that
-            // matters.
-            feedPressure.onOutputDecoded(watchdogNowMs())
 
             // ByteBuffer mode (CfL): hand the plane-accessible Image to the
             // renderer; it releases the buffer from its render thread via
@@ -1008,7 +1013,20 @@ class VideoDecoder(
         }
     }
 
+    @Synchronized
     fun release() {
+        releaseCodec(detachFailureCallback = true)
+    }
+
+    /**
+     * @param detachFailureCallback full teardown drops the owner callback so a
+     * late signal cannot reach a pipeline that has already been replaced.
+     * An in-place resolution rebuild must pass false: the same instance keeps
+     * the callback [MainActivity] bound at publish time, and [setupDecoder]
+     * only re-arms the one-shot latch.
+     */
+    @Synchronized
+    private fun releaseCodec(detachFailureCallback: Boolean) {
         isRunning = false
         codecStarted = false
         decoderGeneration += 1L
@@ -1026,13 +1044,9 @@ class VideoDecoder(
         decoderThread?.quitSafely()
         decoderThread = null
         decoderHandler = null
-        // Detach last. A failure already delivered reached the owner
-        // synchronously, and a late signal from the retiring codec is now
-        // discarded rather than reporting against a pipeline the owner has
-        // already replaced. A held-but-undelivered failure cannot exist here:
-        // it is only held before the owner ever attached, and an unattached
-        // pipeline cannot be released.
-        failureSink.detach()
+        if (detachFailureCallback) {
+            failureSink.detach()
+        }
     }
 
     companion object {

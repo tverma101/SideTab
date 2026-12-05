@@ -109,6 +109,13 @@ internal object DecoderRecoveryPolicy {
     class FailureSink {
         private val delivered = AtomicBoolean(false)
         private val pending = AtomicReference<String?>(null)
+        /**
+         * Set when [reset] finds a reason that cannot be delivered yet. The
+         * following [bind] must hand that reason off and then re-open the
+         * latch; leaving it closed would swallow the rebuilt codec's failure,
+         * and clearing it first would let [report] overwrite the held one.
+         */
+        private val rearmAfterDelivery = AtomicBoolean(false)
         @Volatile private var sink: ((String) -> Unit)? = null
 
         /** The currently attached owner callback, for [VideoDecoder]'s getter. */
@@ -145,6 +152,7 @@ internal object DecoderRecoveryPolicy {
         fun detach() {
             sink = null
             pending.set(null)
+            rearmAfterDelivery.set(false)
         }
 
         /**
@@ -155,13 +163,25 @@ internal object DecoderRecoveryPolicy {
          * that motivated it.
          */
         fun reset() {
-            delivered.set(false)
             drainIfBound()
+            if (pending.get() == null) {
+                // Nothing is waiting for an owner, so the replacement codec
+                // gets a fresh one-shot latch.
+                rearmAfterDelivery.set(false)
+                delivered.set(false)
+            } else {
+                // Still held: keep the latch shut so a later report cannot
+                // replace this reason, and re-open only once it is delivered.
+                rearmAfterDelivery.set(true)
+            }
         }
 
         private fun drainIfBound() {
             val target = sink ?: return
             val held = pending.getAndSet(null) ?: return
+            if (rearmAfterDelivery.getAndSet(false)) {
+                delivered.set(false)
+            }
             target(held)
         }
     }
@@ -172,21 +192,22 @@ internal object DecoderRecoveryPolicy {
      *
      * Three inputs because no single counter can prove the wedge on its own:
      *
-     *  - At least one frame must have actually been accepted
-     *    ([inputFramesSinceOutput] > 0). That is the proof of real demand: a
-     *    host that sends nothing for an unchanged desktop, or a stream still
-     *    waiting for its first IDR, leaves this at zero and stays healthy no
-     *    matter how long the silence runs.
+     *  - Real demand is either an accepted frame or repeated input-wait
+     *    timeouts. A host that sends nothing, or a decoder merely waiting for
+     *    its next IDR, produces neither and stays healthy. A codec that hangs
+     *    immediately after an output is the other shape: that output zeroes
+     *    the accepted count, and every later feed times out, so the timeout
+     *    clause has to be able to carry the case with
+     *    [inputFramesSinceOutput] still at zero.
      *  - The accepted count must have reached [MIN_INPUT_DEMAND_FRAMES], *or*
      *    every attempt since then has failed to find an input buffer
      *    ([feedAttemptsSinceOutput] - [inputFramesSinceOutput] >=
-     *    [MIN_INPUT_WAIT_TIMEOUTS] with [inputWaitTimeoutsSinceOutput] > 0). A
-     *    decoder with only a handful of input buffers absorbs four frames,
-     *    produces nothing, and can never accept a fifth, so an accepted-count
-     *    threshold alone is unreachable exactly in the case that matters most.
-     *    The timeout clause is what a codec that has stopped answering looks
-     *    like, and requiring real timeouts keeps a momentary hand-off race from
-     *    satisfying it.
+     *    [MIN_INPUT_WAIT_TIMEOUTS] with [inputWaitTimeoutsSinceOutput] >=
+     *    [MIN_INPUT_WAIT_TIMEOUTS]). A decoder with only a handful of input
+     *    buffers absorbs four frames, produces nothing, and can never accept
+     *    a fifth, so an accepted-count threshold alone is unreachable exactly
+     *    in the case that matters most. Requiring real timeouts keeps a
+     *    momentary hand-off race from satisfying the clause.
      *  - The elapsed time proves the silence is not cold-start backpressure that
      *    is about to clear.
      *
@@ -200,14 +221,16 @@ internal object DecoderRecoveryPolicy {
         alreadyReported: Boolean,
     ): Boolean {
         if (alreadyReported) return false
-        if (inputFramesSinceOutput <= 0L) return false
         if (msSinceLastOutput < NO_OUTPUT_TIMEOUT_MS) return false
+        val timeoutEvidence =
+            inputWaitTimeoutsSinceOutput >= MIN_INPUT_WAIT_TIMEOUTS &&
+                feedAttemptsSinceOutput - inputFramesSinceOutput >= MIN_INPUT_WAIT_TIMEOUTS
+        // No accepted frame and no timed-out feed is idle or "waiting for an
+        // IDR", not a wedge. Timeouts alone are demand once the previous
+        // output has cleared the accepted count.
+        if (inputFramesSinceOutput <= 0L && !timeoutEvidence) return false
         if (inputFramesSinceOutput >= MIN_INPUT_DEMAND_FRAMES) return true
-        // Accepted-but-frozen: the codec spent its input buffers and now has
-        // nothing to offer. Attempts that never reached the codec do not count
-        // as demand, so the timeout clause has to carry the case on its own.
-        return inputWaitTimeoutsSinceOutput >= MIN_INPUT_WAIT_TIMEOUTS &&
-            feedAttemptsSinceOutput - inputFramesSinceOutput >= MIN_INPUT_WAIT_TIMEOUTS
+        return timeoutEvidence
     }
 
     /** Failure detail for an internal `MediaCodec` error. */

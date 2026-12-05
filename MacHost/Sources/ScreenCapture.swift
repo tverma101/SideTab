@@ -11,6 +11,26 @@ import os
 
 // MARK: - SCStreamDelegate
 
+/// Holds the CGDisplayStream a fallback handler belongs to without retaining
+/// it. The handler is retained by the stream, so a strong reference here would
+/// cycle and keep a stopped stream alive.
+private final class FallbackStreamBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var stream: CGDisplayStream?
+
+    func store(_ stream: CGDisplayStream) {
+        lock.lock()
+        self.stream = stream
+        lock.unlock()
+    }
+
+    func load() -> CGDisplayStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stream
+    }
+}
+
 private class StreamDelegate: NSObject, SCStreamDelegate {
     var onStreamError: ((Error) -> Void)?
 
@@ -124,9 +144,10 @@ class ScreenCapture {
         var streamOutput: StreamOutput?
         var streamDelegate: StreamDelegate?
         var cgDisplayStream: CGDisplayStream?
-        /// Set once CGDisplayStream.stop() has been called and stays set until
-        /// the kCGDisplayStreamFrameStatusStopped callback has been observed.
-        var cgDisplayStreamStopPending = false
+        /// The exact CGDisplayStream passed to stop(). Its stopped callback and
+        /// the timeout may release only this object. A replacement published
+        /// while the callback is still outstanding stays in `cgDisplayStream`.
+        var cgDisplayStreamStopping: CGDisplayStream?
         /// True while a restart worker is running an attempt. A request that
         /// arrives while one is in flight still bumps `generation` (so the
         /// in-flight attempt aborts at its next fence) and parks its reason
@@ -872,7 +893,13 @@ class ScreenCapture {
             // Synthetic pattern/dither experiments mutate pixels after capture,
             // so they deliberately bypass this gate.
             let frameHasChanges = CaptureDirtyRectGate.frameHasChanges(attachments)
-            if CaptureDirtyRectGate.shouldSkip(
+            // An owed IDR has to reach encode() even when ScreenCaptureKit
+            // reports a clean frame. requestKeyframe only sets a flag that
+            // encode() consumes; returning here drops the post-restart sync
+            // frame and the client stays black.
+            let keyframeOwed = self.encoder?.hasPendingKeyframe == true
+            if !keyframeOwed,
+               CaptureDirtyRectGate.shouldSkip(
                 frameHasChanges: frameHasChanges,
                 mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
             ) {
@@ -885,7 +912,10 @@ class ScreenCapture {
             // 120 -> 90 -> 60 motion ladder under sustained pressure. Clean
             // frames never reach this point, so the pacer only paces motion;
             // the first changed frame after an idle spell always goes out.
-            if !sessionFlags.wireless,
+            // A pending keyframe is the exception: the pacer would otherwise
+            // drop the same clean frame the dirty-rect gate just let through.
+            if !keyframeOwed,
+               !sessionFlags.wireless,
                USBAdaptiveFramePacer.shared.shouldSkip(
                    frameHasChanges: frameHasChanges,
                    mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
@@ -924,7 +954,7 @@ class ScreenCapture {
             // false-trigger the stall monitor.
             if sessionFlags.skipsIdenticalFrames {
                 let decision = FrameSkipper.decide(imageBuffer)
-                if decision.skip {
+                if decision.skip && !keyframeOwed {
                     return  // identical content — skip encode+send
                 }
                 FrameSkipper.noteSent(hash: decision.hash)
@@ -1508,6 +1538,7 @@ class ScreenCapture {
         // session that degrades to CGDisplayStream loses the pointer on the
         // tablet even when WindowServer is healthy.
         let streamProps = [CGDisplayStream.showCursor as String: true] as CFDictionary
+        let identity = FallbackStreamBox()
 
         guard let displayStream = CGDisplayStream(
             dispatchQueueDisplay: displayID,
@@ -1520,13 +1551,23 @@ class ScreenCapture {
                 guard let self = self else { return }
                 if status == .stopped {
                     // Releasing a CGDisplayStream before this callback is
-                    // documented as unsafe; the stop path waits for it.
-                    self.releaseFallbackDisplayStream()
+                    // documented as unsafe; the stop path waits for it. Only
+                    // the stream this handler belongs to may be dropped — a
+                    // replacement can already be published.
+                    if let stopped = identity.load() {
+                        self.releaseFallbackDisplayStream(stopped)
+                    }
                     return
                 }
                 // .frameBlank means the display blanked but the IOSurface is
                 // still delivered — encoding it ships a black frame.
                 guard status == .frameComplete, let surface = frameSurface else { return }
+                // stopStreaming bumps the generation and clears acceptingFrames
+                // before CGDisplayStream.stop() finishes. Frames already queued
+                // on this callback must not encode into the session being torn
+                // down, or into the encoder a newer generation just installed.
+                guard self.isCurrentGeneration(gen),
+                      self.stateLock.withLock({ $0.acceptingFrames }) else { return }
 
                 var unmanagedPB: Unmanaged<CVPixelBuffer>?
                 let attrs: [String: Any] = [
@@ -1540,6 +1581,8 @@ class ScreenCapture {
                 )
 
                 guard cvReturn == kCVReturnSuccess, let pb = unmanagedPB?.takeRetainedValue() else { return }
+                guard self.isCurrentGeneration(gen),
+                      self.stateLock.withLock({ $0.acceptingFrames }) else { return }
 
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
@@ -1551,8 +1594,12 @@ class ScreenCapture {
             return
         }
 
+        identity.store(displayStream)
         let startResult = displayStream.start()
         if startResult == .success {
+            // Leave cgDisplayStreamStopping alone. It still names the previous
+            // stream whose stopped callback has not run; clearing it here is
+            // what let that callback nil this replacement.
             sessionLock.withLock { $0.cgDisplayStream = displayStream }
             debugLog("CGDisplayStream fallback started successfully")
             onCaptureMethodChanged?("CGDisplayStream (fallback)")
@@ -1562,13 +1609,15 @@ class ScreenCapture {
         }
     }
 
-    /// Stops the CGDisplayStream and keeps the reference until its handler has
-    /// observed kCGDisplayStreamFrameStatusStopped — releasing before that
-    /// callback is documented as unsafe.
+    /// Stops the CGDisplayStream and keeps that exact object until its handler
+    /// has observed kCGDisplayStreamFrameStatusStopped — releasing before that
+    /// callback is documented as unsafe. A newer fallback may be published
+    /// while this stop is in flight; only `fallback` is eligible for release.
     private func stopFallbackDisplayStream(reason: String) {
         let fallback = sessionLock.withLock { state -> CGDisplayStream? in
-            guard let stream = state.cgDisplayStream, !state.cgDisplayStreamStopPending else { return nil }
-            state.cgDisplayStreamStopPending = true
+            guard let stream = state.cgDisplayStream else { return nil }
+            guard state.cgDisplayStreamStopping !== stream else { return nil }
+            state.cgDisplayStreamStopping = stream
             return stream
         }
         guard let fallback else { return }
@@ -1576,20 +1625,28 @@ class ScreenCapture {
         fallback.stop()
         // Backstop: never hold a stopped stream open if the callback is lost.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-            guard let self = self, self.releaseFallbackDisplayStream() else { return }
+            guard let self = self, self.releaseFallbackDisplayStream(fallback) else { return }
             debugLog("CGDisplayStream stopped callback never arrived — released on timeout")
         }
     }
 
-    /// Releases the fallback stream reference. Returns true when a release
-    /// actually happened (i.e. it was pending).
+    /// Drops `stopped` if it is still the published fallback or the object
+    /// whose stop is in flight. Returns true only when the published stream
+    /// was released, so a late callback cannot be mistaken for dropping the
+    /// replacement that now occupies `cgDisplayStream`.
     @discardableResult
-    private func releaseFallbackDisplayStream() -> Bool {
+    private func releaseFallbackDisplayStream(_ stopped: CGDisplayStream) -> Bool {
         sessionLock.withLock { state -> Bool in
-            guard state.cgDisplayStreamStopPending, state.cgDisplayStream != nil else { return false }
-            state.cgDisplayStream = nil
-            state.cgDisplayStreamStopPending = false
-            return true
+            let matchesStopping = state.cgDisplayStreamStopping === stopped
+            let matchesCurrent = state.cgDisplayStream === stopped
+            guard matchesStopping || matchesCurrent else { return false }
+            if matchesStopping {
+                state.cgDisplayStreamStopping = nil
+            }
+            if matchesCurrent {
+                state.cgDisplayStream = nil
+            }
+            return matchesCurrent
         }
     }
 
@@ -1641,8 +1698,34 @@ class ScreenCapture {
         }
         newEncoder.requestKeyframe()
         encoder = newEncoder
+        // The dirty-rect gate and the USB pacer both drop clean frames. This
+        // is the same contract as requestKeyframe(): the next captured frame
+        // has to get through, or the client's reset decoder never sees an IDR.
+        FrameSkipper.forceNextFrame()
+        replayCachedKeyframe(on: newEncoder, width: width, height: height)
 
         restartStream(reason: "codec/limit changed")
+    }
+
+    /// Submits the last captured frame as the IDR a rebuild just requested.
+    /// A static screen, or a capture restart that has not delivered a callback
+    /// yet, would otherwise leave `pendingForceKeyframe` unconsumed and the
+    /// client unable to decode. A size change makes the cache the wrong
+    /// geometry, so that path waits for the next real capture instead.
+    private func replayCachedKeyframe(on encoder: VideoEncoder, width: Int, height: Int) {
+        guard let cached = cachedPixelBuffer() else { return }
+        guard CVPixelBufferGetWidth(cached) == width,
+              CVPixelBufferGetHeight(cached) == height else { return }
+        let pts = CMTime(
+            value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1000),
+            timescale: 1_000_000
+        )
+        encodeQueue?.async { [weak self] in
+            guard let self else { return }
+            guard self.stateLock.withLock({ $0.acceptingFrames }) else { return }
+            guard self.encoder === encoder else { return }
+            encoder.encode(pixelBuffer: cached, presentationTimeStamp: pts)
+        }
     }
 
     // MARK: - Stop streaming
