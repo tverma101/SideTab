@@ -24,7 +24,7 @@ class WirelessReconnectPolicyTest {
     }
 
     @Test
-    fun openingTheSocketWithoutAVideoFrameDoesNotRestartTheBudget() {
+    fun openingTheSocketWithoutASyncFrameDoesNotRestartTheBudget() {
         var reconnectAttempt = 0
         var everConnected = false
         var iterations = 0
@@ -43,7 +43,7 @@ class WirelessReconnectPolicyTest {
             reconnectAttempt =
                 StreamClient.reconnectAttemptAfterSession(
                     reconnectAttempt,
-                    receivedVideoFrame = false,
+                    receivedKeyframe = false,
                 )
             reconnectAttempt += 1
             iterations += 1
@@ -55,11 +55,11 @@ class WirelessReconnectPolicyTest {
     }
 
     @Test
-    fun aDeliveredFrameRearmsASinglePatientRetry() {
+    fun aDeliveredSyncFrameRearmsASinglePatientRetry() {
         val afterFrame =
             StreamClient.reconnectAttemptAfterSession(
                 reconnectAttempt = 6,
-                receivedVideoFrame = true,
+                receivedKeyframe = true,
             )
         val next = afterFrame + 1
         assertEquals(1, next)
@@ -107,9 +107,9 @@ class WirelessReconnectPolicyTest {
     }
 
     @Test
-    fun aLiveTokenRejectionDropsTheStreamUiAndStillThrows() {
+    fun aLiveIdentityFailureOnlyThrowsSoTheCallerOwnsRepair() {
         assertEquals(
-            StreamClient.Companion.WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW,
+            StreamClient.Companion.WirelessLoopOutcome.THROW,
             StreamClient.wirelessLoopOutcome(
                 cancelled = false,
                 everConnected = true,
@@ -117,7 +117,7 @@ class WirelessReconnectPolicyTest {
             ),
         )
         assertEquals(
-            StreamClient.Companion.WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW,
+            StreamClient.Companion.WirelessLoopOutcome.THROW,
             StreamClient.wirelessLoopOutcome(
                 cancelled = false,
                 everConnected = true,

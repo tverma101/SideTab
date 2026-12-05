@@ -110,15 +110,22 @@ views.forgetButton.setOnClickListener { forgetPairing() }
         transition(State.FIRST_TIME)
     }
 
+    fun onStreamRetrying() {
+        val macName = (lastAttemptedEntry ?: storage.load())?.macName ?: "Mac"
+        showConnecting(
+            activity.getString(R.string.wireless_reconnecting_mac, macName),
+            activity.getString(R.string.wireless_checking_network),
+        )
+    }
+
     /**
-     * Called only for an involuntary terminal stream loss. MainActivity bumps
+     * Called only for an involuntary terminal network drop. MainActivity bumps
      * its connection generation before an explicit user Disconnect, so that
      * callback is fenced out before it reaches this controller.
      *
-     * Try the token-bound Bonjour identity immediately. This is also the
-     * reliable handoff from StreamClient's direct-IP retry loop: MainActivity
-     * clears its dead client on the false status callback, so the later thrown
-     * NetworkUnreachable error is intentionally stale and may be ignored.
+     * Try the token-bound Bonjour identity immediately. This is the handoff
+     * from StreamClient's exhausted direct-IP retry loop; network exhaustion
+     * reports this terminal drop without also throwing a second error.
      */
     fun onStreamDisconnected() {
         android.util.Log.i(
@@ -236,9 +243,6 @@ alternateHosts = parsed.alternateHosts,
             }
 
             is StreamClient.WirelessConnectError.TokenRejected -> {
-                // status(false) may already have armed Bonjour. Cancel it
-                // before showing the token panel, or the lookup completes and
-                // reconnects with the credential the Mac just rejected.
                 discovery.cancel()
                 discoveryRecoveryInFlight = false
                 discoveryRecoveryArmed = false

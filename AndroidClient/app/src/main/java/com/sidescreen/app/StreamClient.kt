@@ -54,6 +54,8 @@ class StreamClient(
     private val controlHost: String = host,
     controlPort: Int = port + 1,
     alternateHosts: List<String> = emptyList(),
+    /** Fixed for the lifetime of this client, including before a connection attempt starts. */
+    val isWirelessSession: Boolean = false,
 ) {
     private val hostCandidates =
         (listOf(host) + alternateHosts)
@@ -137,6 +139,7 @@ class StreamClient(
     /** Frame bytes are borrowed only for the duration of this synchronous callback. */
     var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
     var onConnectionStatus: ((Boolean) -> Unit)? = null
+    internal var onWirelessRetrying: (() -> Unit)? = null
     var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
     var onStats: ((Double, Double) -> Unit)? = null
     var onCodecSelected: ((Boolean) -> Unit)? = null
@@ -153,11 +156,6 @@ class StreamClient(
 
     @Volatile
     var stylusSupported = false
-        private set
-
-    /** True while this client owns a wireless video transport. */
-    @Volatile
-    var isWirelessSession = false
         private set
 
     /** Address that completed the most recent video handshake, if any. */
@@ -329,9 +327,8 @@ class StreamClient(
     /** USB/E3 connection. A dropped session remains terminal for this client. */
     suspend fun connect() =
         withContext(Dispatchers.IO) {
-            isWirelessSession = false
+            if (connectionAttemptCancelled) return@withContext
             connectedHost = host
-            connectionAttemptCancelled = false
             controlChannel.setAuthToken(null)
             controlChannel.setNetwork(null)
             controlChannel.setHost(controlHost)
@@ -396,12 +393,11 @@ class StreamClient(
         deviceName: String,
         preferredNetwork: Network? = null,
     ) = withContext(Dispatchers.IO) {
+        if (connectionAttemptCancelled) return@withContext
         if (token.size != PAIRING_TOKEN_SIZE) {
             throw WirelessConnectError.ProtocolError
         }
-        isWirelessSession = true
         connectedHost = null
-        connectionAttemptCancelled = false
         controlChannel.setAuthToken(token)
 
         var everConnected = false
@@ -456,26 +452,21 @@ class StreamClient(
                     everConnected = true
                     diagLog(
                         if (wasReconnect) {
-                            "Wireless session recovered to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
+                            "Wireless retry transport opened to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
                         } else {
                             "Wireless connected to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
                         },
                     )
-                    onConnectionStatus?.invoke(true)
                     connectControlChannel()
 
-                    // Opening TCP is not a recovered session. Resetting the
-                    // counter here let a host that accepts the handshake and
-                    // then drops before any video frame restart the 8-attempt
-                    // budget forever. A delivered frame is the proof.
+                    var receivedKeyframe = false
                     try {
-                        receiveData(generation)
+                        receiveData(generation) {
+                            receivedKeyframe = true
+                            onConnectionStatus?.invoke(true)
+                        }
                     } finally {
-                        reconnectAttempt =
-                            reconnectAttemptAfterSession(
-                                reconnectAttempt,
-                                receivedVideoFrame = lastVideoFrameReceivedNs != 0L,
-                            )
+                        reconnectAttempt = reconnectAttemptAfterSession(reconnectAttempt, receivedKeyframe)
                     }
                     if (!connectionAttemptCancelled) {
                         throw IOException("Wireless stream ended")
@@ -484,11 +475,9 @@ class StreamClient(
                     cleanupTransport(stopControl = false)
                     terminalError = e
                     // Stop retrying a rejected token or a framing mismatch, and
-                    // stop retrying a host we never reached. Breaking (instead
-                    // of throwing) lets the shared terminal path below emit
-                    // status(false) for a session that had already connected.
-                    // Throwing from here skipped that callback, so the stream
-                    // UI stayed up over the repair panel.
+                    // stop retrying a host we never reached. Identity/protocol
+                    // outcomes only throw below; MainActivity's catch owns the
+                    // cleanup and the specific repair panel.
                     if (!everConnected ||
                         e is WirelessConnectError.TokenRejected ||
                         e is WirelessConnectError.ProtocolError
@@ -521,6 +510,7 @@ class StreamClient(
                     Log.e(TAG, "Wireless reconnect exhausted after $reconnectAttempt attempts")
                     break
                 }
+                if (reconnectAttempt == 1) onWirelessRetrying?.invoke()
                 val delayMs = reconnectDelayMs(reconnectAttempt)
                 Log.w(
                     TAG,
@@ -541,15 +531,10 @@ class StreamClient(
             )
         ) {
             WirelessLoopOutcome.CANCELLED -> return@withContext
-            // The status callback is the handoff to Bonjour recovery. Also
-            // throwing made MainActivity call onConnectError, which replaced
-            // that recovery with the repair panel and then let the in-flight
-            // lookup connect again anyway.
+            // Network exhaustion reports only the terminal stream loss. The
+            // status callback is the handoff to Bonjour recovery; throwing too
+            // made MainActivity replace that recovery with the repair panel.
             WirelessLoopOutcome.REPORT_DISCONNECT -> onConnectionStatus?.invoke(false)
-            WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW -> {
-                onConnectionStatus?.invoke(false)
-                throw terminalError ?: WirelessConnectError.NetworkUnreachable
-            }
             WirelessLoopOutcome.THROW ->
                 throw terminalError ?: WirelessConnectError.NetworkUnreachable
         }
@@ -933,100 +918,124 @@ class StreamClient(
         controlChannel.connect()
     }
 
-    private suspend fun receiveData(generation: Long) =
+    private suspend fun receiveData(generation: Long, onStarted: () -> Unit = {}) =
         withContext(Dispatchers.IO) {
-            val input =
-                synchronized(transportLock) {
-                    if (transportGeneration != generation) null else inputStream
-                } ?: throw IOException("Missing stream input")
-            val pongBuffer = ByteArray(8)
-            val videoBuffer = VideoReceiveBuffer()
-
-            while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
-                val type = input.readByte()
-                // Any byte off the video socket is proof the host is alive, not
-                // just video frames. The probe watchdog used to watch frame
-                // arrivals only, so a stream that was demonstrably alive but
-                // between clean frames looked identical to a dead one.
-                noteVideoRead()
-                when (type.toInt()) {
-                    MESSAGE_VIDEO_FRAME -> receiveVideoFrame(input, videoBuffer, hasMetadata = false)
-                    MESSAGE_VIDEO_FRAME_WITH_METADATA -> receiveVideoFrame(input, videoBuffer, hasMetadata = true)
-
-                    MESSAGE_DISPLAY_CONFIG -> {
-                        val width = input.readInt()
-                        val height = input.readInt()
-                        val transform = input.readInt()
-                        val config = DisplayConfig.fromWire(width, height, transform)
-                            ?: throw IOException("Invalid display config ${width}x$height transform=$transform")
-                        diagLog(
-                            "Display config: ${config.width}x${config.height} @ ${config.rotation}°, " +
-                                "h=${config.flipHorizontal}, v=${config.flipVertical}",
-                        )
-                        onDisplaySize?.invoke(
-                            config.width,
-                            config.height,
-                            config.rotation,
-                            config.flipHorizontal,
-                            config.flipVertical,
-                        )
-                    }
-
-                    MESSAGE_PONG -> {
-                        input.readFully(pongBuffer)
-                        val sentTime = readLongLE(pongBuffer, 0)
-                        val rtt = (System.nanoTime() - sentTime) / 1_000_000.0
-                        // noteVideoRead() already retired the outstanding probe
-                        // and its miss run when this pong's type byte arrived,
-                        // so only report whether it answers the latest probe.
-                        val matchedProbe =
-                            synchronized(videoProbeLock) {
-                                sentTime == lastVideoProbeSentNs
-                            }
-                        diagLog(String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe))
-                        if (!controlChannel.isConnected) {
-                            onLatencyMeasured?.invoke(rtt)
-                        }
-                    }
-
-                    MESSAGE_CODEC_SELECTED -> {
-                        val codecId = input.readByte().toInt()
-                        streamCodecIsHevc = codecId == 0
-                        codecNegotiated = true
-                        diagLog("Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}")
-                        onCodecSelected?.invoke(streamCodecIsHevc)
-                    }
-
-                    MESSAGE_SERVER_SUPPORTS_STYLUS -> {
-                        stylusSupported = true
-                        diagLog("Mac host accepted S Pen stylus events")
-                    }
-
-                    else -> {
-                        // The video stream is a byte-exact framing with no
-                        // resynchronisation marker, so a single lost, duplicated
-                        // or short byte — or a message type a newer host sends
-                        // that this build predates — lands here, and every
-                        // later field is read from the wrong offset. There is no
-                        // way to recover in place.
-                        //
-                        // What was wrong before was not the teardown, it was the
-                        // attribution: this was reported as a transport error
-                        // indistinguishable from a dead socket, so a protocol
-                        // desync and a real disconnect were conflated in the
-                        // field. It is now a distinct error type so the two are
-                        // separable in diagnostics, and the reconnect path
-                        // re-establishes a cleanly framed stream.
-                        desyncedMessageCount += 1
-                        diagLog(
-                            "Video stream desync on message type ${type.toInt()} " +
-                                "(occurrence $desyncedMessageCount) — reconnecting for a clean frame",
-                        )
-                        throw VideoStreamDesyncException(type.toInt())
+            val (input, videoSocket) = synchronized(transportLock) {
+                if (transportGeneration != generation) return@synchronized null
+                val activeInput = inputStream ?: return@synchronized null
+                val activeSocket = socket ?: return@synchronized null
+                activeInput to activeSocket
+            } ?: throw IOException("Missing stream input")
+            var started = false
+            withVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
+                diagLog("Video startup timed out waiting for a sync frame (generation=$generation)")
+            }) { markStarted ->
+                readVideoMessages(input, generation) {
+                    // The deadline and a completed first frame can race. Never publish an expired transport.
+                    if (!started) {
+                        if (!markStarted()) throw SocketTimeoutException("Video startup timed out")
+                        started = true
+                        if (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) onStarted()
                     }
                 }
             }
         }
+
+    private fun readVideoMessages(
+        input: DataInputStream,
+        generation: Long,
+        onKeyframe: () -> Unit,
+    ) {
+        val pongBuffer = ByteArray(8)
+        val videoBuffer = VideoReceiveBuffer()
+
+        while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
+            val type = input.readByte()
+            // Any byte off the video socket is proof the host is alive, not
+            // just video frames. The probe watchdog used to watch frame
+            // arrivals only, so a stream that was demonstrably alive but
+            // between clean frames looked identical to a dead one.
+            noteVideoRead()
+            when (type.toInt()) {
+                MESSAGE_VIDEO_FRAME ->
+                    receiveVideoFrame(input, videoBuffer, hasMetadata = false, onKeyframe = onKeyframe)
+                MESSAGE_VIDEO_FRAME_WITH_METADATA ->
+                    receiveVideoFrame(input, videoBuffer, hasMetadata = true, onKeyframe = onKeyframe)
+
+                MESSAGE_DISPLAY_CONFIG -> {
+                    val width = input.readInt()
+                    val height = input.readInt()
+                    val transform = input.readInt()
+                    val config = DisplayConfig.fromWire(width, height, transform)
+                        ?: throw IOException("Invalid display config ${width}x$height transform=$transform")
+                    diagLog(
+                        "Display config: ${config.width}x${config.height} @ ${config.rotation}°, " +
+                            "h=${config.flipHorizontal}, v=${config.flipVertical}",
+                    )
+                    onDisplaySize?.invoke(
+                        config.width,
+                        config.height,
+                        config.rotation,
+                        config.flipHorizontal,
+                        config.flipVertical,
+                    )
+                }
+
+                MESSAGE_PONG -> {
+                    input.readFully(pongBuffer)
+                    val sentTime = readLongLE(pongBuffer, 0)
+                    val rtt = (System.nanoTime() - sentTime) / 1_000_000.0
+                    // noteVideoRead() already retired the outstanding probe
+                    // and its miss run when this pong's type byte arrived,
+                    // so only report whether it answers the latest probe.
+                    val matchedProbe =
+                        synchronized(videoProbeLock) {
+                            sentTime == lastVideoProbeSentNs
+                        }
+                    diagLog(String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe))
+                    if (!controlChannel.isConnected) {
+                        onLatencyMeasured?.invoke(rtt)
+                    }
+                }
+
+                MESSAGE_CODEC_SELECTED -> {
+                    val codecId = input.readByte().toInt()
+                    streamCodecIsHevc = codecId == 0
+                    codecNegotiated = true
+                    diagLog("Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}")
+                    onCodecSelected?.invoke(streamCodecIsHevc)
+                }
+
+                MESSAGE_SERVER_SUPPORTS_STYLUS -> {
+                    stylusSupported = true
+                    diagLog("Mac host accepted S Pen stylus events")
+                }
+
+                else -> {
+                    // The video stream is a byte-exact framing with no
+                    // resynchronisation marker, so a single lost, duplicated
+                    // or short byte — or a message type a newer host sends
+                    // that this build predates — lands here, and every
+                    // later field is read from the wrong offset. There is no
+                    // way to recover in place.
+                    //
+                    // What was wrong before was not the teardown, it was the
+                    // attribution: this was reported as a transport error
+                    // indistinguishable from a dead socket, so a protocol
+                    // desync and a real disconnect were conflated in the
+                    // field. It is now a distinct error type so the two are
+                    // separable in diagnostics, and the reconnect path
+                    // re-establishes a cleanly framed stream.
+                    desyncedMessageCount += 1
+                    diagLog(
+                        "Video stream desync on message type ${type.toInt()} " +
+                            "(occurrence $desyncedMessageCount) — reconnecting for a clean frame",
+                    )
+                    throw VideoStreamDesyncException(type.toInt())
+                }
+            }
+        }
+    }
 
     fun sendTouch(
         x: Float,
@@ -1458,6 +1467,7 @@ class StreamClient(
         input: DataInputStream,
         videoBuffer: VideoReceiveBuffer,
         hasMetadata: Boolean,
+        onKeyframe: () -> Unit,
     ) {
         val frameSize = input.readInt()
         if (frameSize <= 0 || frameSize > MAX_FRAME_SIZE) {
@@ -1482,6 +1492,7 @@ class StreamClient(
         if (!hasMetadata && !isKeyframe) {
             isKeyframe = isSyncFrame(frameData, frameSize, streamCodecIsHevc)
         }
+        if (isKeyframe) onKeyframe()
 
         val receiveTimestamp = System.nanoTime()
         val previousFrameReceivedNs = lastVideoFrameReceivedNs
@@ -1741,6 +1752,7 @@ class StreamClient(
         private const val WIRELESS_RECONNECT_MAX_MS = 5_000L
         private const val VIDEO_PROBE_INTERVAL_NS = 3_000_000_000L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
+        private const val VIDEO_START_TIMEOUT_MS = 20_000L
         // Five-second wireless GOP on the Mac plus one second of scheduling/
         // decode slack. Decoder reset/error paths request keyframes directly.
         private const val KEYFRAME_STALE_INTERVAL_NS = 6_000_000_000L
@@ -1770,18 +1782,6 @@ class StreamClient(
         private const val PAIRING_TOKEN_SIZE = 32
 
         /**
-         * How [connectWireless] finishes.
-         *
-         * A session that already reached the receive loop must always emit
-         * `onConnectionStatus(false)` so the activity leaves fullscreen.
-         * A plain network loss stops there: the status callback owns Bonjour
-         * recovery, and a second thrown error starts a competing one.
-         * Token rejection and protocol failure still throw after that status
-         * update, because the repair panel is specific and must not be
-         * replaced by a reconnect to the same rejected credential.
-         * A connect that never succeeded has no status callback to clear.
-         */
-        /**
          * Timeouts for one wireless connect attempt.
          *
          * [INITIAL] is the first try, before any session has existed.
@@ -1809,18 +1809,27 @@ class StreamClient(
 
         /**
          * Attempt count to keep after a transport that opened.
-         * A video frame means the session worked, so the next drop gets a
-         * fresh budget. A handshake that never delivered video does not.
+         * Only a complete sync frame makes the new transport usable, so the
+         * next drop gets a fresh budget. A handshake that never delivered one
+         * does not.
          */
         internal fun reconnectAttemptAfterSession(
             reconnectAttempt: Int,
-            receivedVideoFrame: Boolean,
-        ): Int = if (receivedVideoFrame) 0 else reconnectAttempt
+            receivedKeyframe: Boolean,
+        ): Int = if (receivedKeyframe) 0 else reconnectAttempt
 
+        /**
+         * How [connectWireless] finishes.
+         *
+         * Cancellation suppresses every terminal signal. A connect that never
+         * succeeded, and identity/protocol failure even after a live session,
+         * only throw: MainActivity's catch owns cleanup and the specific repair.
+         * Exhausted network recovery after a live session reports only
+         * `onConnectionStatus(false)`, whose callback owns the Bonjour handoff.
+         */
         internal enum class WirelessLoopOutcome {
             CANCELLED,
             REPORT_DISCONNECT,
-            REPORT_DISCONNECT_AND_THROW,
             THROW,
         }
 
@@ -1830,15 +1839,10 @@ class StreamClient(
             terminal: WirelessConnectError?,
         ): WirelessLoopOutcome {
             if (cancelled) return WirelessLoopOutcome.CANCELLED
-            if (!everConnected) return WirelessLoopOutcome.THROW
-            val identityFailure =
-                terminal is WirelessConnectError.TokenRejected ||
-                    terminal is WirelessConnectError.ProtocolError
-            return if (identityFailure) {
-                WirelessLoopOutcome.REPORT_DISCONNECT_AND_THROW
-            } else {
-                WirelessLoopOutcome.REPORT_DISCONNECT
+            if (!everConnected || terminal is WirelessConnectError.TokenRejected || terminal is WirelessConnectError.ProtocolError) {
+                return WirelessLoopOutcome.THROW
             }
+            return WirelessLoopOutcome.REPORT_DISCONNECT
         }
 
         internal fun reconnectDelayMs(attempt: Int): Long {

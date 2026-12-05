@@ -43,6 +43,7 @@ import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.slider.Slider
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.sidescreen.app.databinding.ActivityMainBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -292,7 +293,15 @@ class MainActivity : AppCompatActivity() {
         binding.modeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val mode = if (checkedId == R.id.modeWireless) ConnectionMode.WIRELESS else ConnectionMode.USB
+            val leavingWireless = prefs.connectionMode == ConnectionMode.WIRELESS && mode == ConnectionMode.USB
             prefs.connectionMode = mode
+            if (leavingWireless) {
+                if (streamClient?.isWirelessSession == true) {
+                    disconnect()
+                } else {
+                    wirelessController.onUserDisconnected()
+                }
+            }
             applyModeVisibility(mode)
             if (mode == ConnectionMode.WIRELESS) wirelessController.show()
         }
@@ -2003,6 +2012,35 @@ class MainActivity : AppCompatActivity() {
         mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
     }
 
+    private fun clearDroppedStreamUi() {
+        isConnected = false
+        macServerKnownAvailable = false
+        updateStatus("Disconnected")
+        binding.connectButton.isEnabled = true
+        binding.disconnectButton.isEnabled = false
+        binding.statusIndicator.setBackgroundResource(android.R.color.holo_red_light)
+        stopPingTimer()
+        cancelAutoDisconnect()
+        binding.surfaceView.visibility = View.INVISIBLE
+        binding.textureView.visibility = View.GONE
+        applyPowerPolicy()
+        releaseVideoPipeline()
+        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+        regularTouchActive = false
+        inputPredictor.reset()
+        displayWidth = 0
+        displayHeight = 0
+        displayFlipHorizontal = false
+        displayFlipVertical = false
+        displayConfigReceivedAtMs = 0L
+        applyDirectPixelMapping(0, 0)
+        disableFullscreenMode()
+        resetOrientationToSensor()
+        binding.settingsPanel.visibility = View.VISIBLE
+        binding.settingsButton.visibility = View.GONE
+        binding.streamStatusBarBinding.statusBar.visibility = View.GONE
+    }
+
     /** Wire all stream callbacks through the same client and generation fence. */
     private fun setupStreamClientCallbacks(
         client: StreamClient,
@@ -2030,6 +2068,15 @@ class MainActivity : AppCompatActivity() {
             if (isCurrentConnection(client, generation)) applyBacklight(v)
         }
 
+        client.onWirelessRetrying = {
+            runOnUiThread {
+                if (!isCurrentConnection(client, generation)) return@runOnUiThread
+                clearDroppedStreamUi()
+                // Only the video transport ended. The same client still owns the direct retry.
+                wirelessController.onStreamRetrying()
+            }
+        }
+
         client.onConnectionStatus = { connected ->
             runOnUiThread {
                 if (!isCurrentConnection(client, generation)) {
@@ -2037,15 +2084,13 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
 
-                isConnected = connected
-                macServerKnownAvailable = connected
-                updateStatus(if (connected) "Connected - Streaming active" else "Disconnected")
-                binding.connectButton.isEnabled = !connected
-                binding.disconnectButton.isEnabled = connected
-                binding.statusIndicator.setBackgroundResource(
-                    if (connected) android.R.color.holo_green_light else android.R.color.holo_red_light,
-                )
                 if (connected) {
+                    isConnected = true
+                    macServerKnownAvailable = true
+                    updateStatus("Connected - Streaming active")
+                    binding.connectButton.isEnabled = false
+                    binding.disconnectButton.isEnabled = true
+                    binding.statusIndicator.setBackgroundResource(android.R.color.holo_green_light)
                     // TCP acceptance alone does not prove video works. Keep
                     // outage budgets until this session renders real output.
                     usbReconnectJob?.cancel()
@@ -2077,26 +2122,13 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 } else {
-                    applyPowerPolicy()
                     // Captured before the field is cleared: the resume path has to
                     // prove this drop belongs to the client that just died, and
                     // isCurrentConnection only holds while the field still
                     // points at that client.
                     val dropBelongsToCurrentSession = isCurrentConnection(client, generation)
                     streamClient = null
-                    stopPingTimer()
-                    releaseVideoPipeline()
-                    displayWidth = 0
-                    displayHeight = 0
-                    displayFlipHorizontal = false
-                    displayFlipVertical = false
-                    displayConfigReceivedAtMs = 0L
-                    applyDirectPixelMapping(0, 0)
-                    disableFullscreenMode()
-                    resetOrientationToSensor()
-                    binding.settingsPanel.visibility = View.VISIBLE
-                    binding.settingsButton.visibility = View.GONE
-                    binding.streamStatusBarBinding.statusBar.visibility = View.GONE
+                    clearDroppedStreamUi()
                     if (client.isWirelessSession) {
                         // Wireless reconnection uses token-bound discovery and does
                         // not depend on the USB loopback checklist.
@@ -2111,11 +2143,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         client.onCodecSelected = { isHevc ->
-            if (isCurrentConnection(client, generation)) onStreamCodecSelected(isHevc)
+            runOnUiThread {
+                if (isCurrentConnection(client, generation)) onStreamCodecSelected(isHevc)
+            }
         }
 
         client.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
-            if (isCurrentConnection(client, generation)) {
+            runOnUiThread {
+                if (!isCurrentConnection(client, generation)) return@runOnUiThread
                 mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
                 warnIfAvcOnlyWithoutNegotiation()
                 displayWidth = width
@@ -2124,15 +2159,11 @@ class MainActivity : AppCompatActivity() {
                 displayFlipHorizontal = flipHorizontal
                 displayFlipVertical = flipVertical
                 displayConfigReceivedAtMs = System.currentTimeMillis()
-                runOnUiThread {
-                    if (isCurrentConnection(client, generation)) {
-                        binding.streamStatusBarBinding.resolutionText.text = getString(R.string.stream_resolution, width, height)
-                        applyPowerPolicy()
-                        applyRotation(rotation, flipHorizontal, flipVertical)
-                        applyDirectPixelMapping(width, height)
-                        initializeDecoderForCurrentSurface()
-                    }
-                }
+                binding.streamStatusBarBinding.resolutionText.text = getString(R.string.stream_resolution, width, height)
+                applyPowerPolicy()
+                applyRotation(rotation, flipHorizontal, flipVertical)
+                applyDirectPixelMapping(width, height)
+                initializeDecoderForCurrentSurface()
                 log("Display: ${width}x$height @ $rotation°")
             }
         }
@@ -2329,6 +2360,7 @@ class MainActivity : AppCompatActivity() {
                 applicationContext,
                 controlPort = controlPort ?: port + 1,
                 alternateHosts = alternateHosts,
+                isWirelessSession = true,
             )
         streamClient = client
         setupStreamClientCallbacks(client, generation, host)
@@ -2337,22 +2369,19 @@ class MainActivity : AppCompatActivity() {
             try {
                 log("Connecting wirelessly to $host:$port...")
                 client.connectWireless(token, deviceName)
-                // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
-                // listener (above) right after handshake OK — not here. This line
-                // would otherwise run AFTER the receive loop exits, i.e. AFTER
-                // disconnect, incorrectly transitioning back to CONNECTED.
-            } catch (e: StreamClient.WirelessConnectError) {
-                if (!isCurrentConnection(client, generation)) return@launch
-                runOnUiThread {
-                    if (isCurrentConnection(client, generation)) wirelessController.onConnectError(e)
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!isCurrentConnection(client, generation)) return@launch
-                log("Wireless connect failed: ${e.message}")
+                val error = e as? StreamClient.WirelessConnectError ?: run {
+                    log("Wireless connect failed: ${e.message}")
+                    StreamClient.WirelessConnectError.NetworkUnreachable
+                }
                 runOnUiThread {
-                    if (isCurrentConnection(client, generation)) {
-                        wirelessController.onConnectError(StreamClient.WirelessConnectError.NetworkUnreachable)
-                    }
+                    if (!isCurrentConnection(client, generation)) return@runOnUiThread
+                    streamClient = null
+                    clearDroppedStreamUi()
+                    wirelessController.onConnectError(error)
                 }
             }
         }
