@@ -116,6 +116,9 @@ class StreamClient(
     @Volatile
     private var isConnected = false
 
+    @Volatile
+    private var hostVideoIdle = false
+
     /**
      * Resolved on first use, not in the constructor: MainActivity builds this
      * client on the UI thread, and resolving the control port reads
@@ -139,6 +142,7 @@ class StreamClient(
     /** Frame bytes are borrowed only for the duration of this synchronous callback. */
     var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
     var onConnectionStatus: ((Boolean) -> Unit)? = null
+    var onHostVideoStandbyChanged: ((Boolean) -> Unit)? = null
     internal var onWirelessRetrying: (() -> Unit)? = null
     var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
     var onStats: ((Double, Double) -> Unit)? = null
@@ -459,14 +463,14 @@ class StreamClient(
                     )
                     connectControlChannel()
 
-                    var receivedKeyframe = false
+                    var reachedReadyState = false
                     try {
                         receiveData(generation) {
-                            receivedKeyframe = true
+                            reachedReadyState = true
                             onConnectionStatus?.invoke(true)
                         }
                     } finally {
-                        reconnectAttempt = reconnectAttemptAfterSession(reconnectAttempt, receivedKeyframe)
+                        reconnectAttempt = reconnectAttemptAfterSession(reconnectAttempt, reachedReadyState)
                     }
                     if (!connectionAttemptCancelled) {
                         throw IOException("Wireless stream ended")
@@ -784,6 +788,7 @@ class StreamClient(
                 inputStream = input
                 outputStream = output
                 isConnected = false
+                hostVideoIdle = false
                 transportGeneration
             }
 
@@ -841,8 +846,9 @@ class StreamClient(
      */
     private fun advertiseCapabilities(out: DataOutputStream) {
         val startedNs = System.nanoTime()
-        val packet = ByteArray(8)
+        val packet = ByteArray(9)
         var size = 0
+        packet[size++] = MESSAGE_CLIENT_SUPPORTS_HOST_IDLE.toByte()
         val avcOnly = !CodecCapabilities.hasHevcDecoder
         if (avcOnly) {
             packet[size++] = MESSAGE_CLIENT_AVC_ONLY.toByte()
@@ -918,7 +924,7 @@ class StreamClient(
         controlChannel.connect()
     }
 
-    private suspend fun receiveData(generation: Long, onStarted: () -> Unit = {}) =
+    private suspend fun receiveData(generation: Long, onReady: () -> Unit = {}) =
         withContext(Dispatchers.IO) {
             val (input, videoSocket) = synchronized(transportLock) {
                 if (transportGeneration != generation) return@synchronized null
@@ -926,28 +932,40 @@ class StreamClient(
                 val activeSocket = socket ?: return@synchronized null
                 activeInput to activeSocket
             } ?: throw IOException("Missing stream input")
-            var started = false
-            withVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
+            withStandbyAwareVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
                 diagLog("Video startup timed out waiting for a sync frame (generation=$generation)")
-            }) { markStarted ->
-                readVideoMessages(input, generation) {
-                    // The deadline and a completed first frame can race. Never publish an expired transport.
-                    if (!started) {
-                        if (!markStarted()) throw SocketTimeoutException("Video startup timed out")
-                        started = true
-                        if (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) onStarted()
-                    }
-                }
+            }) { onStartupSignal ->
+                readVideoMessages(input, generation, onStartupSignal, onReady)
             }
         }
 
     private fun readVideoMessages(
         input: DataInputStream,
         generation: Long,
-        onKeyframe: () -> Unit,
+        onStartupSignal: (VideoStartupSignal) -> Boolean,
+        onReady: () -> Unit,
     ) {
         val pongBuffer = ByteArray(8)
         val videoBuffer = VideoReceiveBuffer()
+        var idle = false
+        var waitingForSync = true
+        var readyAnnounced = false
+        fun announceReady() {
+            if (!readyAnnounced && isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
+                readyAnnounced = true
+                onReady()
+            }
+        }
+        val acceptFrame: (Boolean) -> Boolean = accept@ { isKeyframe ->
+            if (idle || !isTransportGenerationCurrent(generation) || connectionAttemptCancelled) return@accept false
+            if (waitingForSync) {
+                if (!isKeyframe) return@accept false
+                if (!onStartupSignal(VideoStartupSignal.SYNC_FRAME)) throw SocketTimeoutException("Video startup timed out")
+                waitingForSync = false
+                announceReady()
+            }
+            true
+        }
 
         while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
             val type = input.readByte()
@@ -958,9 +976,9 @@ class StreamClient(
             noteVideoRead()
             when (type.toInt()) {
                 MESSAGE_VIDEO_FRAME ->
-                    receiveVideoFrame(input, videoBuffer, hasMetadata = false, onKeyframe = onKeyframe)
+                    receiveVideoFrame(input, videoBuffer, hasMetadata = false, acceptFrame = acceptFrame)
                 MESSAGE_VIDEO_FRAME_WITH_METADATA ->
-                    receiveVideoFrame(input, videoBuffer, hasMetadata = true, onKeyframe = onKeyframe)
+                    receiveVideoFrame(input, videoBuffer, hasMetadata = true, acceptFrame = acceptFrame)
 
                 MESSAGE_DISPLAY_CONFIG -> {
                     val width = input.readInt()
@@ -1006,6 +1024,30 @@ class StreamClient(
                     onCodecSelected?.invoke(streamCodecIsHevc)
                 }
 
+                MESSAGE_HOST_IDLE, MESSAGE_HOST_ACTIVE -> {
+                    val nextIdle = type.toInt() == MESSAGE_HOST_IDLE
+                    if (nextIdle == idle) continue
+                    val signal = if (nextIdle) VideoStartupSignal.HOST_IDLE else VideoStartupSignal.HOST_ACTIVE
+                    if (!onStartupSignal(signal)) throw SocketTimeoutException("Video startup timed out")
+                    val updated = synchronized(transportLock) {
+                        if (!isConnected || transportGeneration != generation || connectionAttemptCancelled) {
+                            false
+                        } else {
+                            hostVideoIdle = nextIdle
+                            true
+                        }
+                    }
+                    if (!updated) return
+                    idle = nextIdle
+                    waitingForSync = true
+                    if (idle) {
+                        touchMoveCoalescer.advanceBoundary()
+                        stylusMotionCoalescer.advanceBoundary()
+                        announceReady()
+                    }
+                    onHostVideoStandbyChanged?.invoke(idle)
+                }
+
                 MESSAGE_SERVER_SUPPORTS_STYLUS -> {
                     stylusSupported = true
                     diagLog("Mac host accepted S Pen stylus events")
@@ -1045,7 +1087,7 @@ class StreamClient(
         x2: Float = 0f,
         y2: Float = 0f,
     ) {
-        if (touchExecutor.isShutdown) return
+        if (hostVideoIdle || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val write = TouchWrite(transport, x, y, action, pointerCount, x2, y2)
 
@@ -1084,7 +1126,7 @@ class StreamClient(
 
     private fun sendTouchNow(write: TouchWrite) {
         val transport = write.transport
-        if (!isTransportCurrent(transport)) return
+        if (hostVideoIdle || !isTransportCurrent(transport)) return
         if (
             controlChannel.sendTouch(
                 write.x,
@@ -1098,7 +1140,7 @@ class StreamClient(
         ) {
             return
         }
-        if (!isTransportCurrent(transport)) return
+        if (hostVideoIdle || !isTransportCurrent(transport)) return
 
         try {
             val count = write.pointerCount.coerceIn(1, 2)
@@ -1120,7 +1162,7 @@ class StreamClient(
     }
 
     fun sendStylus(event: StylusInputEvent) {
-        if (!stylusSupported || touchExecutor.isShutdown) return
+        if (hostVideoIdle || !stylusSupported || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val write = StylusWrite(transport, event)
         val replaceable =
@@ -1155,11 +1197,11 @@ class StreamClient(
 
     private fun sendStylusNow(write: StylusWrite) {
         val transport = write.transport
-        if (!isTransportCurrent(transport)) return
+        if (hostVideoIdle || !isTransportCurrent(transport)) return
         if (controlChannel.sendStylus(write.event, expectedSessionGeneration = transport.generation)) {
             return
         }
-        if (!isTransportCurrent(transport)) return
+        if (hostVideoIdle || !isTransportCurrent(transport)) return
 
         try {
             val size = StylusProtocol.encodeInto(write.event, inBandStylusPacket)
@@ -1173,7 +1215,7 @@ class StreamClient(
         force: Boolean = false,
         reason: String = "client request",
     ) {
-        if (touchExecutor.isShutdown) return
+        if (hostVideoIdle || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val now = System.nanoTime()
         val shouldSend =
@@ -1193,7 +1235,7 @@ class StreamClient(
         val flags = if (force) KEYFRAME_REQUEST_FLAG_FORCE else 0
         diagLog("Requesting keyframe: reason=$reason, force=$force")
         touchScope.launch {
-            if (!isTransportCurrent(transport)) return@launch
+            if (hostVideoIdle || !isTransportCurrent(transport)) return@launch
             if (
                 controlChannel.requestKeyframe(
                     force,
@@ -1202,7 +1244,7 @@ class StreamClient(
             ) {
                 return@launch
             }
-            if (!isTransportCurrent(transport)) return@launch
+            if (hostVideoIdle || !isTransportCurrent(transport)) return@launch
 
             try {
                 inBandKeyframePacket[0] = MESSAGE_KEYFRAME_REQUEST.toByte()
@@ -1467,7 +1509,7 @@ class StreamClient(
         input: DataInputStream,
         videoBuffer: VideoReceiveBuffer,
         hasMetadata: Boolean,
-        onKeyframe: () -> Unit,
+        acceptFrame: (Boolean) -> Boolean,
     ) {
         val frameSize = input.readInt()
         if (frameSize <= 0 || frameSize > MAX_FRAME_SIZE) {
@@ -1492,7 +1534,7 @@ class StreamClient(
         if (!hasMetadata && !isKeyframe) {
             isKeyframe = isSyncFrame(frameData, frameSize, streamCodecIsHevc)
         }
-        if (isKeyframe) onKeyframe()
+        if (!acceptFrame(isKeyframe)) return
 
         val receiveTimestamp = System.nanoTime()
         val previousFrameReceivedNs = lastVideoFrameReceivedNs
@@ -1642,6 +1684,7 @@ class StreamClient(
                 socket = null
                 pendingSocket = null
                 isConnected = false
+                hostVideoIdle = false
                 state
             }
 
@@ -1775,6 +1818,9 @@ class StreamClient(
         // The host's byte-at-a-time unknown-tag skip would then eat one of the
         // four payload bytes and desync the rest of the stream.
         internal const val MESSAGE_CLIENT_DECODER_LIMITS = 15
+        private const val MESSAGE_CLIENT_SUPPORTS_HOST_IDLE = 16
+        private const val MESSAGE_HOST_IDLE = 17
+        private const val MESSAGE_HOST_ACTIVE = 18
         private const val MESSAGE_CLIENT_SUPPORTS_STYLUS = StylusProtocol.CLIENT_SUPPORTS_STYLUS
         private const val MESSAGE_SERVER_SUPPORTS_STYLUS = StylusProtocol.SERVER_SUPPORTS_STYLUS
         private const val FRAME_FLAG_KEYFRAME = 1

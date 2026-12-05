@@ -2,8 +2,9 @@
 # Build and install an EXPERIMENTAL SideTab build that is fully independent of
 # the live app.
 #
-# Why this exists: the live install at ~/Applications/SideScreen.app is the one
-# the user actually runs. It must never be replaced by a work-in-progress build.
+# Why this exists: the live install at /Applications/SideScreen.app (or the
+# installer override) is the one the user actually runs. It must never be
+# replaced by a work-in-progress build.
 # A plain copy is not enough to keep them separate, because:
 #
 #   - the signing script pins a designated requirement of
@@ -28,7 +29,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # The live install. Nothing in this script may write here.
-LIVE_APP="$HOME/Applications/SideScreen.app"
+LIVE_ROOT="${SIDESCREEN_INSTALL_ROOT:-/Applications}"
+LIVE_APP="${SIDESCREEN_INSTALL_APP:-$LIVE_ROOT/SideScreen.app}"
 
 # The experimental app's own identity.
 EXP_NAME="${SIDESCREEN_EXP_NAME:-SideTab Exp}"
@@ -50,7 +52,7 @@ done
 # Refuse to run if the experimental paths could ever resolve onto the live app.
 for path in "$EXP_APP" "$EXP_ROOT"; do
     case "$path" in
-        "$HOME/Applications/SideScreen.app"|"$HOME/Applications")
+        "$LIVE_APP"|"$LIVE_ROOT")
             echo "Refusing to touch the live install path: $path" >&2
             exit 1
             ;;

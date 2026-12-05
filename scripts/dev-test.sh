@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -15,6 +15,8 @@ echo "======================================="
 echo "  SideTab - Dev Test (v$VERSION)"
 echo "======================================="
 echo ""
+
+"$SCRIPT_DIR/check_macos_menu_bar_packaging.sh"
 
 # 1. Build macOS
 echo "[1/5] Building macOS..."
@@ -32,38 +34,8 @@ if [ -f "Resources/AppIcon.icns" ]; then
     cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>SideScreen</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.sidescreen.app</string>
-    <key>CFBundleName</key>
-    <string>Side Screen</string>
-    <key>CFBundleDisplayName</key>
-    <string>SideTab</string>
-    <key>CFBundleVersion</key>
-    <string>$VERSION</string>
-    <key>CFBundleShortVersionString</key>
-    <string>$VERSION</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSUIElement</key>
-    <false/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>SideTab needs screen recording access to capture your virtual display.</string>
-</dict>
-</plist>
-EOF
+cp "$ROOT_DIR/MacHost/Info.plist" "$APP_DIR/Contents/Info.plist"
+"$SCRIPT_DIR/check_macos_menu_bar_packaging.sh" --app "$APP_DIR"
 
 "$SCRIPT_DIR/sign_mac_app.sh" "$APP_DIR" >/dev/null
 echo "  OK"

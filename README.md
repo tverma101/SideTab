@@ -107,6 +107,10 @@ Configure resolution (up to 4K/8K), frame rate (30–120 FPS; 60 FPS is the curr
 
 While SideTab is streaming in the foreground over USB, the Android client requests the panel's 120 Hz mode when the tablet is externally powered — even with Android Battery Saver on — and 60 Hz on battery to reduce display, decoder and thermal load. Wireless streams keep a seamless-only 60 Hz request. When the app is backgrounded, the screen is off, or the session ends, SideTab clears its frame-rate and screen-on requests; an unattended session disconnects after the configured grace period (`adb shell settings put system sidescreen_auto_disconnect_secs <N>`, default 300), capped at 30 seconds on battery. The Mac host must still be set to 120 FPS for the stream itself to carry 120 frames per second.
 
+### macOS Hot Corners
+
+To pause Mac capture with a native Hot Corner, open **System Settings > Desktop & Dock > Hot Corners** and assign **Put Display to Sleep**. SideTab pauses capture when macOS puts its displays to sleep, then requests a fresh keyframe on wake. This is a system display action, not a tablet-only dimmer; SideTab does not register or change any corner assignments. If the Mac itself goes to sleep, SideTab also pauses the stream until the Mac and its displays wake. Older tablet builds reconnect instead of showing standby.
+
 ### Headless / portable Mac
 
 Run a Mac with no display of its own — a Mac Studio or Mini on the go, or a laptop in clamshell — using the tablet as its only screen. Enable Launch at Login and Auto-start streaming, and the Mac boots straight into serving the tablet, with nothing to press on the Mac.
@@ -135,7 +139,9 @@ macOS build script writes each DMG and its source/checksum manifest under
 identifiable. After a successful build, `dist/current/` points to the newest
 build. Use that DMG when installing; the root `SideScreen.app` is build
 staging, while the installer manages the single user-facing copy at
-`~/Applications/SideScreen.app`.
+`/Applications/SideScreen.app`. Running the host from `/Applications`
+also keeps its status item eligible to stay visible when a macOS 27
+menu-bar manager such as Hidden Bar collapses other icons.
 
 For Android, the APK built from the current checkout is always
 `AndroidClient/app/build/outputs/apk/debug/app-debug.apk`. Run
@@ -171,10 +177,10 @@ installers.
 git clone https://github.com/tverma101/SideTab.git
 cd SideTab
 
-# macOS (universal signed app bundle; also removes stale local app snapshots)
+# macOS (universal signed app bundle; does not stop or replace the installed app)
 ./scripts/build_mac.sh
 
-# Optional: install exactly one user-facing copy under ~/Applications
+# Optional: install exactly one user-facing copy under /Applications
 ./scripts/install_mac.sh --launch
 
 # Android debug APK (JDK 17–21; Android Studio runtime or JAVA_HOME)
@@ -218,11 +224,15 @@ the tablet has not trusted this Mac yet. Unlock the tablet and accept the USB
 debugging prompt. The USB reverse tunnel and Android connection cannot start
 until ADB reports the tablet as `device` rather than `unauthorized`.
 
-The macOS installer replaces the exact `~/Applications/SideScreen.app` target
-without creating `SideScreen.app.previous.*` copies. Successful macOS builds,
-runs, and installs also move any verified stale snapshots left by older
-installers to the macOS Trash. The Trash is not emptied automatically, and
-unrelated applications are never searched or changed.
+The macOS installer replaces the exact `/Applications/SideScreen.app` target
+without creating `SideScreen.app.previous.*` copies. Set
+`SIDESCREEN_INSTALL_ROOT` only for an intentional nonstandard install; on
+macOS 27, copies outside `/Applications` (including `~/Applications`) can
+remain hidden whenever Hidden Bar or another native menu-bar hider collapses
+icons. Successful macOS builds, runs, and installs also move any verified
+stale snapshots left by older installers to the macOS Trash. The Trash is
+not emptied automatically, and unrelated applications are never searched
+or changed.
 </details>
 
 ---

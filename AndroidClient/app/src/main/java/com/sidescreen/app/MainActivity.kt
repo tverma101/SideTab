@@ -205,6 +205,9 @@ class MainActivity : AppCompatActivity() {
     private val checklistHandler = Handler(Looper.getMainLooper())
     private var checklistRunnable: Runnable? = null
     private var isConnected = false // Track connection state to prevent checklist conflicts
+
+    @Volatile
+    private var hostVideoIdle = false
     // A server status is only learned from an explicit stream attempt. Keeping
     // this as a local last-known value prevents the idle checklist from opening
     // a socket every few seconds and looking like a reconnect loop.
@@ -512,7 +515,7 @@ class MainActivity : AppCompatActivity() {
         val decision =
             PowerPolicy.decide(
                 PowerPolicyInput(
-                    streaming = isConnected && streamClient != null,
+                    streaming = isConnected && streamClient != null && !hostVideoIdle,
                     foreground = activityInForeground,
                     interactive = powerManager.isInteractive,
                     externallyPowered = externallyPowered,
@@ -883,7 +886,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateOverlayVisibility(show: Boolean) {
-        if (streamClient != null && show) {
+        if (streamClient != null && show && !hostVideoIdle) {
             binding.streamStatusBarBinding.statusBar.visibility = View.VISIBLE
             // Restore position when showing
             val x = prefs.overlayX
@@ -1200,13 +1203,13 @@ class MainActivity : AppCompatActivity() {
     /** Streaming-time visibility of the settings icon, honoring the hide preference. */
     private fun applySettingsButtonVisibility() {
         binding.settingsButton.visibility =
-            if (prefs.hideSettingsButton) View.GONE else View.VISIBLE
+            if (prefs.hideSettingsButton && !hostVideoIdle) View.GONE else View.VISIBLE
     }
 
     private val revealHandler = Handler(Looper.getMainLooper())
     private val hideSettingsButtonRunnable =
         Runnable {
-            if (isConnected && prefs.hideSettingsButton) {
+            if (isConnected && prefs.hideSettingsButton && !hostVideoIdle) {
                 binding.settingsButton.visibility = View.GONE
             }
         }
@@ -1540,6 +1543,7 @@ class MainActivity : AppCompatActivity() {
      * while it ran is released instead of published.
      */
     private fun initializeDecoderForCurrentSurface() {
+        if (hostVideoIdle) return
         if (displayWidth <= 0 || displayHeight <= 0) {
             mainDiag("initializeDecoder skipped — no display config yet")
             return
@@ -1996,7 +2000,7 @@ class MainActivity : AppCompatActivity() {
         timestamp: Long,
         isKeyframe: Boolean,
     ) {
-        if (!isCurrentConnection(client, generation)) {
+        if (hostVideoIdle || !isCurrentConnection(client, generation)) {
             return
         }
 
@@ -2012,8 +2016,38 @@ class MainActivity : AppCompatActivity() {
         mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
     }
 
+    private fun applyHostVideoStandby(idle: Boolean) {
+        if (hostVideoIdle == idle) return
+        hostVideoIdle = idle
+        binding.hostStandbyMessage.visibility = if (idle) View.VISIBLE else View.GONE
+        if (idle) {
+            applyPowerPolicy()
+            binding.surfaceView.visibility = View.INVISIBLE
+            binding.textureView.visibility = View.GONE
+            releaseVideoPipeline()
+            activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+            regularTouchActive = false
+            inputPredictor.reset()
+        } else {
+            updateVideoSurfaceVisibility()
+            applyPowerPolicy()
+            if (activityInForeground && (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
+                initializeDecoderForCurrentSurface()
+            }
+        }
+        applySettingsButtonVisibility()
+        updateOverlayVisibility(prefs.showStatsOverlay)
+    }
+
+    private fun updateVideoSurfaceVisibility() {
+        binding.surfaceView.visibility = if (hostVideoIdle) View.INVISIBLE else View.VISIBLE
+        binding.textureView.visibility = if (!hostVideoIdle && shouldUseTextureView()) View.VISIBLE else View.GONE
+    }
+
     private fun clearDroppedStreamUi() {
         isConnected = false
+        hostVideoIdle = false
+        binding.hostStandbyMessage.visibility = View.GONE
         macServerKnownAvailable = false
         updateStatus("Disconnected")
         binding.connectButton.isEnabled = true
@@ -2139,6 +2173,13 @@ class MainActivity : AppCompatActivity() {
                         log("Connection lost — resuming the USB session if the Mac bridge recovers")
                     }
                 }
+            }
+        }
+
+        client.onHostVideoStandbyChanged = { idle ->
+            runOnUiThread {
+                if (!isCurrentConnection(client, generation) || !isConnected) return@runOnUiThread
+                applyHostVideoStandby(idle)
             }
         }
 
@@ -2495,6 +2536,8 @@ class MainActivity : AppCompatActivity() {
         streamClient = null
         releaseVideoPipeline()
         isConnected = false
+        hostVideoIdle = false
+        if (::binding.isInitialized) binding.hostStandbyMessage.visibility = View.GONE
         cancelAutoDisconnect()
         applyPowerPolicy()
         // The server was reachable for this session; a user-initiated local
@@ -2912,8 +2955,7 @@ class MainActivity : AppCompatActivity() {
             }
 
         binding.surfaceView.rotation = 0f
-        binding.surfaceView.visibility = View.VISIBLE
-        binding.textureView.visibility = if (flipHorizontal || flipVertical) View.VISIBLE else View.GONE
+        updateVideoSurfaceVisibility()
         applyTextureTransform()
 
         log(

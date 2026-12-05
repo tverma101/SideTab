@@ -111,12 +111,12 @@ final class VideoEncoderWireFormatTests: XCTestCase {
             "no hardware H.264 encoder on this machine"
         )
         let encoder = VideoEncoder(width: width, height: height, codec: .h264, frameRate: 30)
-        let output = OSAllocatedUnfairLock<(data: Data, isKeyframe: Bool)?>(initialState: nil)
+        let output = OSAllocatedUnfairLock<(data: Data, isKeyframe: Bool, transportGeneration: UInt64)?>(initialState: nil)
         let delivered = expectation(description: "first encoded frame")
-        encoder.onEncodedFrame = { data, _, isKeyframe in
+        encoder.onEncodedFrame = { data, _, isKeyframe, transportGeneration in
             let isFirst = output.withLock { state -> Bool in
                 guard state == nil else { return false }
-                state = (data, isKeyframe)
+                state = (data, isKeyframe, transportGeneration)
                 return true
             }
             if isFirst { delivered.fulfill() }
@@ -128,13 +128,15 @@ final class VideoEncoderWireFormatTests: XCTestCase {
             presentationTimeStamp: CMTime(
                 value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1_000),
                 timescale: 1_000_000
-            )
+            ),
+            transportGeneration: 0x0123456789ABCDEF
         )
         wait(for: [delivered], timeout: 5)
         encoder.onEncodedFrame = nil
 
         let first = try XCTUnwrap(output.withLock { $0 })
         XCTAssertTrue(first.isKeyframe, "a session's first frame is an IDR and must be flagged as one")
+        XCTAssertEqual(first.transportGeneration, 0x0123456789ABCDEF)
         // Parameter sets are prepended only to keyframes: the first NAL unit
         // after the leading start code must be an H.264 SPS (type 7).
         let bytes = Array(first.data.prefix(5))
@@ -185,7 +187,7 @@ final class VideoEncoderWireFormatTests: XCTestCase {
         let encoder = VideoEncoder(width: width, height: height, codec: .h264, frameRate: 30)
         let output = OSAllocatedUnfairLock<(data: Data, isKeyframe: Bool)?>(initialState: nil)
         let delivered = expectation(description: "frame after failed rebuild")
-        encoder.onEncodedFrame = { data, _, isKeyframe in
+        encoder.onEncodedFrame = { data, _, isKeyframe, _ in
             let isFirst = output.withLock { state -> Bool in
                 guard state == nil else { return false }
                 state = (data, isKeyframe)

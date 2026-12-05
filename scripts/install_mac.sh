@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 USER_HOME="${HOME:?HOME is not set}"
 SOURCE_APP="$ROOT_DIR/SideScreen.app"
-INSTALL_ROOT="${SIDESCREEN_INSTALL_ROOT:-$USER_HOME/Applications}"
+INSTALL_ROOT="${SIDESCREEN_INSTALL_ROOT:-/Applications}"
 TARGET_APP="${SIDESCREEN_INSTALL_APP:-$INSTALL_ROOT/SideScreen.app}"
 LAUNCH=false
 
@@ -53,7 +53,19 @@ if [ "$SOURCE_APP" = "$TARGET_APP" ]; then
     exit 2
 fi
 
+LEGACY_USER_APP="$USER_HOME/Applications/SideScreen.app"
+if [ "$TARGET_APP" != "$LEGACY_USER_APP" ] && [ -d "$LEGACY_USER_APP" ]; then
+    echo "Note: a legacy user copy remains at $LEGACY_USER_APP"
+    echo "      Launching that copy can still hide the menu-bar icon on macOS 27."
+    echo "      Move it aside after verifying the replacement install."
+fi
+
 mkdir -p "$INSTALL_ROOT"
+if [ ! -w "$INSTALL_ROOT" ]; then
+    echo "Install root is not writable: $INSTALL_ROOT" >&2
+    echo "Use an administrator account, or set SIDESCREEN_INSTALL_ROOT intentionally." >&2
+    exit 1
+fi
 
 if [ -L "$TARGET_APP" ]; then
     echo "Refusing to replace symlink target: $TARGET_APP" >&2

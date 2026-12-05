@@ -108,10 +108,15 @@ A one-second USB keyframe-duration limit conflicts with 1-FPS deep idle: it can 
 
 - wireless: 5 s (existing behavior)
 - adaptive USB above 60 FPS: 5 s
-- legacy/non-adaptive USB at 30/60 FPS: 1 s (unchanged)
+- USB at 60 FPS: 3 s
+- other non-adaptive USB rates: 1 s
 - `SideScreen_exp_gop`: still overrides the periodic frame-count interval
 
 This is isolated in `EncoderGOPPolicy` with deterministic tests.
+
+## USB stability calibration
+
+At native 60 Hz USB capture, the ScreenCaptureKit minimum interval is 1/120 s so an early changed sample is not suppressed; the 60 Hz display still bounds actual frame production. The periodic safety keyframe for that wired 60 Hz mode is spread over 3 s (30 Hz keeps 1 s) because large periodic IDRs can momentarily exhaust tablet decoder input slots. Android USB input-buffer polling waits up to 120 ms only when the callback queue is empty, while wireless keeps its tighter latency bound. Explicit IDR recovery and the throttled retry that re-arms sync after an unsendable reference frame remain in force. No experimental override names or semantics are changed.
 
 ## Android display policy
 

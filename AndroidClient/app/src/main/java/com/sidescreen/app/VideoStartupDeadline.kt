@@ -1,34 +1,80 @@
 package com.sidescreen.app
 
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
 
-/** Bounds a new transport waiting for its first complete sync frame. */
-internal suspend fun <T> withVideoStartupDeadline(
+internal enum class VideoStartupSignal { SYNC_FRAME, HOST_IDLE, HOST_ACTIVE }
+
+private enum class VideoStartupState { AWAITING_SYNC, STREAMING, HOST_IDLE, EXPIRED, CLOSED }
+
+/** A host standby suspends the keyframe deadline; wake starts a fresh one. */
+internal suspend fun <T> withStandbyAwareVideoStartupDeadline(
     socket: Socket,
     timeoutMs: Long,
     onTimeout: () -> Unit,
-    read: suspend (markStarted: () -> Boolean) -> T,
+    read: suspend (onSignal: (VideoStartupSignal) -> Boolean) -> T,
 ): T = coroutineScope {
-    val awaitingStartup = AtomicBoolean(true)
-    val deadline = launch(start = CoroutineStart.UNDISPATCHED) {
-        delay(timeoutMs)
-        if (awaitingStartup.compareAndSet(true, false)) {
-            runCatching { socket.close() }
-            onTimeout()
+    val lock = Any()
+    var state = VideoStartupState.AWAITING_SYNC
+    var revision = 0L
+    var deadline: Job? = null
+
+    // The caller holds lock. The revision also fences a cancelled timer that
+    // has already returned from delay and is waiting to acquire the lock.
+    fun arm() {
+        val armedRevision = ++revision
+        deadline = launch(start = CoroutineStart.UNDISPATCHED) {
+            delay(timeoutMs)
+            val expired = synchronized(lock) {
+                if (state != VideoStartupState.AWAITING_SYNC || revision != armedRevision) {
+                    false
+                } else {
+                    state = VideoStartupState.EXPIRED
+                    true
+                }
+            }
+            if (expired) {
+                runCatching { socket.close() }
+                onTimeout()
+            }
         }
     }
+
+    synchronized(lock) { arm() }
     try {
-        read {
-            val started = awaitingStartup.compareAndSet(true, false)
-            if (started) deadline.cancel()
-            started
+        read { signal ->
+            synchronized(lock) {
+                if (state == VideoStartupState.EXPIRED || state == VideoStartupState.CLOSED) {
+                    return@synchronized false
+                }
+                when (signal) {
+                    VideoStartupSignal.SYNC_FRAME -> {
+                        if (state == VideoStartupState.HOST_IDLE) return@synchronized false
+                        state = VideoStartupState.STREAMING
+                        deadline?.cancel()
+                    }
+                    VideoStartupSignal.HOST_IDLE -> {
+                        state = VideoStartupState.HOST_IDLE
+                        deadline?.cancel()
+                    }
+                    VideoStartupSignal.HOST_ACTIVE -> {
+                        if (state == VideoStartupState.HOST_IDLE) {
+                            state = VideoStartupState.AWAITING_SYNC
+                            arm()
+                        }
+                    }
+                }
+                true
+            }
         }
     } finally {
-        deadline.cancel()
+        synchronized(lock) {
+            state = VideoStartupState.CLOSED
+            deadline?.cancel()
+        }
     }
 }
