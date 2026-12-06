@@ -17,6 +17,29 @@ object AuthHandshake {
     }
 
     /**
+     * Truncates a device display name to fit the wire limit (1..64 UTF-8 bytes)
+     * without splitting multi-byte characters.
+     */
+    fun sanitizeDeviceName(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "Android"
+        val out = StringBuilder()
+        var byteCount = 0
+        var i = 0
+        while (i < trimmed.length) {
+            val codePoint = trimmed.codePointAt(i)
+            val charCount = Character.charCount(codePoint)
+            val piece = trimmed.substring(i, i + charCount)
+            val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
+            if (byteCount + pieceBytes > 64) break
+            out.append(piece)
+            byteCount += pieceBytes
+            i += charCount
+        }
+        return if (out.isEmpty()) "Android" else out.toString()
+    }
+
+    /**
      * Build the wire format request:
      *   [magic 4][token 32][name_len 1][name N]
      */

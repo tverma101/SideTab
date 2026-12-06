@@ -153,7 +153,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
             "  vec3 mx = max(max(max(d, e), max(f, b)), h);\n" +
             "  vec3 mx2 = max(mx, max(max(a, c), max(g, i)));\n" +
             "  mx += mx2;\n" +
-            "  vec3 amp = clamp(min(mn, 2.0 - mx) / mx, 0.0, 1.0);\n" +
+            "  vec3 amp = clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0);\n" +
             "  amp = sqrt(amp);\n" +
             "  float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));\n" +
             "  float wG = amp.g * peak;\n" +
@@ -200,6 +200,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
     private val frameLock = Object()
     @Volatile private var frameAvailable = false
     @Volatile private var forceRender = false
+    private var hasDecodedFrame = false
     @Volatile private var renderThread: Thread? = null
 
     // Post program params (applied on the render thread via dirty flags)
@@ -218,6 +219,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
     private var gpuTimerSupported = false
     private var gpuQuery = 0
     private var gpuQueryPending = false
+    private val gpuQueryScratch = IntArray(1)
     private var lastGpuMs = Double.NaN
     private val cpuRing = LongArray(600)
     private var cpuRingIdx = 0
@@ -413,7 +415,15 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
     }
 
     fun setSharpness(s: Float) {
-        pendingSharpness = s.coerceIn(0f, 1f)
+        val clamped = s.coerceIn(0f, 1f)
+        // CAS reads uSharpness as a uniform at draw time; only SGSR1 bakes it
+        // into a compile-time #define and requires shader recompilation.
+        if (mode == Mode.CAS && (pendingMode == null || pendingMode == Mode.CAS)) {
+            sharpness = clamped
+            requestRender()
+            return
+        }
+        pendingSharpness = clamped
         programDirty = true
         requestRender()
     }
@@ -516,10 +526,11 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
                     backlog++
                 }
                 if (backlog > 0) {
+                    hasDecodedFrame = true
                     renderFrame(backlog - 1)
-                } else {
+                } else if (hasDecodedFrame) {
                     // forceRender with no new decoder frame: re-render the current texture
-                    // (mode / sharpness / threshold changed).
+                    // (mode / sharpness / threshold changed) only after a frame exists.
                     renderFrame(0)
                 }
             }
@@ -541,12 +552,10 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         // Fetch the previous frame's GPU time without stalling (query results are
         // typically ready by the next frame).
         if (gpuTimerSupported && gpuQueryPending) {
-            val avail = IntArray(1)
-            GLES30.glGetQueryObjectuiv(gpuQuery, GL_QUERY_RESULT_AVAILABLE_EXT, avail, 0)
-            if (avail[0] != 0) {
-                val result = IntArray(1)
-                GLES30.glGetQueryObjectuiv(gpuQuery, GL_QUERY_RESULT_EXT, result, 0)
-                lastGpuMs = Integer.toUnsignedLong(result[0]) / 1_000_000.0
+            GLES30.glGetQueryObjectuiv(gpuQuery, GL_QUERY_RESULT_AVAILABLE_EXT, gpuQueryScratch, 0)
+            if (gpuQueryScratch[0] != 0) {
+                GLES30.glGetQueryObjectuiv(gpuQuery, GL_QUERY_RESULT_EXT, gpuQueryScratch, 0)
+                lastGpuMs = Integer.toUnsignedLong(gpuQueryScratch[0]) / 1_000_000.0
                 gpuQueryPending = false
             }
         }
@@ -826,6 +835,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         gpuQueryPending = false
         frameAvailable = false
         forceRender = false
+        hasDecodedFrame = false
         DiagLog.log("SGSR", "teardown complete")
     }
 

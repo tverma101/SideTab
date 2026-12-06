@@ -1,5 +1,6 @@
 package com.sidescreen.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.Dialog
@@ -33,6 +34,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.constraintlayout.widget.ConstraintSet
@@ -49,8 +51,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
@@ -58,8 +58,6 @@ private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 //   --ez enabled true --es mode sgsr [--ef sharpness 0.8] [--ef edge_threshold 0.03]
 //   --ez enabled true --es mode cfl [--ef cfl_strength 0.15]
 private const val VSR_CMD_ACTION = "com.sidescreen.app.VSR_CMD"
-private const val LEGACY_E3_HOST = "10.77.0.1"
-private const val LEGACY_E3_PORT = 54326
 
 /**
  * Bounded wait for the Mac's codec selection on a device that cannot decode
@@ -72,6 +70,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wirelessController: WirelessTabController
     private val pairedHostStorage by lazy { PairedHostStorage(this) }
     private val cameraPerm by lazy { CameraPermissionManager(this) }
+    private val wifiLowLatencyLock by lazy { WifiLowLatencyLock(this) }
+    private val brightnessController by lazy {
+        BrightnessSessionController(
+            context = this,
+            windowProvider = { if (isFinishing || isDestroyed) null else window },
+            runOnMain = ::runOnUiThread,
+        )
+    }
+    private var activeWirelessMacName = "Mac"
+    private var settingsDialog: Dialog? = null
+
+    private val qrScanLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val url = result.data?.getStringExtra(QRScannerActivity.EXTRA_URL) ?: return@registerForActivityResult
+                wirelessController.onScanResult(url)
+            }
+        }
+
+    private val cameraPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            wirelessController.onCameraPermissionResult(granted)
+        }
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
     @Volatile private var videoDecoder: VideoDecoder? = null
@@ -356,8 +377,15 @@ class MainActivity : AppCompatActivity() {
                     ),
                 storage = pairedHostStorage,
                 cameraPerm = cameraPerm,
-                onConnectRequested = { host, port, token, deviceName, _, controlPort, alternateHosts ->
-                    connectWireless(host, port, token, deviceName, controlPort, alternateHosts)
+                onConnectRequested = { host, port, token, deviceName, macName, controlPort, alternateHosts ->
+                    connectWireless(host, port, token, deviceName, macName, controlPort, alternateHosts)
+                },
+                launchQrScanner = {
+                    qrScanLauncher.launch(Intent(this, QRScannerActivity::class.java))
+                },
+                requestCameraPermission = {
+                    cameraPerm.markRequested()
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
                 },
             )
         wirelessController.bind()
@@ -371,30 +399,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (prefs.connectionMode == ConnectionMode.WIRELESS) {
             wirelessController.show()
-        }
-    }
-
-    override fun onActivityResult(
-        requestCode: Int,
-        resultCode: Int,
-        data: android.content.Intent?,
-    ) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == WirelessTabController.REQ_SCAN && resultCode == RESULT_OK) {
-            val url = data?.getStringExtra(QRScannerActivity.EXTRA_URL) ?: return
-            wirelessController.onScanResult(url)
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == WirelessTabController.REQ_CAMERA) {
-            val granted = grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED
-            wirelessController.onCameraPermissionResult(granted)
         }
     }
 
@@ -453,6 +457,7 @@ class MainActivity : AppCompatActivity() {
             // A screen-off broadcast does not always stop a fullscreen
             // activity. Stop latency pings now and arm the same bounded idle
             // teardown so the decoder cannot run indefinitely in the dark.
+            brightnessController.restore()
             streamClient?.setLivenessPaused(true)
             stopPingTimer()
             if (autoDisconnectJob?.isActive != true) scheduleAutoDisconnect("screen-off")
@@ -460,6 +465,11 @@ class MainActivity : AppCompatActivity() {
             cancelAutoDisconnect()
             streamClient?.setLivenessPaused(false)
             startPingTimer()
+            // If the host woke from standby while the tablet screen was off,
+            // decoder creation was deferred until the screen became interactive.
+            if (!hostVideoIdle && videoDecoder == null) {
+                initializeDecoderForCurrentSurface()
+            }
         }
         // Plugging in or unplugging changes the idle budget of a countdown
         // already running; the idle start time is kept.
@@ -542,6 +552,10 @@ class MainActivity : AppCompatActivity() {
             currentTextureSurface?.takeIf { it.isValid },
         ).forEach { applyFrameRateRequest(it, decision) }
 
+        if (wifiLowLatencyLock.set(decision.wifiLowLatency)) {
+            mainDiag("Wi-Fi low-latency lock: ${if (decision.wifiLowLatency) "acquired" else "released"}")
+        }
+
         val signature =
             "${decision.reason}:${decision.requestedRefreshRateHz}:powered=$externallyPowered," +
                 "saver=$powerSaveMode,foreground=$activityInForeground"
@@ -581,7 +595,16 @@ class MainActivity : AppCompatActivity() {
         try {
             when {
                 rate == 0f ->
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) surface.clearFrameRate()
+                    when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> surface.clearFrameRate()
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                            surface.setFrameRate(
+                                0f,
+                                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                            )
+                        else -> surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                    }
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
                     surface.setFrameRate(
                         rate,
@@ -670,7 +693,7 @@ class MainActivity : AppCompatActivity() {
                 override fun surfaceDestroyed(holder: SurfaceHolder) {
                     mainDiag("surfaceDestroyed")
                     log("Surface destroyed")
-                    if (!decoderUsingTextureView) {
+                    if (!decoderUsingTextureView || inFlightPipelineKey?.surface === holder.surface) {
                         releaseVideoPipeline()
                     }
                     currentSurfaceHolder = null
@@ -702,7 +725,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                     mainDiag("textureDestroyed")
-                    if (decoderUsingTextureView) {
+                    if (decoderUsingTextureView || inFlightPipelineKey?.surface === currentTextureSurface) {
                         releaseVideoPipeline()
                     }
                     currentTextureSurface?.release()
@@ -746,10 +769,6 @@ class MainActivity : AppCompatActivity() {
                 UsbConnectionTarget.ParseResult.InvalidHost -> showError(getString(R.string.usb_host_invalid))
                 UsbConnectionTarget.ParseResult.InvalidPort -> showError(getString(R.string.usb_port_invalid))
             }
-        }
-
-        binding.disconnectButton.setOnClickListener {
-            disconnect()
         }
 
         // Advanced settings toggle
@@ -819,8 +838,8 @@ class MainActivity : AppCompatActivity() {
 
                         // Get screen bounds
                         val parent = view.parent as View
-                        val maxX = parent.width - view.width.toFloat()
-                        val maxY = parent.height - view.height.toFloat()
+                        val maxX = (parent.width - view.width.toFloat()).coerceAtLeast(0f)
+                        val maxY = (parent.height - view.height.toFloat()).coerceAtLeast(0f)
 
                         // Constrain to screen bounds
                         newX = newX.coerceIn(0f, maxX)
@@ -896,7 +915,12 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("InflateParams", "SetTextI18n")
     private fun showSettingsDialog() {
+        settingsDialog?.dismiss()
         val dialog = Dialog(this)
+        settingsDialog = dialog
+        dialog.setOnDismissListener {
+            if (settingsDialog === dialog) settingsDialog = null
+        }
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setContentView(R.layout.dialog_settings)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -1361,7 +1385,7 @@ class MainActivity : AppCompatActivity() {
     private fun codecNegotiationGraceMs(): Long {
         val configuredAt = displayConfigReceivedAtMs
         if (configuredAt <= 0L) return 0L
-        return (configuredAt + CODEC_NEGOTIATION_GRACE_MS) - System.currentTimeMillis()
+        return (configuredAt + CODEC_NEGOTIATION_GRACE_MS) - SystemClock.elapsedRealtime()
     }
 
     private fun awaitCodecNegotiation() {
@@ -1405,8 +1429,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 dec.mime != expectedMime -> {
                     mainDiag("Stream codec is $expectedMime but decoder is ${dec.mime} — recreating")
-                    dec.release()
-                    videoDecoder = null
+                    releaseVideoPipeline()
                     initializeDecoderForCurrentSurface()
                 }
             }
@@ -1762,6 +1785,7 @@ class MainActivity : AppCompatActivity() {
                 renderer.onUnavailable = { reason ->
                     mainDiag("CfL unavailable ($reason) — disabling, direct path")
                     runOnUiThread {
+                        if (cflRenderer !== renderer) return@runOnUiThread
                         prefs.vsrEnabled = false
                         binding.streamStatusBarBinding.vsrText.text = getString(R.string.vsr_cfl_fallback)
                         restartVideoPath()
@@ -2013,6 +2037,7 @@ class MainActivity : AppCompatActivity() {
         hostVideoIdle = idle
         binding.hostStandbyMessage.visibility = if (idle) View.VISIBLE else View.GONE
         if (idle) {
+            brightnessController.restore()
             applyPowerPolicy()
             binding.surfaceView.visibility = View.INVISIBLE
             binding.textureView.visibility = View.GONE
@@ -2039,12 +2064,13 @@ class MainActivity : AppCompatActivity() {
     private fun clearDroppedStreamUi() {
         isConnected = false
         hostVideoIdle = false
+        brightnessController.restore()
         binding.hostStandbyMessage.visibility = View.GONE
         macServerKnownAvailable = false
         updateStatus("Disconnected")
         binding.connectButton.isEnabled = true
-        binding.disconnectButton.isEnabled = false
-        binding.statusIndicator.setBackgroundResource(android.R.color.holo_red_light)
+        binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_red)
+        binding.streamStatusBarBinding.linkStateText.text = getString(R.string.ui_dash_placeholder)
         stopPingTimer()
         cancelAutoDisconnect()
         binding.surfaceView.visibility = View.INVISIBLE
@@ -2094,12 +2120,14 @@ class MainActivity : AppCompatActivity() {
             if (isCurrentConnection(client, generation)) applyBacklight(v)
         }
 
-        client.onWirelessRetrying = {
+        client.onWirelessRetrying = { attempt, maxAttempts ->
             runOnUiThread {
                 if (!isCurrentConnection(client, generation)) return@runOnUiThread
                 clearDroppedStreamUi()
+                binding.streamStatusBarBinding.linkStateText.text =
+                    getString(R.string.link_state_retry, attempt, maxAttempts)
                 // Only the video transport ended. The same client still owns the direct retry.
-                wirelessController.onStreamRetrying()
+                wirelessController.onStreamRetrying(attempt, maxAttempts)
             }
         }
 
@@ -2115,14 +2143,15 @@ class MainActivity : AppCompatActivity() {
                     macServerKnownAvailable = true
                     updateStatus("Connected - Streaming active")
                     binding.connectButton.isEnabled = false
-                    binding.disconnectButton.isEnabled = true
-                    binding.statusIndicator.setBackgroundResource(android.R.color.holo_green_light)
+                    binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_green)
+                    binding.streamStatusBarBinding.linkStateText.text = getString(R.string.link_state_live)
                     // TCP acceptance alone does not prove video works. Keep
                     // outage budgets until this session renders real output.
                     usbReconnectJob?.cancel()
                     usbReconnectJob = null
                     val isForeground =
-                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+                            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
                     client.setLivenessPaused(!isForeground)
                     applyPowerPolicy()
                     // A reconnect that lands while backgrounded is still an
@@ -2141,10 +2170,9 @@ class MainActivity : AppCompatActivity() {
                     restoreSettingsButtonPosition()
                     updateOverlayVisibility(prefs.showStatsOverlay)
                     if (client.isWirelessSession) {
-                        val entry = pairedHostStorage.load()
                         wirelessController.onConnectSuccess(
-                            entry?.macName ?: "Mac",
-                            client.connectedHost ?: entry?.host ?: host,
+                            activeWirelessMacName,
+                            client.connectedHost ?: host,
                         )
                     }
                 } else {
@@ -2191,7 +2219,7 @@ class MainActivity : AppCompatActivity() {
                 displayRotation = rotation
                 displayFlipHorizontal = flipHorizontal
                 displayFlipVertical = flipVertical
-                displayConfigReceivedAtMs = System.currentTimeMillis()
+                displayConfigReceivedAtMs = SystemClock.elapsedRealtime()
                 binding.streamStatusBarBinding.resolutionText.text = getString(R.string.stream_resolution, width, height)
                 applyPowerPolicy()
                 applyRotation(rotation, flipHorizontal, flipVertical)
@@ -2354,6 +2382,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 log("Resuming USB session to ${session.host}:${session.port}...")
                 client.connect()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Recovery is owned by the onConnectionStatus(false) callback
                 // above, which StreamClient emits from its `finally` even for a
@@ -2370,9 +2400,11 @@ class MainActivity : AppCompatActivity() {
         port: Int,
         token: ByteArray,
         deviceName: String,
+        macName: String = "Mac",
         controlPort: Int? = null,
         alternateHosts: List<String> = emptyList(),
     ) {
+        activeWirelessMacName = macName
         videoRecoveryPolicy.reset()
         videoFailureNotified = false
         val generation = activeConnectionGeneration + 1
@@ -2450,12 +2482,8 @@ class MainActivity : AppCompatActivity() {
         displayFlipVertical = false
         displayConfigReceivedAtMs = 0L
 
-        // E3 carries bulk video through 10.77.0.1:54326. Keep tiny
-        // latency/control packets on their dedicated adb-reverse port
-        // so they cannot sit behind raw video frames in the E3 pipe.
-        val usesE3VideoPath = host == LEGACY_E3_HOST && port == LEGACY_E3_PORT
-        val controlHost = if (usesE3VideoPath) "127.0.0.1" else host
-        val controlPort = if (usesE3VideoPath) 54322 else port + 1
+        val controlHost = host
+        val controlPort = port + 1
         val client =
             StreamClient(
                 host,
@@ -2475,6 +2503,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 log("Connecting to $host:$port...")
                 client.connect()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (activeConnectionGeneration != generation) return@launch
                 // The Mac app owns adb reverse and repairs the bridge on its
@@ -2536,6 +2566,7 @@ class MainActivity : AppCompatActivity() {
         releaseVideoPipeline()
         isConnected = false
         hostVideoIdle = false
+        brightnessController.restore()
         if (::binding.isInitialized) binding.hostStandbyMessage.visibility = View.GONE
         cancelAutoDisconnect()
         applyPowerPolicy()
@@ -2562,8 +2593,8 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             updateStatus("Disconnected")
             binding.connectButton.isEnabled = true
-            binding.disconnectButton.isEnabled = false
             binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_neutral)
+            binding.streamStatusBarBinding.linkStateText.text = getString(R.string.ui_dash_placeholder)
             disableFullscreenMode()
             resetOrientationToSensor()
             binding.settingsPanel.visibility = View.VISIBLE
@@ -2629,6 +2660,14 @@ class MainActivity : AppCompatActivity() {
                 stylusOwnsGesture = activeStylusPointerId != MotionEvent.INVALID_POINTER_ID,
             )
         ) {
+            // If an active finger drag is cancelled or interrupted while a
+            // filtered stylus pointer is present, still release the host mouse
+            // button so it never sticks in TOUCH_ONLY mode.
+            if (regularTouchActive && (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_UP)) {
+                streamClient?.sendTouch(lastSentTouchX, lastSentTouchY, TOUCH_ACTION_UP, 1)
+                regularTouchActive = false
+                inputPredictor.reset()
+            }
             // Consume rather than ignore: the surface listener already returns
             // true for every event, and consuming keeps a filtered gesture from
             // leaking into system edge gestures.
@@ -2665,7 +2704,16 @@ class MainActivity : AppCompatActivity() {
                 action == MotionEvent.ACTION_CANCEL -> {
                     if (activeIndex >= 0) {
                         sendStylusSample(view, event, activeIndex, StylusProtocol.ACTION_UP)
+                    } else {
+                        emitFallbackStylusUp()
                     }
+                    activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+                }
+
+                activeIndex < 0 && action == MotionEvent.ACTION_UP -> {
+                    // Framework dropped the stylus pointer before ACTION_UP: release
+                    // the stroke cleanly so touch/stylus input does not wedge.
+                    emitFallbackStylusUp()
                     activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
                 }
 
@@ -2878,9 +2926,29 @@ class MainActivity : AppCompatActivity() {
     ) {
         if (!PointerCoordinates.isUsable(view.width, view.height)) return
         if (pointerIndex !in 0 until event.pointerCount) return
-        val x = PointerCoordinates.normalize(event.getX(pointerIndex), view.width)
-        val y = PointerCoordinates.normalize(event.getY(pointerIndex), view.height)
+        val x = PointerCoordinates.normalize(event.getX(pointerIndex), view.width, displayFlipHorizontal)
+        val y = PointerCoordinates.normalize(event.getY(pointerIndex), view.height, displayFlipVertical)
         sendTouchToHost(x, y, action, 1)
+    }
+
+    private fun emitFallbackStylusUp() {
+        val client = streamClient ?: return
+        if (client.stylusSupported) {
+            client.sendStylus(
+                StylusInputEvent(
+                    x = lastSentStylusX,
+                    y = lastSentStylusY,
+                    action = StylusProtocol.ACTION_UP,
+                    toolType = MotionEvent.TOOL_TYPE_STYLUS,
+                    pressure = 0f,
+                    tilt = 0f,
+                    orientation = 0f,
+                    buttonState = 0,
+                ),
+            )
+        } else {
+            client.sendTouch(lastSentStylusX, lastSentStylusY, TOUCH_ACTION_UP, 1)
+        }
     }
 
     private fun sendStylusSample(
@@ -2988,25 +3056,20 @@ class MainActivity : AppCompatActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     }
 
-    // Local diagnostic text is intentionally not translated.
-    @SuppressLint("SetTextI18n")
     private fun log(message: String) {
-        runOnUiThread {
-            val current = binding.logText.text.toString()
-            val lines = current.split("\n").takeLast(5)
-            binding.logText.text = (lines + message).joinToString("\n")
-        }
+        mainDiag(message)
     }
 
     override fun onStart() {
         super.onStart()
         activityInForeground = true
         applyPowerPolicy()
+        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
         mainDiag(
-            "onStart connected=$isConnected display=${displayWidth}x$displayHeight " +
+            "onStart connected=$isConnected interactive=$interactive display=${displayWidth}x$displayHeight " +
                 "client=${streamClient != null}",
         )
-        if ((getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
+        if (interactive) {
             // Back in the foreground with the screen on — cancel any pending
             // background/screen-off auto-disconnect.
             cancelAutoDisconnect()
@@ -3015,25 +3078,31 @@ class MainActivity : AppCompatActivity() {
             scheduleAutoDisconnect("screen-off")
         }
         if (isConnected) {
-            // Samsung firmware can defer background socket delivery. Do not
-            // queue pings while stopped; resume fresh RTT samples only after
-            // the activity and decoder surface are visible again.
-            streamClient?.setLivenessPaused(false)
-            startPingTimer()
-            // Some Android builds recreate the SurfaceView without delivering a
-            // second display-config packet. Rebind the decoder to the new
-            // surface using the last negotiated stream dimensions.
-            binding.surfaceView.post {
-                if (isConnected) initializeDecoderForCurrentSurface()
+            if (interactive) {
+                // Samsung firmware can defer background socket delivery. Do not
+                // queue pings while stopped or while the screen is off; resume
+                // fresh RTT samples only once visible and interactive.
+                streamClient?.setLivenessPaused(false)
+                startPingTimer()
+                // Some Android builds recreate the SurfaceView without delivering a
+                // second display-config packet. Rebind the decoder to the new
+                // surface using the last negotiated stream dimensions.
+                binding.surfaceView.post {
+                    if (isConnected && activityInForeground) initializeDecoderForCurrentSurface()
+                }
             }
+        } else if (prefs.connectionMode == ConnectionMode.USB) {
+            startChecklistUpdates()
         }
     }
 
     override fun onStop() {
         super.onStop()
         // Android may turn the screen off after this Activity leaves the
-        // foreground, so the screen-on and frame-rate requests go now.
+        // foreground, so the screen-on, brightness, and frame-rate requests go now.
         activityInForeground = false
+        brightnessController.restore()
+        stopChecklistUpdates()
         applyPowerPolicy()
         mainDiag(
             "onStop connected=$isConnected display=${displayWidth}x$displayHeight " +
@@ -3058,11 +3127,12 @@ class MainActivity : AppCompatActivity() {
     /**
      * Arm (or re-arm) the idle teardown. The idle start time survives a
      * re-arm, so a power change mid-countdown moves the deadline rather than
-     * restarting the clock.
+     * restarting the clock. Uses monotonic [SystemClock.elapsedRealtime] so
+     * NTP or timezone adjustments cannot shorten or extend the window.
      */
     private fun scheduleAutoDisconnect(reason: String) {
         if (!isConnected) return
-        if (backgroundedAtMs == 0L) backgroundedAtMs = System.currentTimeMillis()
+        if (backgroundedAtMs == 0L) backgroundedAtMs = SystemClock.elapsedRealtime()
         val idleSinceMs = backgroundedAtMs
         autoDisconnectReason = reason
         val secs =
@@ -3078,7 +3148,7 @@ class MainActivity : AppCompatActivity() {
         autoDisconnectJob?.cancel()
         autoDisconnectJob =
             lifecycleScope.launch {
-                delay((idleSinceMs + secs * 1000L - System.currentTimeMillis()).coerceAtLeast(0L))
+                delay((idleSinceMs + secs * 1000L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                 val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
                 if (isConnected && backgroundedAtMs == idleSinceMs && (!activityInForeground || !interactive)) {
                     DiagLog.log(
@@ -3097,6 +3167,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        revealHandler.removeCallbacks(hideSettingsButtonRunnable)
+        settingsDialog?.dismiss()
+        settingsDialog = null
+        brightnessController.restore()
+        wifiLowLatencyLock.set(false)
         powerStateReceiver?.let {
             try {
                 unregisterReceiver(it)
@@ -3154,7 +3229,7 @@ class MainActivity : AppCompatActivity() {
 
         // Check Developer Mode (if we can run this app with USB debugging, dev mode is enabled)
         val isDeveloperModeEnabled =
-            Settings.Secure.getInt(
+            Settings.Global.getInt(
                 contentResolver,
                 Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
                 0,
@@ -3163,7 +3238,7 @@ class MainActivity : AppCompatActivity() {
 
         // Check USB Debugging (ADB enabled)
         val isAdbEnabled =
-            Settings.Secure.getInt(
+            Settings.Global.getInt(
                 contentResolver,
                 Settings.Global.ADB_ENABLED,
                 0,
@@ -3253,25 +3328,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Apply a host-issued brightness (0..255) to the REAL panel backlight.
-     * Settings.System.SCREEN_BRIGHTNESS requires WRITE_SETTINGS (appop,
-     * granted via: adb shell appops set com.sidescreen.app WRITE_SETTINGS allow).
-     * We force manual mode once per apply so the panel honors the value
-     * (auto-brightness would otherwise override it). Runs on the control
-     * thread — the writes are quick binder calls; no UI hop needed.
+     * Apply a host-issued brightness (0..255) to the panel backlight (capturing
+     * and restoring pre-session system settings) or window-local brightness
+     * when WRITE_SETTINGS is not granted. Ignored while backgrounded, in host
+     * standby, or screen-off.
      */
     private fun applyBacklight(value: Int) {
-        val v = value.coerceIn(0, 255)
-        try {
-            Settings.System.putInt(
-                contentResolver,
-                Settings.System.SCREEN_BRIGHTNESS_MODE,
-                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
-            )
-            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, v)
-            DiagLog.log("BRT", "backlight applied value=$v")
-        } catch (e: Exception) {
-            DiagLog.log("BRT", "backlight failed: ${e.message}")
-        }
+        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        val canApply = isConnected && activityInForeground && interactive && !hostVideoIdle
+        brightnessController.applyHostBrightness(value, canApply = canApply)
     }
 }

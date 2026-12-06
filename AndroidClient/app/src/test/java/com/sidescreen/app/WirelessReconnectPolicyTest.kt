@@ -151,6 +151,26 @@ class WirelessReconnectPolicyTest {
     }
 
     @Test
+    fun wirelessQuietVideoGapMatchesThirtySecondHostGop() {
+        val previous = 10_000_000_000L
+        assertEquals(35_000_000_000L, StreamClient.WIRELESS_KEYFRAME_STALE_INTERVAL_NS)
+        assertFalse(
+            StreamClient.isLongVideoGap(
+                previous,
+                previous + StreamClient.WIRELESS_KEYFRAME_STALE_INTERVAL_NS,
+                StreamClient.WIRELESS_KEYFRAME_STALE_INTERVAL_NS,
+            ),
+        )
+        assertTrue(
+            StreamClient.isLongVideoGap(
+                previous,
+                previous + StreamClient.WIRELESS_KEYFRAME_STALE_INTERVAL_NS + 1L,
+                StreamClient.WIRELESS_KEYFRAME_STALE_INTERVAL_NS,
+            ),
+        )
+    }
+
+    @Test
     fun missingOrReversedVideoTimestampIsNeverQuietGap() {
         assertFalse(StreamClient.isLongVideoGap(0L, 7_000_000_000L))
         assertFalse(StreamClient.isLongVideoGap(7_000_000_000L, 4_000_000_000L))

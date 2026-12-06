@@ -23,9 +23,9 @@ class InputPredictor {
     fun addSample(
         x: Float,
         y: Float,
+        timestampNs: Long = SystemClock.elapsedRealtimeNanos(),
     ) {
-        val timestamp = SystemClock.elapsedRealtimeNanos()
-        history.addLast(TouchSample(x, y, timestamp))
+        history.addLast(TouchSample(x, y, timestampNs))
 
         // Keep only last 5 samples for velocity calculation
         if (history.size > 5) {
@@ -62,15 +62,24 @@ class InputPredictor {
             return Pair(curr.x, curr.y)
         }
 
-        // Velocity in units per millisecond
+        // Velocity in normalized screen units per millisecond
         val vx = (curr.x - prev.x) / dt
         val vy = (curr.y - prev.y) / dt
 
-        // Extrapolate forward by latency amount
-        val predictedX = curr.x + (vx * latencyMs)
-        val predictedY = curr.y + (vy * latencyMs)
+        // Bound extrapolation delta and clamp to normalized display bounds [0, 1]
+        // so fast flicks near an edge never send out-of-range coordinates or NaN.
+        val clampedLatency = latencyMs.coerceIn(0f, MAX_LATENCY_MS)
+        val dx = (vx * clampedLatency).coerceIn(-MAX_EXTRAPOLATION_DELTA, MAX_EXTRAPOLATION_DELTA)
+        val dy = (vy * clampedLatency).coerceIn(-MAX_EXTRAPOLATION_DELTA, MAX_EXTRAPOLATION_DELTA)
+        val predictedX = (curr.x + dx).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: curr.x.coerceIn(0f, 1f)
+        val predictedY = (curr.y + dy).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: curr.y.coerceIn(0f, 1f)
 
         return Pair(predictedX, predictedY)
+    }
+
+    companion object {
+        private const val MAX_LATENCY_MS = 30f
+        private const val MAX_EXTRAPOLATION_DELTA = 0.15f
     }
 
     /**

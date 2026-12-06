@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 
 /**
@@ -42,9 +43,11 @@ class ControlChannel(
     @Volatile
     private var host: String = initialHost
 
+    @Volatile
     var onLatencyMeasured: ((Double) -> Unit)? = null
 
     /** Server→client brightness command: 0..255, apply to the REAL panel. */
+    @Volatile
     var onBrightnessCommand: ((Int) -> Unit)? = null
 
     private var socket: Socket? = null
@@ -75,11 +78,13 @@ class ControlChannel(
         val generation: Long,
     )
 
-    @Volatile
-    private var outstandingPing: ControlPingProbe? = null
+    private val outstandingPing = AtomicReference<ControlPingProbe?>(null)
 
     @Volatile
     private var pingsPaused = false
+
+    @Volatile
+    private var receivedPongOnCurrentConnection = false
 
     /** Offset between the host's uptime clock and this device's monotonic clock. */
     private val clockOffsetEstimator = ClockOffsetEstimator()
@@ -186,6 +191,7 @@ class ControlChannel(
             synchronized(connectLock) {
                 if (running) return
                 running = true
+                controlWriteWatchdog.reopen()
                 loopGeneration += 1L
                 val generation = loopGeneration
                 Thread({ connectionLoop(generation) }, "ControlConnection")
@@ -200,11 +206,29 @@ class ControlChannel(
 
     private fun connectionLoop(loopToken: Long) {
         var retryDelayMs = INITIAL_RETRY_MS
+        var lastConnectedAtNs = 0L
         try {
             while (isLoopActive(loopToken)) {
                 if (!tcpActive) {
+                    if (lastConnectedAtNs != 0L) {
+                        val livedNs = System.nanoTime() - lastConnectedAtNs
+                        val wasStable = receivedPongOnCurrentConnection || livedNs >= MIN_STABLE_CONNECTION_NS
+                        lastConnectedAtNs = 0L
+                        if (wasStable) {
+                            retryDelayMs = INITIAL_RETRY_MS
+                        } else {
+                            // Server closed immediately after TCP accept; apply backoff
+                            // so we do not spin at 100% CPU reconnecting in a tight loop.
+                            if (!sleepInterruptibly(retryDelayMs)) {
+                                retryDelayMs = INITIAL_RETRY_MS
+                            } else {
+                                retryDelayMs = (retryDelayMs * 2).coerceAtMost(MAX_RETRY_MS)
+                            }
+                            continue
+                        }
+                    }
                     if (tryTcp(loopToken)) {
-                        retryDelayMs = INITIAL_RETRY_MS
+                        lastConnectedAtNs = System.nanoTime()
                         continue
                     }
                     if (!isLoopActive(loopToken)) break
@@ -223,7 +247,7 @@ class ControlChannel(
                 // safety poll is only a backstop for a ping whose caller disappears
                 // before the next tick; 4 wakeups/sec bought no useful latency.
                 synchronized(sendLock) {
-                    val probe = outstandingPing
+                    val probe = outstandingPing.get()
                     if (probe != null &&
                         LivenessProbePolicy.isExpired(
                             sentAtNs = probe.armedAtNs,
@@ -237,7 +261,7 @@ class ControlChannel(
                             DiagLog.log("CC", "Control pong timeout — reconnecting")
                             markTcpInactive(active.socket)
                         } else if (active == null || active.generation != probe.connectionGeneration) {
-                            outstandingPing = null
+                            outstandingPing.compareAndSet(probe, null)
                         }
                     }
                 }
@@ -354,7 +378,8 @@ class ControlChannel(
                             this.socket = candidate
                             output = controlOutput
                             tcpActive = true
-                            outstandingPing = null
+                            receivedPongOnCurrentConnection = false
+                            outstandingPing.set(null)
                             connectionGeneration
                         }
                     }
@@ -386,7 +411,7 @@ class ControlChannel(
                         this.socket = null
                         output = null
                         tcpActive = false
-                        outstandingPing = null
+                        outstandingPing.set(null)
                     }
                 }
                 try {
@@ -439,9 +464,10 @@ class ControlChannel(
                         input.readFully(pongBuffer)
                         val clientTs = readLongLE(pongBuffer, 0)
                         val hostSendTs = readLongLE(pongBuffer, 8)
-                        val probe = outstandingPing
+                        receivedPongOnCurrentConnection = true
+                        val probe = outstandingPing.get()
                         if (probe?.isAnsweredBy(generation, clientTs) == true) {
-                            outstandingPing = null
+                            outstandingPing.compareAndSet(probe, null)
                         }
                         val rtt = (arrival - clientTs) / 1_000_000.0
                         val processedAt = System.nanoTime()
@@ -641,7 +667,7 @@ class ControlChannel(
             // Never stack RTT probes. On a congested control socket an older
             // ping is the liveness measurement that matters; adding more only
             // consumes airtime/queue space and makes diagnosis noisier.
-            val existing = outstandingPing
+            val existing = outstandingPing.get()
             if (existing?.connectionGeneration == transport.generation) {
                 if (now - existing.armedAtNs <= PONG_TIMEOUT_NS) {
                     return true
@@ -651,25 +677,28 @@ class ControlChannel(
                 return false
             }
 
+            // Publish the pending probe BEFORE writing so a sub-millisecond USB
+            // pong arriving before writeControlLocked returns still matches and
+            // clears it. Refresh armedAtNs via CAS only if the pong has not
+            // already answered it, preserving the post-drain timeout clock.
+            val pendingProbe =
+                ControlPingProbe(
+                    connectionGeneration = transport.generation,
+                    wireTimestampNs = now,
+                    armedAtNs = now,
+                )
+            outstandingPing.set(pendingProbe)
             return try {
                 pingPacketScratch[0] = MESSAGE_PING.toByte()
                 putLongLE(pingPacketScratch, 1, now)
-                // Arm the deadline only once the ping is actually out. The
-                // packet carries the pre-write timestamp so the RTT we get
-                // back includes our own drain time, but the expiry clock must
-                // start when the bytes left us — otherwise a write that blocks
-                // on a full send buffer is mistaken for a lost pong the moment
-                // it completes.
                 writeControlLocked(transport, pingPacketScratch, 0, pingPacketScratch.size)
-                outstandingPing =
-                    ControlPingProbe(
-                        connectionGeneration = transport.generation,
-                        wireTimestampNs = now,
-                        armedAtNs = System.nanoTime(),
-                    )
+                outstandingPing.compareAndSet(
+                    pendingProbe,
+                    pendingProbe.copy(armedAtNs = System.nanoTime()),
+                )
                 true
             } catch (e: Exception) {
-                outstandingPing = null
+                outstandingPing.compareAndSet(pendingProbe, null)
                 DiagLog.log("CC", "Control ping write failed: ${e.javaClass.simpleName}: ${e.message}")
                 markTcpInactive(transport.socket)
                 false
@@ -681,7 +710,7 @@ class ControlChannel(
     fun setPingsPaused(paused: Boolean) {
         synchronized(sendLock) {
             pingsPaused = paused
-            if (paused) outstandingPing = null
+            if (paused) outstandingPing.set(null)
         }
     }
 
@@ -773,7 +802,7 @@ class ControlChannel(
                 tcpActive = false
                 output = null
                 socket = null
-                outstandingPing = null
+                outstandingPing.set(null)
                 try {
                     expectedSocket.close()
                 } catch (_: Exception) {
@@ -797,7 +826,7 @@ class ControlChannel(
                 connectionGeneration += 1
                 tcpActive = false
                 output = null
-                outstandingPing = null
+                outstandingPing.set(null)
                 val activeSocket = socket
                 socket = null
                 val pending = pendingSocket
@@ -869,6 +898,7 @@ class ControlChannel(
         const val INITIAL_RETRY_MS = 250L
         const val MAX_RETRY_MS = 5_000L
         const val HEALTH_POLL_MS = 1_000L
+        const val MIN_STABLE_CONNECTION_NS = 2_000_000_000L
         /**
          * Budget for a control-channel pong.
          *

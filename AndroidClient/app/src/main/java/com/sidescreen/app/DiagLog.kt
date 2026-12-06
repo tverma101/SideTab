@@ -35,15 +35,16 @@ object DiagLog {
             }
         }
 
-    /** Initialize with app context. Call once from Application.onCreate() or MainActivity. */
+    /** Initialize with app context. File diagnostics are enabled in debug builds only. */
     fun init(context: Context) {
-        logFile = File(context.filesDir, LOG_FILE)
+        logFile = if (BuildConfig.DEBUG) File(context.filesDir, LOG_FILE) else null
     }
 
     fun log(
         tag: String,
         msg: String,
     ) {
+        if (!BuildConfig.DEBUG) return
         Log.d(tag, msg)
         if (logFile == null) return
 

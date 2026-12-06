@@ -1,11 +1,11 @@
 package com.sidescreen.app
 
-import android.content.Intent
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -36,6 +36,8 @@ class WirelessTabController(
         controlPort: Int?,
         alternateHosts: List<String>,
     ) -> Unit,
+    private val launchQrScanner: () -> Unit,
+    private val requestCameraPermission: () -> Unit,
 ) {
     data class Views(
         val connecting: View,
@@ -75,11 +77,19 @@ class WirelessTabController(
     private var lastAttemptedEntry: PairedHostStorage.Entry? = null
     private var pendingPairingSave: Job? = null
 
+    private fun cachedEntry(): PairedHostStorage.Entry? {
+        lastAttemptedEntry?.let { return it }
+        val loaded = storage.load() ?: return null
+        val copied = copyEntry(loaded)
+        lastAttemptedEntry = copied
+        return copied
+    }
+
     fun bind() {
         views.scanButton.setOnClickListener { triggerScan() }
         views.rescanButton.setOnClickListener { triggerScan() }
         views.openSettingsButton.setOnClickListener { cameraPerm.openAppSettings() }
-views.forgetButton.setOnClickListener { forgetPairing() }
+        views.forgetButton.setOnClickListener { forgetPairing() }
         views.idleForgetButton.setOnClickListener { forgetPairing() }
         views.reconnectButton.setOnClickListener { startManualReconnect() }
         views.repairReconnectButton.setOnClickListener { startManualReconnect() }
@@ -89,13 +99,12 @@ views.forgetButton.setOnClickListener { forgetPairing() }
         discoveryRecoveryInFlight = false
         discovery.cancel()
         val entry =
-            storage.load() ?: lastAttemptedEntry ?: run {
+            cachedEntry() ?: run {
                 transition(State.FIRST_TIME)
                 return
             }
-        lastAttemptedEntry = copyEntry(entry)
         discoveryRecoveryArmed = true
-        showConnecting("Reconnecting to ${entry.macName}", "${entry.host}:${entry.port}")
+        showConnecting("Reconnecting to ${entry.macName}", EndpointFormat.of(entry.host, entry.port))
         attemptReconnect(entry)
     }
 
@@ -110,11 +119,14 @@ views.forgetButton.setOnClickListener { forgetPairing() }
         transition(State.FIRST_TIME)
     }
 
-    fun onStreamRetrying() {
-        val macName = (lastAttemptedEntry ?: storage.load())?.macName ?: "Mac"
+    fun onStreamRetrying(
+        attempt: Int = 1,
+        maxAttempts: Int = StreamClient.MAX_WIRELESS_RECONNECT_ATTEMPTS,
+    ) {
+        val macName = cachedEntry()?.macName ?: "Mac"
         showConnecting(
             activity.getString(R.string.wireless_reconnecting_mac, macName),
-            activity.getString(R.string.wireless_checking_network),
+            activity.getString(R.string.wireless_retrying_attempt, attempt, maxAttempts),
         )
     }
 
@@ -128,20 +140,17 @@ views.forgetButton.setOnClickListener { forgetPairing() }
      * reports this terminal drop without also throwing a second error.
      */
     fun onStreamDisconnected() {
+        val entry = cachedEntry()
         android.util.Log.i(
             "WirelessTabController",
-            "onStreamDisconnected called, current state=$state, storage entry exists=${storage.load() != null}",
+            "onStreamDisconnected called, current state=$state, paired=${entry != null}",
         )
-        val entry =
-            storage.load() ?: lastAttemptedEntry ?: run {
-                transition(State.FIRST_TIME)
-                return
-            }
-
-        if (tryDiscoveryRecovery(entry)) {
-            return
+        when (WirelessDropDecision.forDrop(entry != null, discoveryRecoveryArmed, discoveryRecoveryInFlight)) {
+            WirelessDropDecision.Action.NO_PAIRING -> transition(State.FIRST_TIME)
+            WirelessDropDecision.Action.AWAIT_PENDING_RECOVERY -> Unit
+            WirelessDropDecision.Action.START_RECOVERY -> tryDiscoveryRecovery(entry!!)
+            WirelessDropDecision.Action.SHOW_REPAIR -> showNetworkRepair(entry)
         }
-        showNetworkRepair(entry)
     }
 
     private fun transition(next: State) {
@@ -162,19 +171,12 @@ views.forgetButton.setOnClickListener { forgetPairing() }
      * re-pairing; a cached pairing still offers Reconnect.
      */
     fun show() {
+        if (state == State.CONNECTING || state == State.CONNECTED) return
+        val entry = cachedEntry()
         when {
-            state == State.CONNECTING || state == State.CONNECTED -> Unit
-            cameraPerm.isPermanentlyDenied() && (storage.load() ?: lastAttemptedEntry) == null ->
-                transition(State.PERM_DENIED)
-            else -> {
-                val entry = storage.load() ?: lastAttemptedEntry
-                if (entry == null) {
-                    transition(State.FIRST_TIME)
-                } else {
-                    lastAttemptedEntry = copyEntry(entry)
-                    showPairedIdle(entry)
-                }
-            }
+            cameraPerm.isPermanentlyDenied() && entry == null -> transition(State.PERM_DENIED)
+            entry == null -> transition(State.FIRST_TIME)
+            else -> showPairedIdle(entry)
         }
     }
 
@@ -187,7 +189,7 @@ views.forgetButton.setOnClickListener { forgetPairing() }
             transition(State.REPAIR_NEEDED)
             return
         }
-        val deviceName = (android.os.Build.MODEL ?: "Android").take(64)
+        val deviceName = AuthHandshake.sanitizeDeviceName(android.os.Build.MODEL)
         val entry =
             PairedHostStorage.Entry(
                 host = parsed.host,
@@ -195,7 +197,7 @@ views.forgetButton.setOnClickListener { forgetPairing() }
                 token = parsed.token,
                 macName = parsed.macName,
                 controlPortOverride = parsed.controlPortOverride,
-alternateHosts = parsed.alternateHosts,
+                alternateHosts = parsed.alternateHosts,
             )
         lastAttemptedEntry = copyEntry(entry)
 
@@ -207,7 +209,7 @@ alternateHosts = parsed.alternateHosts,
         // Reconnect action even if persistence fails.
         persistPairing(entry)
         discoveryRecoveryArmed = true
-        showConnecting("Connecting to ${parsed.macName}", "${parsed.host}:${parsed.port}")
+        showConnecting("Connecting to ${parsed.macName}", EndpointFormat.of(parsed.host, parsed.port))
         onConnectRequested(
             parsed.host,
             parsed.port,
@@ -223,23 +225,27 @@ alternateHosts = parsed.alternateHosts,
         discoveryRecoveryArmed = true
         discoveryRecoveryInFlight = false
         discovery.cancel()
-        val entry = storage.load() ?: lastAttemptedEntry
+        val entry = cachedEntry()
         if (entry == null) {
             transition(State.FIRST_TIME)
         } else {
-            lastAttemptedEntry = copyEntry(entry)
             showPairedIdle(entry)
         }
     }
 
     fun onConnectError(error: StreamClient.WirelessConnectError) {
-        val cached = storage.load() ?: lastAttemptedEntry
+        val cached = cachedEntry()
         when (error) {
             is StreamClient.WirelessConnectError.NetworkUnreachable -> {
-                if (cached != null && tryDiscoveryRecovery(cached)) {
-                    return
+                when (WirelessDropDecision.forDrop(cached != null, discoveryRecoveryArmed, discoveryRecoveryInFlight)) {
+                    WirelessDropDecision.Action.AWAIT_PENDING_RECOVERY -> return
+                    WirelessDropDecision.Action.START_RECOVERY -> {
+                        tryDiscoveryRecovery(cached!!)
+                        return
+                    }
+                    WirelessDropDecision.Action.NO_PAIRING,
+                    WirelessDropDecision.Action.SHOW_REPAIR -> showNetworkRepair(cached)
                 }
-                showNetworkRepair(cached)
             }
 
             is StreamClient.WirelessConnectError.TokenRejected -> {
@@ -289,11 +295,11 @@ alternateHosts = parsed.alternateHosts,
         discovery.resolve(entry.token) { endpoint ->
             discoveryRecoveryInFlight = false
             if (endpoint == null) {
-                showNetworkRepair(storage.load() ?: lastAttemptedEntry ?: entry)
+                showNetworkRepair(cachedEntry() ?: entry)
                 return@resolve
             }
 
-val updated =
+            val updated =
                 entry.copy(
                     host = endpoint.host,
                     port = endpoint.port,
@@ -301,10 +307,10 @@ val updated =
                 )
             lastAttemptedEntry = copyEntry(updated)
             persistPairing(updated)
-            val deviceName = (android.os.Build.MODEL ?: "Android").take(64)
+            val deviceName = AuthHandshake.sanitizeDeviceName(android.os.Build.MODEL)
             showConnecting(
                 activity.getString(R.string.wireless_reconnecting_mac, updated.macName),
-                activity.getString(R.string.wireless_endpoint, updated.host, updated.port),
+                EndpointFormat.of(updated.host, updated.port),
             )
             onConnectRequested(
                 updated.host,
@@ -326,6 +332,8 @@ val updated =
             activity.lifecycleScope.launch(Dispatchers.IO) {
                 try {
                     storage.save(entry)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     DiagLog.log(
                         "PAIR",
@@ -348,8 +356,7 @@ val updated =
                 activity.getString(
                     R.string.wireless_repair_network_cached,
                     cached.macName,
-                    cached.host,
-                    cached.port,
+                    EndpointFormat.of(cached.host, cached.port),
                 )
             } else {
                 activity.getString(R.string.wireless_repair_network)
@@ -395,7 +402,7 @@ val updated =
 
     private fun showPairedIdle(entry: PairedHostStorage.Entry) {
         views.idleMacName.text = entry.macName
-        views.idleMacIp.text = activity.getString(R.string.wireless_endpoint, entry.host, entry.port)
+        views.idleMacIp.text = EndpointFormat.of(entry.host, entry.port)
         transition(State.PAIRED_IDLE)
     }
 
@@ -404,14 +411,12 @@ val updated =
 
     fun onCameraPermissionResult(granted: Boolean) {
         if (granted) {
-            launchScanner()
+            launchQrScanner()
             return
         }
         // Keep the current screen when a pairing exists: denial only blocks
         // scanning, not Reconnect. First-time users get the denial screen.
-        if (cameraPerm.isPermanentlyDenied() &&
-            (storage.load() ?: lastAttemptedEntry) == null
-        ) {
+        if (cameraPerm.isPermanentlyDenied() && cachedEntry() == null) {
             transition(State.PERM_DENIED)
         }
     }
@@ -425,28 +430,24 @@ val updated =
         if (cameraPerm.isPermanentlyDenied()) {
             // Denial blocks only re-pairing. With a cached pairing, repair
             // (with Reconnect) is more useful than the dead-end denial screen.
-            if ((storage.load() ?: lastAttemptedEntry) == null) {
+            val cached = cachedEntry()
+            if (cached == null) {
                 transition(State.PERM_DENIED)
             } else {
                 transition(State.REPAIR_NEEDED)
-                configureRepairActions(needsRePair = true, entry = storage.load() ?: lastAttemptedEntry)
+                configureRepairActions(needsRePair = true, entry = cached)
             }
             return
         }
         if (!cameraPerm.isGranted()) {
-            cameraPerm.request(REQ_CAMERA)
+            requestCameraPermission()
             return
         }
-        launchScanner()
-    }
-
-    private fun launchScanner() {
-        val intent = Intent(activity, QRScannerActivity::class.java)
-        activity.startActivityForResult(intent, REQ_SCAN)
+        launchQrScanner()
     }
 
     private fun attemptReconnect(entry: PairedHostStorage.Entry) {
-        val deviceName = (android.os.Build.MODEL ?: "Android").take(64)
+        val deviceName = AuthHandshake.sanitizeDeviceName(android.os.Build.MODEL)
         onConnectRequested(
             entry.host,
             entry.port,
@@ -456,10 +457,5 @@ val updated =
             entry.effectiveControlPort(),
             entry.alternateHosts,
         )
-    }
-
-    companion object {
-        const val REQ_SCAN = 1001
-        const val REQ_CAMERA = 1002
     }
 }

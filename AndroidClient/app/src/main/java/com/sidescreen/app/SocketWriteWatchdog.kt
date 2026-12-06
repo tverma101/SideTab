@@ -90,6 +90,16 @@ internal class SocketWriteWatchdog(
         }
     }
 
+    /** Re-enable watching after a prior [shutdown], e.g. when a channel reconnects. */
+    fun reopen() {
+        synchronized(lock) {
+            closed = false
+            deadlineNs = 0L
+            armedSocket = null
+            idlePolls = 0
+        }
+    }
+
     /** Stop watching. Idempotent; used when the owning channel is torn down. */
     fun shutdown() {
         synchronized(lock) {
@@ -116,7 +126,9 @@ internal class SocketWriteWatchdog(
                 return
             }
             idlePolls = 0
-            if (System.nanoTime() < deadlineNs) return
+            // Compare via signed difference rather than `<` so System.nanoTime()
+            // wrap-around across Long.MAX_VALUE never freezes or misfires.
+            if (System.nanoTime() - deadlineNs < 0L) return
 
             val token = armedToken
             val keepWatching =

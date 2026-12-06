@@ -676,24 +676,8 @@
             </LinearLayout>
             <!-- ============= /WIRELESS MODE CONTENT ============= -->
 
-            <!-- Hidden disconnect button reference (needed by code) -->
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/disconnectButton"
-                android:layout_width="0dp"
-                android:layout_height="0dp"
-                android:visibility="gone" />
-
         </LinearLayout>
         </androidx.core.widget.NestedScrollView>
     </androidx.cardview.widget.CardView>
-
-    <!-- Hidden log text (needed by code) -->
-    <TextView
-        android:id="@+id/logText"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        android:visibility="gone" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>
