@@ -69,16 +69,13 @@ sidescreen_resolve_usb_serial() {
 }
 
 
-# Return the first ready network transport (`host:port`) from `adb devices`
-# input. A wireless-debugging or `adb tcpip` transport is reported as `device`
-# with a host:port serial instead of a `usb:` field.
+# ADB lists either a TCP endpoint or a paired mDNS service instance as the serial.
+sidescreen_is_network_serial() {
+    [[ "$1" =~ :[0-9]+$ || "$1" == *._adb-tls-connect._tcp || "$1" == *._adb-tls-connect._tcp. ]]
+}
+
 sidescreen_first_network_serial() {
-    awk '
-        NR > 1 && $2 == "device" && $1 ~ /:[0-9]+$/ {
-            print $1
-            exit
-        }
-    '
+    awk 'NR > 1 && $2 == "device" && $1 ~ /(:[0-9]+|\._adb-tls-connect\._tcp\.?)$/ { print $1; exit }'
 }
 
 # Emit every ready transport, physical USB entries first and network entries
@@ -93,7 +90,7 @@ sidescreen_ready_serials() {
             }
             if (is_usb) {
                 usb[++usb_count] = $1
-            } else if ($1 ~ /:[0-9]+$/) {
+            } else if ($1 ~ /(:[0-9]+|\._adb-tls-connect\._tcp\.?)$/) {
                 network[++network_count] = $1
             }
         }
@@ -121,54 +118,67 @@ sidescreen_resolve_ready_serial() {
 # Discover a paired wireless-debugging / network ADB target and connect to it.
 # Prints the ready serial on success. Pairing is interactive and deliberately
 # remains a user step (`adb pair host:port`); this helper only reconnects an
-# already-paired or explicitly named target.
-sidescreen_connect_wireless_adb() {
-    local adb_bin="${1:-}"
-    [[ -n "$adb_bin" ]] || return 1
+# already-paired or explicitly named target. Explicit selection fails closed:
+# it never substitutes another connected target for the requested serial. mDNS
+# discovery verifies the listed service instance as an alternate name for the
+# same endpoint, so a normal paired TLS transport is accepted only when that
+# exact instance becomes ready.
+sidescreen_ready_adb_serial() {
+    local adb_bin="$1" serial="$2" alias="${3:-}"
+    "$adb_bin" devices 2>/dev/null | awk -v serial="$serial" -v alternate="$alias" '
+        NR > 1 && $2 == "device" && ($1 == serial || $1 == alternate) { print $1; exit }
+    '
+}
 
-    local existing
+sidescreen_try_wireless_adb() {
+    local adb_bin="$1" endpoint="$2" alias="${3:-}" ready attempt
+    ready="$(sidescreen_ready_adb_serial "$adb_bin" "$endpoint" "$alias")"
+    if [[ -n "$ready" ]]; then
+        printf '%s\n' "$ready"
+        return 0
+    fi
+    [[ "$endpoint" =~ :[0-9]+$ ]] || return 1
+    "$adb_bin" connect "$endpoint" >/dev/null 2>&1 || true
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        ready="$(sidescreen_ready_adb_serial "$adb_bin" "$endpoint" "$alias")"
+        if [[ -n "$ready" ]]; then
+            printf '%s\n' "$ready"
+            return 0
+        fi
+        sleep 0.3
+    done
+    return 1
+}
+
+sidescreen_connect_wireless_adb() {
+    local adb_bin="${1:-}" explicit="${2:-${SIDESCREEN_WIRELESS_ADB:-${SIDESCREEN_ADB_SERIAL:-}}}"
+    [[ -n "$adb_bin" ]] || return 1
+    if [[ -n "$explicit" ]]; then
+        sidescreen_is_network_serial "$explicit" || return 1
+        sidescreen_try_wireless_adb "$adb_bin" "$explicit"
+        return $?
+    fi
+
+    local existing endpoint instance ready
     existing="$("$adb_bin" devices 2>/dev/null | sidescreen_first_network_serial)"
     if [[ -n "$existing" ]]; then
         printf '%s\n' "$existing"
         return 0
     fi
 
-    local -a candidates=()
-    local explicit="${SIDESCREEN_WIRELESS_ADB:-${SIDESCREEN_ADB_SERIAL:-}}"
-    if [[ -n "$explicit" && "$explicit" == *:* ]]; then
-        candidates+=("$explicit")
-    fi
-
-    local mdns_serial
-    while IFS= read -r mdns_serial; do
-        [[ -n "$mdns_serial" ]] && candidates+=("$mdns_serial")
-    done < <(
-        "$adb_bin" mdns services 2>/dev/null \
-            | awk '/_adb-tls-connect\._tcp/ { print $NF }'
-    )
+    while read -r instance endpoint; do
+        if ready="$(sidescreen_try_wireless_adb "$adb_bin" "$endpoint" "${instance}._adb-tls-connect._tcp")"; then
+            printf '%s\n' "$ready"
+            return 0
+        fi
+    done < <("$adb_bin" mdns services 2>/dev/null | awk '$2 ~ /^_adb-tls-connect\._tcp\.?$/ && NF >= 3 { print $1, $NF }')
 
     local wireless_host="${SIDESCREEN_WIRELESS_HOST:-}"
-    if [[ -n "$wireless_host" ]]; then
-        candidates+=("${wireless_host%:*}:5555")
+    [[ -n "$wireless_host" ]] || return 1
+    if [[ "$wireless_host" == *:* && "$wireless_host" != \[*\] ]]; then
+        wireless_host="[$wireless_host]"
     fi
-
-    local candidate
-    for candidate in ${candidates[@]+"${candidates[@]}"}; do
-        "$adb_bin" connect "$candidate" >/dev/null 2>&1 || true
-        # `adb connect` returns before the transport is ready; poll briefly so
-        # the caller never sees a half-established target.
-        local _attempt
-        for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if "$adb_bin" devices 2>/dev/null \
-                | awk -v serial="$candidate" '$1 == serial && $2 == "device" { found = 1 } END { exit !found }'; then
-                printf '%s\n' "$candidate"
-                return 0
-            fi
-            sleep 0.3
-        done
-    done
-
-    return 1
+    sidescreen_try_wireless_adb "$adb_bin" "${wireless_host}:5555"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

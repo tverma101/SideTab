@@ -70,16 +70,7 @@ if [[ "$ACTION" == "status" ]]; then
 fi
 
 if [[ "$ACTION" == "disconnect" ]]; then
-    disconnected=0
-    while IFS= read -r serial; do
-        [[ -n "$serial" ]] || continue
-        "$ADB_BIN" disconnect "$serial" >/dev/null 2>&1 || true
-        echo "  ✂️  Disconnected $serial"
-        disconnected=1
-    done < <("$ADB_BIN" devices 2>/dev/null | sidescreen_first_network_serial)
-    if [[ "$disconnected" -eq 0 ]]; then
-        echo "  No wireless ADB transport was connected."
-    fi
+    "$ADB_BIN" disconnect
     exit 0
 fi
 

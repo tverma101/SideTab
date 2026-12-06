@@ -29,19 +29,12 @@ echo "📱 Installing Android app..."
 # Confirm the target before spending time on a build. A normal install always
 # rebuilds so an old ignored APK can never masquerade as the current source.
 "$ADB_BIN" start-server >/dev/null
-ADB_DEVICES="$($ADB_BIN devices -l 2>&1 || true)"
-REQUESTED_SERIAL="${SIDESCREEN_ADB_SERIAL:-${ANDROID_SERIAL:-}}"
+ADB_DEVICES="$("$ADB_BIN" devices -l 2>&1 || true)"
+REQUESTED_SERIAL="${SIDESCREEN_ADB_SERIAL:-${ANDROID_SERIAL:-${SIDESCREEN_WIRELESS_ADB:-}}}"
 if [ -n "$REQUESTED_SERIAL" ]; then
     ADB_SERIAL="$(printf '%s\n' "$ADB_DEVICES" | awk -v serial="$REQUESTED_SERIAL" '$1 == serial && $2 == "device" { print $1; exit }')"
-    # A remembered wireless-debugging serial can go stale when its port rotates.
-    # Reconnecting an explicitly requested host:port is cheap and idempotent.
-    if [ -z "$ADB_SERIAL" ] && [[ "$REQUESTED_SERIAL" == *:* ]]; then
-        "$ADB_BIN" connect "$REQUESTED_SERIAL" >/dev/null 2>&1 || true
-        for _ in 1 2 3 4 5 6; do
-            ADB_SERIAL="$("$ADB_BIN" devices -l 2>/dev/null | awk -v serial="$REQUESTED_SERIAL" '$1 == serial && $2 == "device" { print $1; exit }')"
-            [ -n "$ADB_SERIAL" ] && break
-            sleep 0.5
-        done
+    if [ -z "$ADB_SERIAL" ] && sidescreen_is_network_serial "$REQUESTED_SERIAL"; then
+        ADB_SERIAL="$(sidescreen_connect_wireless_adb "$ADB_BIN" "$REQUESTED_SERIAL" || true)"
     fi
     if [ -z "$ADB_SERIAL" ]; then
         echo "❌ Requested ADB device is not connected and ready: $REQUESTED_SERIAL"
@@ -89,7 +82,7 @@ fi
 echo ""
 echo "✅ App installed successfully!"
 echo ""
-if [[ "$ADB_SERIAL" == *:* ]]; then
+if sidescreen_is_network_serial "$ADB_SERIAL"; then
     echo "📶 Network ADB target selected; USB reverse ports are not changed."
 else
     echo "📲 Setting up USB port forwarding..."
