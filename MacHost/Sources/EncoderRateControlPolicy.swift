@@ -28,6 +28,25 @@ enum EncoderRateControlPolicy {
         let isWireless: Bool
         let experimentalBitrateMbps: Int?
         let sessionCapMbps: Int?
+        let frameRate: Int
+
+        init(
+            qualityPresetMbps: Int,
+            uiBitrateMbps: Int,
+            gamingBoost: Bool,
+            isWireless: Bool,
+            experimentalBitrateMbps: Int?,
+            sessionCapMbps: Int?,
+            frameRate: Int = 60
+        ) {
+            self.qualityPresetMbps = qualityPresetMbps
+            self.uiBitrateMbps = uiBitrateMbps
+            self.gamingBoost = gamingBoost
+            self.isWireless = isWireless
+            self.experimentalBitrateMbps = experimentalBitrateMbps
+            self.sessionCapMbps = sessionCapMbps
+            self.frameRate = frameRate
+        }
     }
 
     struct Resolution: Equatable {
@@ -43,6 +62,10 @@ enum EncoderRateControlPolicy {
     /// drops rate control entirely.
     static let floorMbps = 1
     static let ceilingMbps = 2_000
+    /// 120 Hz at 2800×1752 holds steadily near ~75 Mbps average; a higher
+    /// default USB target (such as 1000 Mbps) queues VideoToolbox past one
+    /// frame interval and triggers an immediate downshift off 120 Hz.
+    static let highRefreshUSBCeilingMbps = 80
 
     static func resolve(_ request: Request) -> Resolution {
         var clamped = false
@@ -63,15 +86,26 @@ enum EncoderRateControlPolicy {
 
         let requested: Int
         let source: Source
-        if let experimental {
+        if request.isWireless {
+            // On Wi-Fi the chosen quality preset is an upper bound: a stale
+            // SideScreen_exp_bitrate override may only lower it, never inflate
+            // ultralow (6 Mbps) up to the 40 Mbps wireless ceiling.
+            if let experimental, experimental < preset {
+                requested = experimental
+                source = .experimental
+            } else if request.gamingBoost {
+                requested = preset
+                source = .gamingBoost
+            } else {
+                requested = preset
+                source = .wirelessPreset
+            }
+        } else if let experimental {
             requested = experimental
             source = .experimental
         } else if request.gamingBoost {
             requested = preset
             source = .gamingBoost
-        } else if request.isWireless {
-            requested = preset
-            source = .wirelessPreset
         } else if let ui, ui > preset {
             requested = ui
             source = .userBitrate
@@ -81,7 +115,10 @@ enum EncoderRateControlPolicy {
         }
 
         let capped = sessionCap.map { min(requested, $0) } ?? requested
-        let target = min(max(capped, floorMbps), ceilingMbps)
+        var target = min(max(capped, floorMbps), ceilingMbps)
+        if !request.isWireless && !request.gamingBoost && request.frameRate > 60 {
+            target = min(target, highRefreshUSBCeilingMbps)
+        }
 
         let requestedPeak = target + target / 2
         let peakCeiling = request.isWireless

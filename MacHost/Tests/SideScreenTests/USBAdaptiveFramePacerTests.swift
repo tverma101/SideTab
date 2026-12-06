@@ -124,15 +124,36 @@ final class USBAdaptiveFramePacerTests: XCTestCase {
         XCTAssertEqual(wake, .init(skip: false, targetFPS: 120, phase: .active))
     }
 
-    func testMissingDirtyMetadataFailsOpen() {
+    func testMissingDirtyMetadataRespectsMotionTargetCeiling() {
         let pacer = USBAdaptiveFramePacer()
-        let decision = pacer.decide(
+        let first = pacer.decide(
             frameHasChanges: nil,
             mutatesCapturedPixels: false,
             maxFPS: 120,
+            motionTargetFPS: 60,
             nowNs: 5_000 * ms
         )
-        XCTAssertEqual(decision, .init(skip: false, targetFPS: 120, phase: .bypass))
+        XCTAssertEqual(first, .init(skip: false, targetFPS: 60, phase: .active))
+
+        // 8 ms later is inside a 60 FPS period (~16.7 ms) so missing metadata
+        // must still honor the load-controller's 60 FPS ceiling.
+        let tooSoon = pacer.decide(
+            frameHasChanges: nil,
+            mutatesCapturedPixels: false,
+            maxFPS: 120,
+            motionTargetFPS: 60,
+            nowNs: 5_008 * ms
+        )
+        XCTAssertEqual(tooSoon, .init(skip: true, targetFPS: 60, phase: .active))
+
+        let due = pacer.decide(
+            frameHasChanges: nil,
+            mutatesCapturedPixels: false,
+            maxFPS: 120,
+            motionTargetFPS: 60,
+            nowNs: 5_017 * ms
+        )
+        XCTAssertEqual(due, .init(skip: false, targetFPS: 60, phase: .active))
     }
 
     func testSyntheticPixelMutationBypassesPacing() {

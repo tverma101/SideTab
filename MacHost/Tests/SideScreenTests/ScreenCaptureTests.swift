@@ -146,11 +146,13 @@ final class ScreenCaptureTests: XCTestCase {
     }
 
     func testNativeCadenceSamplesWithHeadroomAcrossUSBAndWireless() {
+        // Every transport oversamples 2x targetFPS so capture never aliases
+        // against the virtual display refresh period (e.g. 60 fps on 120 Hz).
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .usb), CMTime(value: 1, timescale: 120))
-        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 60))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 120))
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 120, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 240))
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless), CMTime(value: 1, timescale: 120))
-        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .wireless), CMTime(value: 1, timescale: 60))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .wireless), CMTime(value: 1, timescale: 120))
     }
 
     // MARK: - Encode backpressure

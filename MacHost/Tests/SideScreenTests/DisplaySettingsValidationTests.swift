@@ -6,59 +6,65 @@ import XCTest
 /// properties are still being set up. A value the panel cannot represent — or
 /// one that traps on conversion — used to kill launch with no window, no menu
 /// bar and no dialog.
+///
+/// Each test runs against an isolated `UserDefaults` suite so running
+/// `swift test` never wipes the developer's live SideTab preferences.
 final class DisplaySettingsValidationTests: XCTestCase {
-    private let keys = [
-        "SideScreen_port", "SideScreen_refreshRate", "SideScreen_bitrate",
-        "SideScreen_rotation", "SideScreen_connectionMode", "SideScreen_startupMode",
-    ]
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "com.sidescreen.tests.DisplaySettings.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+    }
 
     override func tearDown() {
-        for key in keys {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        suiteName = nil
         super.tearDown()
     }
 
     func testPortAboveUInt16MaxDoesNotTrapLaunch() {
-        UserDefaults.standard.set(100_000, forKey: "SideScreen_port")
-        let settings = DisplaySettings()
+        defaults.set(100_000, forKey: "SideScreen_port")
+        let settings = DisplaySettings(defaults: defaults)
         XCTAssertEqual(settings.port, UInt16.max)
     }
 
     func testNegativePortIsClampedInsteadOfTrapping() {
-        UserDefaults.standard.set(-1, forKey: "SideScreen_port")
-        let settings = DisplaySettings()
+        defaults.set(-1, forKey: "SideScreen_port")
+        let settings = DisplaySettings(defaults: defaults)
         XCTAssertEqual(settings.port, 1)
     }
 
     func testOutOfDomainBitrateAndRefreshRateAreClampedOnLoad() {
-        UserDefaults.standard.set(6000, forKey: "SideScreen_bitrate")
-        UserDefaults.standard.set(0, forKey: "SideScreen_refreshRate")
-        let settings = DisplaySettings()
+        defaults.set(6000, forKey: "SideScreen_bitrate")
+        defaults.set(0, forKey: "SideScreen_refreshRate")
+        let settings = DisplaySettings(defaults: defaults)
         XCTAssertEqual(settings.bitrate, 5000)
         XCTAssertTrue(DisplaySettings.refreshRateChoices.contains(settings.refreshRate))
     }
 
     func testRotationSnapsToAKnownTransformOnLoad() {
-        UserDefaults.standard.set(45, forKey: "SideScreen_rotation")
-        XCTAssertTrue(DisplaySettings.rotationChoices.contains(DisplaySettings().rotation))
+        defaults.set(45, forKey: "SideScreen_rotation")
+        XCTAssertTrue(DisplaySettings.rotationChoices.contains(DisplaySettings(defaults: defaults).rotation))
 
-        UserDefaults.standard.set(-90, forKey: "SideScreen_rotation")
-        XCTAssertEqual(DisplaySettings().rotation, 270)
+        defaults.set(-90, forKey: "SideScreen_rotation")
+        XCTAssertEqual(DisplaySettings(defaults: defaults).rotation, 270)
     }
 
     func testNonNumericValuesFallBackToDefaults() {
-        UserDefaults.standard.set("nonsense", forKey: "SideScreen_port")
-        UserDefaults.standard.set("nonsense", forKey: "SideScreen_refreshRate")
-        let settings = DisplaySettings()
+        defaults.set("nonsense", forKey: "SideScreen_port")
+        defaults.set("nonsense", forKey: "SideScreen_refreshRate")
+        let settings = DisplaySettings(defaults: defaults)
         XCTAssertEqual(settings.port, DisplaySettings.defaultPort)
         XCTAssertEqual(settings.refreshRate, DisplaySettings.defaultRefreshRate)
     }
 
     func testWritesAreValidatedToo() {
-        let settings = DisplaySettings()
-        // port is a UInt16, so only the low end is reachable from code; the high
-        // end is what a hand-edited plist can produce, and that is covered above.
+        let settings = DisplaySettings(defaults: defaults)
         settings.port = 0
         XCTAssertEqual(settings.port, 1)
         settings.bitrate = -1
@@ -68,7 +74,7 @@ final class DisplaySettingsValidationTests: XCTestCase {
         settings.rotation = -90
         XCTAssertEqual(settings.rotation, 270)
         XCTAssertEqual(
-            UserDefaults.standard.integer(forKey: "SideScreen_rotation"), 270,
+            defaults.integer(forKey: "SideScreen_rotation"), 270,
             "the sanitised value must be the one persisted"
         )
     }
@@ -100,11 +106,9 @@ final class DisplaySettingsValidationTests: XCTestCase {
         XCTAssertEqual(DisplaySettings.sanitizedRotation(-90), 270)
     }
 
-    /// The reset path and a fresh install must land on the same values, and the
-    /// alert promises the connection mode goes back to its default too.
     func testResetToDefaultsMatchesAFreshInstall() {
-        UserDefaults.standard.set(0, forKey: "SideScreen_connectionMode")
-        let settings = DisplaySettings()
+        defaults.set(0, forKey: "SideScreen_connectionMode")
+        let settings = DisplaySettings(defaults: defaults)
         XCTAssertEqual(settings.refreshRate, DisplaySettings.defaultRefreshRate)
         XCTAssertEqual(settings.bitrate, DisplaySettings.defaultBitrate)
         XCTAssertEqual(settings.quality, DisplaySettings.defaultQuality)
@@ -115,6 +119,7 @@ final class DisplaySettingsValidationTests: XCTestCase {
         settings.quality = "max"
         settings.port = 9000
         settings.rotation = 180
+        settings.followTabletOrientation = false
         settings.connectionMode = .wireless
         settings.resetToDefaults()
 
@@ -123,14 +128,26 @@ final class DisplaySettingsValidationTests: XCTestCase {
         XCTAssertEqual(settings.quality, DisplaySettings.defaultQuality)
         XCTAssertEqual(settings.port, DisplaySettings.defaultPort)
         XCTAssertEqual(settings.rotation, 0)
+        XCTAssertTrue(settings.followTabletOrientation)
         XCTAssertEqual(settings.connectionMode, .usb)
-        XCTAssertEqual(UserDefaults.standard.string(forKey: "SideScreen_connectionMode"), "usb")
+        XCTAssertEqual(defaults.string(forKey: "SideScreen_connectionMode"), "usb")
     }
 
-    /// The rotation sink publishes an atomic triple, so an off-main reader
-    /// cannot pair a new rotation with a stale flip.
+    func testConnectionAndStartupModesPersistIndependently() {
+        let settings = DisplaySettings(defaults: defaults)
+        settings.connectionMode = .wireless
+        settings.startupMode = .usb
+        settings.autoStartStreamingOnLaunch = true
+
+        let reloaded = DisplaySettings(defaults: defaults)
+        XCTAssertEqual(reloaded.connectionMode, .wireless)
+        XCTAssertEqual(reloaded.startupMode, .usb)
+        XCTAssertTrue(reloaded.autoStartStreamingOnLaunch)
+    }
+
     func testTransformSnapshotTracksTheTransform() {
-        let settings = DisplaySettings()
+        let settings = DisplaySettings(defaults: defaults)
+        settings.followTabletOrientation = false
         XCTAssertEqual(settings.transformSnapshot.rotation, 0)
         settings.rotation = 90
         settings.flipHorizontal = true
@@ -140,5 +157,64 @@ final class DisplaySettingsValidationTests: XCTestCase {
         XCTAssertFalse(snapshot.flipVertical)
         XCTAssertEqual(settings.resolutionSize.width, 876)
         XCTAssertEqual(settings.resolutionSize.height, 1400)
+    }
+
+    // MARK: - Follow-tablet orientation
+
+    func testFollowModeIgnoresManualRotationForGeometry() {
+        let settings = DisplaySettings(defaults: defaults)
+        settings.followTabletOrientation = true
+        settings.rotation = 90
+        XCTAssertEqual(settings.resolutionSize.width, 1400)
+        XCTAssertEqual(settings.resolutionSize.height, 876)
+    }
+
+    func testManualModeStillSwapsGeometryForPortraitRotation() {
+        let settings = DisplaySettings(defaults: defaults)
+        settings.followTabletOrientation = false
+        settings.rotation = 90
+        XCTAssertEqual(settings.resolutionSize.width, 876)
+        XCTAssertEqual(settings.resolutionSize.height, 1400)
+        settings.rotation = 0
+        XCTAssertEqual(settings.resolutionSize.width, 1400)
+        XCTAssertEqual(settings.resolutionSize.height, 876)
+    }
+
+    func testFollowModeKeepsTheRenderTransformUnrotated() {
+        let settings = DisplaySettings(defaults: defaults)
+        settings.rotation = 90
+        settings.followTabletOrientation = true
+        XCTAssertEqual(settings.transformSnapshot.rotation, 0)
+        settings.followTabletOrientation = false
+        XCTAssertEqual(settings.transformSnapshot.rotation, 90)
+    }
+
+    func testFollowTabletOrientationDefaultsToOnAndPersists() {
+        XCTAssertTrue(DisplaySettings(defaults: defaults).followTabletOrientation)
+
+        let settings = DisplaySettings(defaults: defaults)
+        settings.followTabletOrientation = false
+        XCTAssertFalse(defaults.bool(forKey: "SideScreen_followTabletOrientation"))
+        XCTAssertFalse(DisplaySettings(defaults: defaults).followTabletOrientation)
+    }
+
+    func testVirtualDisplayModeDimensionsNormalizePortraitAndLandscape() throws {
+        // Even if the initial display geometry was created in portrait,
+        // requesting landscape always produces long x short and portrait
+        // always produces short x long.
+        let portraitGeom = try VirtualDisplayLimits.resolve(
+            width: 876, height: 1400, refreshRate: 60, hiDPI: true
+        )
+        let landscape = VirtualDisplayManager.modeDimensions(geometry: portraitGeom, portrait: false)
+        XCTAssertEqual(landscape.pointsWide, 1400)
+        XCTAssertEqual(landscape.pointsHigh, 876)
+        XCTAssertEqual(landscape.pixelsWide, 2800)
+        XCTAssertEqual(landscape.pixelsHigh, 1752)
+
+        let portrait = VirtualDisplayManager.modeDimensions(geometry: portraitGeom, portrait: true)
+        XCTAssertEqual(portrait.pointsWide, 876)
+        XCTAssertEqual(portrait.pointsHigh, 1400)
+        XCTAssertEqual(portrait.pixelsWide, 1752)
+        XCTAssertEqual(portrait.pixelsHigh, 2800)
     }
 }

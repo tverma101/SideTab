@@ -809,6 +809,7 @@ class StreamClient(
             }
 
         controlChannel.setSessionGeneration(generation)
+        controlChannel.setHostIdle(false)
         resetVideoProbeState()
 
         // A reconnect to the same Mac re-negotiates from scratch, and the host
@@ -1068,7 +1069,9 @@ class StreamClient(
                     if (!updated) return
                     idle = nextIdle
                     waitingForSync = true
+                    controlChannel.setHostIdle(idle)
                     if (idle) {
+                        videoBuffer.clear()
                         touchMoveCoalescer.advanceBoundary()
                         stylusMotionCoalescer.advanceBoundary()
                         announceReady()
@@ -1236,6 +1239,20 @@ class StreamClient(
             writeInBand(transport, inBandStylusPacket, 0, size)
         } catch (e: Exception) {
             failVideoTransportIfReadPathDead(transport, "in-band stylus write failed", e)
+        }
+    }
+
+    /**
+     * Report the tablet's panel orientation to the host on the control channel
+     * (off the UI thread). Best-effort and fire-and-forget: a follow-mode host
+     * transposes its virtual display to match and pushes the updated geometry.
+     */
+    fun sendOrientation(portrait: Boolean) {
+        controlChannel.setPendingOrientation(portrait)
+        if (touchExecutor.isShutdown) return
+        val expectedGen = currentTransport()?.generation
+        touchScope.launch {
+            controlChannel.sendOrientation(portrait, expectedSessionGeneration = expectedGen)
         }
     }
 
@@ -1723,6 +1740,7 @@ class StreamClient(
         // whichever thread called disconnect().
         if (controlChannelHolder.isInitialized()) {
             controlChannel.setSessionGeneration(retired.generation)
+            controlChannel.setHostIdle(false)
         }
         resetVideoProbeState()
 

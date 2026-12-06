@@ -48,6 +48,12 @@ enum WireMessage {
     static let clientSupportsHostIdle: UInt8 = 16
     static let hostIdle: UInt8 = 17
     static let hostActive: UInt8 = 18
+    /// Client→server, 1-byte payload on the CONTROL channel only: the tablet's
+    /// panel orientation, 0 = landscape, 1 = portrait. Old hosts skip unknown
+    /// control tags one byte at a time, and neither payload value is a known
+    /// control tag, so the stream stays aligned. Deliberately absent from the
+    /// video socket, where 0x00 collides with `legacyVideoFrame`.
+    static let clientOrientation: UInt8 = 19
     /// Client→server decoder limits as sent by Android builds from before the
     /// move to 15: the same 4-byte payload under the old tag. Without this an
     /// un-updated tablet's report is skipped a byte at a time and the input
@@ -63,7 +69,8 @@ enum WireMessage {
         ping, pong, videoFrameWithMetadata, keyframeRequest,
         clientSupportsFrameMetadata, clientAvcOnly, codecSelected, bright,
         clientSupportsStylus, serverSupportsStylus, stylusEvent,
-        clientDecoderLimits, clientSupportsHostIdle, hostIdle, hostActive
+        clientDecoderLimits, clientSupportsHostIdle, hostIdle, hostActive,
+        clientOrientation
     ]
 }
 
@@ -245,6 +252,10 @@ class StreamingServer {
     /// config is sent, for every outcome (.hevc or .h264) — so the capture
     /// pipeline can also revert to HEVC after an AVC-only client goes away.
     var onCodecNegotiated: ((StreamCodec) -> Void)?
+    /// The tablet's current panel orientation arrived on the control channel:
+    /// 0 = landscape, 1 = portrait. Fired on controlQueue; the host hops to the
+    /// main actor before touching display geometry.
+    var onClientOrientation: ((UInt8) -> Void)?
     // Touch callback: (x1, y1, action, pointerCount, x2, y2)
     var onTouchEvent: ((Float, Float, Int, Int, Float, Float) -> Void)?
     /// Direct S Pen callback. Stylus contact bypasses the touch gesture
@@ -425,9 +436,22 @@ class StreamingServer {
         }
     }
 
+    private var videoBindAttempts = 0
+
     func start(wireless: Bool = false) {
         sessionState.withLock { $0.stopped = false }
         transportMode = wireless ? .wireless : .usb
+        networkQueue.async { [weak self] in
+            self?.videoBindAttempts = 0
+        }
+        openVideoListener()
+        startControlListener()
+    }
+
+    /// Creates and starts the video listener. Split out of `start()` so a
+    /// transient bind failure retries on its own instead of leaving the
+    /// control channel and Bonjour advert alive on a dead video port forever.
+    private func openVideoListener() {
         do {
             let params = NWParameters.tcp
             // No allowLocalEndpointReuse: probed on this machine, a second
@@ -472,6 +496,7 @@ class StreamingServer {
                 guard let self = self else { return }
                 switch state {
                 case .ready:
+                    self.videoBindAttempts = 0
                     debugLog("TCP Server listening on port \(self.port) [\(self.transportMode.rawValue)]")
                     if self.transportMode == .wireless, LANAddressResolver.primaryHost() == nil {
                         // A pairing URL built with no routable address falls back
@@ -481,16 +506,40 @@ class StreamingServer {
                     }
                 case .failed(let error):
                     debugLog("Server failed: \(error)")
+                    self.scheduleVideoRebind()
                 default:
                     break
                 }
             }
 
             listener?.start(queue: networkQueue)
-
-            startControlListener()
         } catch {
             debugLog("Failed to start server: \(error)")
+        }
+    }
+
+    /// Rebind the video listener up to 5 times after `.failed`. A briefly held
+    /// port usually frees itself; `.ready` and `stop()` clear the budget, and
+    /// a retry only runs while no newer live listener owns the slot.
+    private func scheduleVideoRebind() {
+        guard videoBindAttempts < 5 else {
+            debugLog("Video listener gave up after \(videoBindAttempts) bind failures")
+            return
+        }
+        videoBindAttempts += 1
+        let attempt = videoBindAttempts
+        networkQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, !self.isStopped else { return }
+            switch self.listener?.state {
+            case .none, .some(.failed), .some(.cancelled):
+                break
+            default:
+                return
+            }
+            self.listener?.cancel()
+            self.listener = nil
+            debugLog("Rebinding video listener after failure (attempt \(attempt))")
+            self.openVideoListener()
         }
     }
 
@@ -948,6 +997,17 @@ class StreamingServer {
                 if firstAdvert {
                     debugLog("Client supports S Pen stylus events (control channel)")
                 }
+
+            case WireMessage.clientOrientation:
+                // [type 19][orientation] — 0 = landscape, 1 = portrait.
+                guard controlAvailableBytes >= 2 else { return }
+                let orientation = controlByte(at: 1)
+                consumeControlBytes(2)
+                guard orientation == 0 || orientation == 1 else {
+                    debugLog("Invalid client orientation value: \(orientation)")
+                    continue
+                }
+                onClientOrientation?(orientation)
 
             default:
                 debugLog("Unknown control type: \(msgType)")
@@ -1855,6 +1915,24 @@ class StreamingServer {
         )
         connection.send(content: data, completion: .contentProcessed { _ in })
         debugLog("Sent display config: \(geometry.width)x\(geometry.height) @ \(geometry.rotation)°, h=\(geometry.flipHorizontal), v=\(geometry.flipVertical)")
+    }
+
+    /// Re-runs `onCodecNegotiated` and re-sends the display config on
+    /// `networkQueue` after the host changes display geometry mid-session (such
+    /// as a follow-tablet orientation swap). Calling on `networkQueue` keeps
+    /// negotiation and display-config transmission ordered with startup/updates.
+    func renotifyCodec() {
+        networkQueue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            let codec = self.sessionState.withLock { $0.selectedCodec } ?? .hevc
+            // Re-arm the IDR sync gate so no stale inter-frame from the old
+            // geometry slips out while the encoder rebuilds for the new aspect.
+            self.frameQueue.async { [weak self] in
+                self?.frameWaitingForSync = true
+            }
+            self.onCodecNegotiated?(codec)
+            self.sendDisplaySize()
+        }
     }
 
     private func startReceivingTouch() {

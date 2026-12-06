@@ -18,17 +18,17 @@ internal class USBReconnectPolicy(
     private val windowMs: Long = DEFAULT_WINDOW_MS,
 ) {
     private var attempts = 0
-    private var windowStartedAtMs = 0L
+    private var windowStartedAtMs: Long? = null
     private var armed = false
 
     /** True when this outage has consumed the whole resume budget. */
     fun spent(): Boolean = attempts >= maxAttempts
 
     fun spent(nowMs: Long): Boolean =
-        spent() || (windowStartedAtMs != 0L && nowMs - windowStartedAtMs > windowMs)
+        spent() || (windowStartedAtMs?.let { nowMs - it > windowMs } == true)
 
     fun remainingWindowMs(nowMs: Long): Long =
-        if (windowStartedAtMs == 0L) windowMs else (windowMs - (nowMs - windowStartedAtMs)).coerceAtLeast(0L)
+        windowStartedAtMs?.let { (windowMs - (nowMs - it)).coerceAtLeast(0L) } ?: windowMs
 
     /**
      * Eligibility is decided by the Activity: only a previously live,
@@ -36,7 +36,7 @@ internal class USBReconnectPolicy(
      * budget for that session.
      */
     fun onSessionDropped(nowMs: Long) {
-        if (windowStartedAtMs == 0L) windowStartedAtMs = nowMs
+        if (windowStartedAtMs == null) windowStartedAtMs = nowMs
     }
 
     /**
@@ -99,14 +99,14 @@ internal class USBReconnectPolicy(
      */
     fun onConnected() {
         attempts = 0
-        windowStartedAtMs = 0L
+        windowStartedAtMs = null
         armed = false
     }
 
     /** Explicit Disconnect or leaving the session ends automatic recovery. */
     fun onSessionEnded() {
         attempts = 0
-        windowStartedAtMs = 0L
+        windowStartedAtMs = null
         armed = false
     }
 

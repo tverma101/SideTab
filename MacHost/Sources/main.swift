@@ -1,6 +1,18 @@
 import Foundation
 import AppKit
 
+// Single instance: launching a stale bundle copy from Finder or Spotlight used
+// to run a second SideTab alongside the live install (two menu-bar icons, a
+// second virtual display, and port conflicts). Activate the running instance
+// and exit this duplicate cleanly.
+if let bundleID = Bundle.main.bundleIdentifier,
+   let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+       .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }) {
+    print("⚠️ SideTab is already running (pid \(existing.processIdentifier)) — activating it and exiting this copy")
+    existing.activate()
+    exit(0)
+}
+
 print("🚀 SideTab starting...")
 
 // No args needed

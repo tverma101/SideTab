@@ -98,6 +98,7 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(WireMessage.clientSupportsHostIdle, 16)
         XCTAssertEqual(WireMessage.hostIdle, 17)
         XCTAssertEqual(WireMessage.hostActive, 18)
+        XCTAssertEqual(WireMessage.clientOrientation, 19)
     }
 
     /// Android builds from before the move to 15 still send decoder limits

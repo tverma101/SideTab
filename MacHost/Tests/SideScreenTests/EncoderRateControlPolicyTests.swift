@@ -146,4 +146,62 @@ final class EncoderRateControlPolicyTests: XCTestCase {
         XCTAssertEqual(tooLow.targetMbps, EncoderRateControlPolicy.floorMbps)
         XCTAssertTrue(tooLow.clampedInput)
     }
+
+    func testWirelessExperimentalOverrideOnlyLowersPresetNeverRaisesIt() {
+        // A stale high experimental bitrate must not override ULTRALOW (6 Mbps)
+        // upward to the 40 Mbps wireless ceiling.
+        let staleHigh = EncoderRateControlPolicy.resolve(
+            .init(
+                qualityPresetMbps: 6,
+                uiBitrateMbps: 1000,
+                gamingBoost: false,
+                isWireless: true,
+                experimentalBitrateMbps: 75,
+                sessionCapMbps: WirelessFreshnessPolicy.averageBitrateMbps
+            )
+        )
+        XCTAssertEqual(staleHigh.targetMbps, 6)
+        XCTAssertEqual(staleHigh.source, .wirelessPreset)
+
+        let lowerCap = EncoderRateControlPolicy.resolve(
+            .init(
+                qualityPresetMbps: 25,
+                uiBitrateMbps: 1000,
+                gamingBoost: false,
+                isWireless: true,
+                experimentalBitrateMbps: 12,
+                sessionCapMbps: WirelessFreshnessPolicy.averageBitrateMbps
+            )
+        )
+        XCTAssertEqual(lowerCap.targetMbps, 12)
+        XCTAssertEqual(lowerCap.source, .experimental)
+    }
+
+    func testHighRefreshUSBCapsAt80MbpsWhile60HzKeepsUserBitrate() {
+        let usb120 = EncoderRateControlPolicy.resolve(
+            .init(
+                qualityPresetMbps: 6,
+                uiBitrateMbps: 1000,
+                gamingBoost: false,
+                isWireless: false,
+                experimentalBitrateMbps: nil,
+                sessionCapMbps: nil,
+                frameRate: 120
+            )
+        )
+        XCTAssertEqual(usb120.targetMbps, EncoderRateControlPolicy.highRefreshUSBCeilingMbps)
+
+        let usb60 = EncoderRateControlPolicy.resolve(
+            .init(
+                qualityPresetMbps: 6,
+                uiBitrateMbps: 1000,
+                gamingBoost: false,
+                isWireless: false,
+                experimentalBitrateMbps: nil,
+                sessionCapMbps: nil,
+                frameRate: 60
+            )
+        )
+        XCTAssertEqual(usb60.targetMbps, 1000)
+    }
 }

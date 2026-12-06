@@ -37,6 +37,23 @@ enum SessionLifetimePolicy {
         return Double(seconds) + Double(attoseconds) / 1e18
     }
 
+    /// How long the host stays up after an observed client disconnect (FIN,
+    /// RST, cable pull, or Disconnect button) before stopping the stream and
+    /// releasing the virtual display. Outlives both the USB auto-resume window
+    /// (60 s) and wireless retry budget (~23 s) so transient drops heal cleanly.
+    static let defaultDisconnectGrace: Duration = .seconds(90)
+
+    /// Pure decision for the disconnect-grace deadline: once the grace elapses
+    /// with no client returning, the host stops instead of holding an idle
+    /// virtual display forever.
+    static func shouldEndHostWithoutClient(
+        graceElapsed: Duration,
+        grace: Duration = defaultDisconnectGrace
+    ) -> Bool {
+        guard grace > .zero, graceElapsed >= .zero else { return false }
+        return graceElapsed >= grace
+    }
+
     /// Silence is measured from the last byte the *client* sent us, never from
     /// our own sends. The frame sender emits a keepalive encode on a fixed
     /// cadence regardless of whether the peer is reading, so a send-side clock

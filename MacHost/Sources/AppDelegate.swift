@@ -59,7 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentWirelessDevice: String?
     private var cancellables = Set<AnyCancellable>()
     private var statusRefreshTimer: Timer?
-    private var lastBackgroundStatusRefreshNs: UInt64 = 0
+    private var backgroundStatusCadence = USBBridgeProbeCadence()
     private var usbPresenceSession: StreamingServer.SessionEvent?
     private var usbPresencePolicy = USBPhysicalPresencePolicy()
     private var usbPresenceProbeInFlight = false
@@ -97,6 +97,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// AND that generation against the live server's current snapshot before
     /// it is allowed to touch runtime state.
     private var serverEventGate = ServerEventGate()
+    /// Main-actor deadline that ends the host session after a client left.
+    /// An observed disconnect stops StreamingServer's silence watchdog, so
+    /// without this the host would hold an idle virtual display indefinitely.
+    private var clientGoneTeardown: DispatchWorkItem?
+    /// Set only by the disconnect-grace teardown in USB mode: the host stopped
+    /// because the tablet left, so a USB replug brings it straight back with no
+    /// Mac click. Any manual stop clears it.
+    private var hostAutoRestartEligible = false
+    /// Most recent panel orientation reported by the connected client (0 =
+    /// landscape, 1 = portrait), kept so enabling "Follow tablet" mid-session
+    /// applies the tablet's current aspect immediately.
+    private var lastReportedClientOrientation: UInt8?
     /// Display transform published for StreamingServer's network queue.
     private let displayTransformStore = DisplayTransformStore()
     private var isStartingServer: Bool { startGeneration.hasInFlightStart }
@@ -182,26 +194,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     private func refreshStatusIndicators() {
         let settingsVisible = settingsWindow?.window?.isVisible == true
-        guard settingsVisible || runtime.isRunning else { return }
+        // Keep the background probe active while hostAutoRestartEligible is
+        // armed so a USB replug after disconnect-grace teardown restarts the
+        // host automatically with no Mac click.
+        guard settingsVisible || runtime.isRunning || hostAutoRestartEligible else { return }
         let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
         if settings.connectionMode == .usb, runtime.clientConnected, let server = streamingServer {
             probeUSBPhysicalPresenceIfDue(server: server)
         }
 
         // A hidden, disconnected service still checks for a replug so it can
-        // repair adb reverse, but it does not need the visible checklist's
-        // two-second cadence. Skip actively streaming sessions; a standby
-        // session's quiet socket is not proof that the USB cable and reverse
-        // mapping are still present, so it keeps the existing 10s probe cadence.
+        // repair adb reverse. After a live USB drop, poll every 2 s for 30 s
+        // while Android retries, then fall back to 10 s idle polling.
         if !settingsVisible {
             if runtime.clientConnected && !usbDisplaySleeping { return }
-            let now = DispatchTime.now().uptimeNanoseconds
-            if lastBackgroundStatusRefreshNs > 0,
-               now >= lastBackgroundStatusRefreshNs,
-               now - lastBackgroundStatusRefreshNs < 10_000_000_000 {
-                return
-            }
-            lastBackgroundStatusRefreshNs = now
+            guard backgroundStatusCadence.shouldRefresh(now: DispatchTime.now().uptimeNanoseconds) else { return }
         }
 
         // Keep the inline permission state current after the user returns from
@@ -283,14 +290,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusRefreshStartedAt = nil
 
                 // Ignore a stale USB probe that completed after a mode/port
-                // change. The next timer tick will probe the new state.
+                // change or after an active client connected.
+                let stillDisplaySleeping = self.screenCapture?.displaySleeping == true
                 guard self.settings.connectionMode == .usb,
-                      Int(self.settings.port) == port else { return }
+                      Int(self.settings.port) == port,
+                      Int(ControlPortResolver.effective(videoPort: self.settings.port)) == controlPort,
+                      !self.runtime.clientConnected || stillDisplaySleeping else { return }
 
                 if self.runtime.adbInstalled != adbInstalled { self.runtime.adbInstalled = adbInstalled }
                 if self.runtime.usbDeviceStatus != usbDeviceStatus { self.runtime.usbDeviceStatus = usbDeviceStatus }
                 if self.runtime.usbDeviceConnected != usbDeviceStatus.isConnected { self.runtime.usbDeviceConnected = usbDeviceStatus.isConnected }
                 if self.runtime.adbReverseConfigured != reverseOK { self.runtime.adbReverseConfigured = reverseOK }
+
+                // Auto-restart after the disconnect grace: the tablet returned
+                // over USB, so bring the host straight back up without popping
+                // settings or alerts if permission is still missing.
+                if self.hostAutoRestartEligible,
+                   !self.runtime.isRunning,
+                   !self.isStartingServer,
+                   self.runtime.hasScreenRecordingPermission,
+                   isConnected {
+                    self.hostAutoRestartEligible = false
+                    print("🔌 Tablet returned — restarting the host")
+                    Task { await self.startServer() }
+                }
 
                 if let serial = usbSerial,
                    self.settings.connectionMode == .usb,
@@ -340,20 +363,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     server.disconnectClientForTransportLoss(expected: event)
                 }
             }
-        }
-    }
-
-    /// Leave the listener up for the tablet's 60-second USB resume window.
-    @MainActor
-    private func scheduleUSBRemovalTeardown(event: StreamingServer.SessionEvent, server: StreamingServer) {
-        Task { @MainActor [weak self, weak server] in
-            try? await Task.sleep(for: .seconds(90))
-            guard let self, let server, self.streamingServer === server,
-                  self.runtime.isRunning, !self.runtime.clientConnected else { return }
-            let snapshot = server.currentSessionSnapshot()
-            guard snapshot.serverID == event.serverID, snapshot.generation == event.sessionGeneration,
-                  !snapshot.live else { return }
-            self.stopServer()
         }
     }
 
@@ -512,21 +521,45 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest3(settings.$rotation, settings.$flipHorizontal, settings.$flipVertical)
+        Publishers.CombineLatest4(
+            settings.$rotation, settings.$flipHorizontal, settings.$flipVertical, settings.$followTabletOrientation
+        )
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] rotation, flipHorizontal, flipVertical in
-                guard let self = self else { return }
-                // Published for StreamingServer's network queue, which reads it
-                // in onCodecNegotiated and cannot hop to the main actor.
-                self.displayTransformStore.update(
-                    rotation: rotation,
-                    flipHorizontal: flipHorizontal,
-                    flipVertical: flipVertical
-                )
-                guard self.runtime.isRunning else { return }
-                print("🔄 Display transform changed: \(rotation)°, h=\(flipHorizontal), v=\(flipVertical)")
-                self.streamingServer?.updateDisplayTransform(rotation: rotation, flipHorizontal: flipHorizontal, flipVertical: flipVertical)
+            .sink { [weak self] rotation, flipHorizontal, flipVertical, followTablet in
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    // In follow mode the display geometry tracks the tablet, so
+                    // the render transform stays unrotated regardless of what
+                    // the manual rotation buttons hold.
+                    let effectiveRotation = followTablet ? 0 : rotation
+                    // Published for StreamingServer's network queue, which reads
+                    // it in onCodecNegotiated and cannot hop to the main actor.
+                    self.displayTransformStore.update(
+                        rotation: effectiveRotation,
+                        flipHorizontal: flipHorizontal,
+                        flipVertical: flipVertical
+                    )
+                    guard self.runtime.isRunning else { return }
+                    print("🔄 Display transform changed: \(effectiveRotation)°, h=\(flipHorizontal), v=\(flipVertical)")
+                    self.streamingServer?.updateDisplayTransform(rotation: effectiveRotation, flipHorizontal: flipHorizontal, flipVertical: flipVertical)
+                    if followTablet {
+                        if let reported = self.lastReportedClientOrientation {
+                            self.handleClientOrientation(reported)
+                        }
+                    } else if let vdm = self.virtualDisplayManager,
+                              let server = self.streamingServer {
+                        let desiredPortrait = (rotation == 90 || rotation == 270)
+                        if vdm.isPortrait != desiredPortrait {
+                            do {
+                                try vdm.setDisplayOrientation(portrait: desiredPortrait)
+                                server.renotifyCodec()
+                            } catch {
+                                debugLog("⚠️ Failed to restore manual display orientation: \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                }
             }
             .store(in: &cancellables)
 
@@ -650,8 +683,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc func showSettings() {
-        settingsWindow?.present()
         NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.present()
         Task { @MainActor [weak self] in
             self?.refreshStatusIndicators()
         }
@@ -844,7 +877,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 transform: DisplayTransformStore.Transform
             ) in
                 let transform = DisplayTransformStore.Transform(
-                    rotation: self.settings.rotation,
+                    rotation: self.settings.followTabletOrientation ? 0 : self.settings.rotation,
                     flipHorizontal: self.settings.flipHorizontal,
                     flipVertical: self.settings.flipVertical
                 )
@@ -1004,7 +1037,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self, let server, let capture,
                           self.streamingServer === server, self.screenCapture === capture else { return }
                     server.setDisplaySleeping(sleeping)
-                    if sleeping { self.releaseActiveInput() }
+                    if sleeping {
+                        self.releaseActiveInput()
+                        self.performance.currentFPS = 0
+                        self.performance.currentBitrate = 0
+                        self.brightnessMonitor?.stop()
+                    } else {
+                        self.brightnessMonitor?.start()
+                    }
                 }
                 server.setDisplaySleeping(capture.displaySleeping)
                 self.serverEventGate.adopt(server)
@@ -1022,6 +1062,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self, weak capture, weak server] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
+                    // A client arrived before the disconnect grace expired:
+                    // cancel the pending host teardown.
+                    self.cancelClientGoneTeardown()
+                    self.hostAutoRestartEligible = false
                     // If the no-client idle policy paused capture, resume it at
                     // the connection boundary instead of waiting for the next
                     // monitor tick. The cached replay/keyframe then has a live
@@ -1071,22 +1115,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             server.onKeyframeRequested = { [weak capture] force in
                 capture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
+            server.onClientOrientation = { [weak self] orientation in
+                Task { @MainActor [weak self] in
+                    self?.handleClientOrientation(orientation)
+                }
+            }
 
-            server.onClientDisconnected = { [weak self, weak server] event, reason in
-                Task { @MainActor [weak self, weak server] in
+            server.onClientDisconnected = { [weak self] event, reason in
+                Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     self.releaseActiveInput()
                     self.nightShiftMirror.clientDisconnected(sessionGeneration: event.sessionGeneration)
                     self.usbPresenceSession = nil
+                    self.lastReportedClientOrientation = nil
+                    // Captured before clearing: markDisconnected() can fire for
+                    // rejected connections that never became a live client. Only
+                    // a client that actually connected arms the auto-off grace.
+                    let hadClient = self.runtime.clientConnected
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
-                    if reason == .usbRemoved, let server {
+                    if sessionMode == .usb {
+                        self.backgroundStatusCadence.beginRecovery(now: DispatchTime.now().uptimeNanoseconds)
+                        self.refreshStatusIndicators()
+                    }
+                    if reason == .usbRemoved {
                         self.screenCapture?.pauseForIdle()
                         self.performance.currentFPS = 0
                         self.performance.currentBitrate = 0
-                        self.scheduleUSBRemovalTeardown(event: event, server: server)
+                    }
+                    if hadClient || reason == .usbRemoved {
+                        self.scheduleClientGoneTeardown()
                     }
                 }
             }
@@ -1296,6 +1356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// destroy a session a newer start already published.
     @MainActor
     private func tearDown(_ attempt: StartAttempt, clearingSettings: Bool = true) {
+        cancelClientGoneTeardown()
         attempt.idleSleepMonitor?.stop()
         attempt.brightnessMonitor?.stop()
         attempt.screenCapture?.stopStreaming()
@@ -1318,6 +1379,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         usbPresenceSession = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()
         lastUSBPresenceProbe = nil
+        lastReportedClientOrientation = nil
         releaseActiveInput()
         nightShiftMirror.releaseNow()
         runtime.isRunning = false
@@ -1339,11 +1401,93 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         runtime.currentWirelessDevice = nil
     }
 
+    /// Configurable disconnect grace (`SideScreen_disconnectGraceSecs`).
+    /// Setting 0 disables automatic host shutdown after an observed disconnect.
+    @MainActor
+    private var disconnectGraceSeconds: Double {
+        if let stored = UserDefaults.standard.object(forKey: "SideScreen_disconnectGraceSecs") {
+            let secs = (stored as? NSNumber)?.doubleValue ?? 0
+            if secs >= 0 { return secs }
+        }
+        let (seconds, _) = SessionLifetimePolicy.defaultDisconnectGrace.components
+        return Double(seconds)
+    }
+
+    /// Stop the stream and release the virtual display once the disconnect
+    /// grace elapses with no client returning. In USB mode, mark the host
+    /// eligible to auto-restart as soon as the tablet is plugged back in.
+    @MainActor
+    private func scheduleClientGoneTeardown() {
+        cancelClientGoneTeardown()
+        // A headless Wi-Fi host configured to auto-start on launch has no USB
+        // replug trigger to bring it back up, so leave it listening.
+        if settings.connectionMode == .wireless && settings.autoStartStreamingOnLaunch {
+            debugLog("👋 Client disconnected; keeping headless wireless auto-start host alive")
+            return
+        }
+        let grace = disconnectGraceSeconds
+        guard grace > 0 else {
+            debugLog("👋 Client disconnected; host auto-off disabled (grace=0)")
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.runtime.isRunning, !self.runtime.clientConnected else { return }
+                print("👋 No client for \(Int(grace))s — turning the host off")
+                let restartOnReplug = self.settings.connectionMode == .usb
+                self.stopServer()
+                self.hostAutoRestartEligible = restartOnReplug
+            }
+        }
+        clientGoneTeardown = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + grace, execute: work)
+    }
+
+    @MainActor
+    private func cancelClientGoneTeardown() {
+        clientGoneTeardown?.cancel()
+        clientGoneTeardown = nil
+    }
+
+    /// Handle the tablet's panel orientation report (0 = landscape, 1 = portrait).
+    /// When follow mode is enabled, transpose the virtual display mode so macOS
+    /// reflows windows into the new aspect, rebuild the encoder, and push the
+    /// updated display config to Android.
+    @MainActor
+    private func handleClientOrientation(_ orientation: UInt8) {
+        lastReportedClientOrientation = orientation
+        guard settings.followTabletOrientation else {
+            debugLog("Tablet orientation \(orientation) ignored — follow disabled")
+            return
+        }
+        guard let vdm = virtualDisplayManager,
+              let server = streamingServer,
+              runtime.isRunning else { return }
+        let portrait = orientation == 1
+        guard vdm.isPortrait != portrait else { return }
+        do {
+            try vdm.setDisplayOrientation(portrait: portrait)
+        } catch {
+            debugLog("⚠️ Display reorientation to \(portrait ? "portrait" : "landscape") failed: \(error.localizedDescription)")
+            return
+        }
+        displayTransformStore.update(DisplayTransformStore.Transform(
+            rotation: 0,
+            flipHorizontal: settings.flipHorizontal,
+            flipVertical: settings.flipVertical
+        ))
+        server.renotifyCodec()
+    }
+
     /// Main actor: StreamingServer.stop() `sync`s onto networkQueue,
     /// controlQueue, frameQueue and receiveQueue, so it must not be called from
     /// inside one of them, and the run-loop monitors it stops are main-owned.
     @MainActor
     func stopServer() {
+        // Any explicit stop withdraws pending USB-replug auto-restart; only the
+        // disconnect-grace closure arms it right after this teardown finishes.
+        hostAutoRestartEligible = false
         // Cancel an in-flight start (its display-creation window is ~55 s) and
         // free the latch so the next Start click is accepted immediately.
         startGeneration.cancel()
@@ -1992,8 +2136,12 @@ extension AppDelegate: NSMenuDelegate {
             statusTitle = "🟡 Starting SideTab…"
         } else if runtime.isRunning {
             if runtime.clientConnected {
-                let device = runtime.currentWirelessDevice ?? "tablet"
-                statusTitle = "🟢 Connected — \(device)"
+                if screenCapture?.displaySleeping == true {
+                    statusTitle = "🟡 Paused — Mac display asleep"
+                } else {
+                    let device = runtime.currentWirelessDevice ?? "tablet"
+                    statusTitle = "🟢 Connected — \(device)"
+                }
             } else {
                 statusTitle = "🟡 Waiting for tablet on port \(settings.port)"
             }
@@ -2311,5 +2459,27 @@ enum BackgroundProbeWatchdog {
     ) -> Bool {
         guard let startedAt else { return false }
         return now.timeIntervalSince(startedAt) >= staleAfter
+    }
+}
+
+/// Temporary fast USB bridge polling after a live USB session drops. Sustained
+/// idle polling still runs every 10 seconds when the settings window is hidden.
+struct USBBridgeProbeCadence {
+    private var lastRefresh: UInt64?
+    private var recoveryStarted: UInt64?
+
+    mutating func beginRecovery(now: UInt64) {
+        recoveryStarted = now
+        lastRefresh = nil
+    }
+
+    mutating func shouldRefresh(now: UInt64) -> Bool {
+        // Cover Android's first ~30 seconds of reconnect attempts without
+        // polling fast forever when the cable stays unplugged.
+        let recovering = recoveryStarted.map { now >= $0 && now - $0 < 30_000_000_000 } ?? false
+        let interval: UInt64 = recovering ? 2_000_000_000 : 10_000_000_000
+        if let lastRefresh, now >= lastRefresh, now - lastRefresh < interval { return false }
+        lastRefresh = now
+        return true
     }
 }

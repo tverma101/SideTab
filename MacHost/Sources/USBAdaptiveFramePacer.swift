@@ -133,12 +133,24 @@ final class USBAdaptiveFramePacer {
         lock.lock()
         defer { lock.unlock() }
 
-        // Missing dirty metadata must fail open: never guess that a frame is
-        // redundant. Synthetic pixel experiments also bypass the pacer because
-        // their changes happen after ScreenCaptureKit produced dirty metadata.
-        if !adaptiveEnabled || mutatesCapturedPixels || frameHasChanges == nil {
+        // Synthetic pixel experiments bypass the pacer because their changes
+        // happen after ScreenCaptureKit produced dirty metadata.
+        if !adaptiveEnabled || mutatesCapturedPixels {
             noteSent(nowNs: nowNs, changed: frameHasChanges != false, targetFPS: maxFPS)
             return Decision(skip: false, targetFPS: maxFPS, phase: .bypass)
+        }
+
+        // Missing metadata must not be treated as a clean frame (that would
+        // freeze a desktop whose dirty rects failed to decode), nor disable
+        // load-controller downshifts (e.g. 120 -> 60). Pace at motionTargetFPS.
+        if frameHasChanges == nil {
+            state.initialized = true
+            let skip = shouldSkipForCadence(targetFPS: motionTargetFPS, maxFPS: maxFPS, nowNs: nowNs)
+            if !skip {
+                state.lastSentNs = nowNs
+                state.lastChangedNs = nowNs
+            }
+            return Decision(skip: skip, targetFPS: motionTargetFPS, phase: .active)
         }
 
         if state.forceNext {

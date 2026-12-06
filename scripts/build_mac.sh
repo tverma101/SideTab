@@ -138,3 +138,20 @@ ln -s "SideScreen-$VERSION/$BUILD_ID" "$CURRENT_LINK"
 echo "DMG: $DMG_PATH"
 echo "Latest DMG: $CURRENT_LINK/SideScreen-${VERSION}-mac-universal.dmg"
 echo "Manifest: $OUTPUT_DIR/BUILD-MANIFEST.txt"
+
+# Prune older DMG build snapshots under dist/SideScreen-<version>/ so local
+# builds do not accumulate indefinitely. Names are UTC-timestamp prefixed, so
+# reverse lexicographic order keeps the newest copies.
+KEEP_SNAPSHOTS="${SIDESCREEN_KEEP_SNAPSHOTS:-10}"
+if ! [[ "$KEEP_SNAPSHOTS" =~ ^[0-9]+$ ]] || [ "$KEEP_SNAPSHOTS" -lt 1 ]; then
+    KEEP_SNAPSHOTS=1
+fi
+DIST_VERSION_DIR="$ROOT_DIR/dist/SideScreen-${VERSION}"
+if [ -d "$DIST_VERSION_DIR" ]; then
+    while IFS= read -r old_snapshot; do
+        [ -n "$old_snapshot" ] || continue
+        rm -rf "${DIST_VERSION_DIR:?}/${old_snapshot}"
+        echo "Pruned old build snapshot: $old_snapshot"
+    done < <(find "$DIST_VERSION_DIR" -mindepth 1 -maxdepth 1 -type d \
+        ! -name "$BUILD_ID" -exec basename {} \; | sort -r | tail -n +"$((KEEP_SNAPSHOTS + 1))")
+fi

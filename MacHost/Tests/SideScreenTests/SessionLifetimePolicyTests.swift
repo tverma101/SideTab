@@ -98,6 +98,47 @@ final class SessionLifetimePolicyTests: XCTestCase {
         )
     }
 
+    // MARK: - Disconnect grace
+
+    func testDisconnectGraceOutlivesClientResumeBudgets() {
+        XCTAssertGreaterThanOrEqual(
+            SessionLifetimePolicy.defaultDisconnectGrace.components.seconds, 60
+        )
+        XCTAssertLessThanOrEqual(
+            SessionLifetimePolicy.defaultDisconnectGrace.components.seconds, 180
+        )
+    }
+
+    func testHostEndsAfterDisconnectGraceElapses() {
+        XCTAssertTrue(
+            SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(90))
+        )
+        XCTAssertTrue(
+            SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(300))
+        )
+    }
+
+    func testHostSurvivesInsideDisconnectGrace() {
+        for seconds in [0, 1, 30, 60, 89] {
+            XCTAssertFalse(
+                SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(seconds)),
+                "ended the host after only \(seconds)s without a client"
+            )
+        }
+    }
+
+    func testNonPositiveDisconnectGraceDisablesAutoEnd() {
+        XCTAssertFalse(
+            SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .zero)
+        )
+        XCTAssertFalse(
+            SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(-1))
+        )
+        XCTAssertFalse(
+            SessionLifetimePolicy.shouldEndHostWithoutClient(graceElapsed: .seconds(120), grace: .zero)
+        )
+    }
+
     // MARK: - Sleep semantics
 
     /// The deadline is a real-world promise, so the measured duration has to

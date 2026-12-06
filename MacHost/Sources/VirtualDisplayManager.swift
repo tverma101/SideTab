@@ -19,6 +19,11 @@ class VirtualDisplayManager {
         var observer: NSObjectProtocol?
         var mirroringEnabled = false
         var pointsSize: CGSize = .zero
+        /// Geometry resolved at creation, kept so mid-session orientation swaps
+        /// can rebuild the exact mode list transposed.
+        var geometry: VirtualDisplayLimits.Geometry?
+        var hiDPI = false
+        var isPortrait = false
     }
 
     /// createDisplay runs on a task-pool thread while the screen-parameters
@@ -69,8 +74,11 @@ class VirtualDisplayManager {
         // Create display descriptor
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.name = name
-        descriptor.maxPixelsWide = UInt32(geometry.pixelsWide)
-        descriptor.maxPixelsHigh = UInt32(geometry.pixelsHigh)
+        // Cover both landscape and portrait so mid-session orientation swaps
+        // are never rejected for exceeding maxPixelsWide / maxPixelsHigh.
+        let maxDim = UInt32(max(geometry.pixelsWide, geometry.pixelsHigh))
+        descriptor.maxPixelsWide = maxDim
+        descriptor.maxPixelsHigh = maxDim
         descriptor.sizeInMillimeters = geometry.sizeInMillimeters
 
         let productID = VirtualDisplayLimits.productID(
@@ -101,20 +109,12 @@ class VirtualDisplayManager {
         // live on macOS 27, the same pair opens at 1400x876 Retina at 220 PPI
         // and at 2800x1752 1x at 110 PPI. For a display it has seen, macOS
         // restores the mode it saved, whatever the density.
-        var modes: [CGVirtualDisplayMode] = []
-        if hiDPI {
-            modes.append(CGVirtualDisplayMode(
-                width: UInt32(geometry.pixelsWide),
-                height: UInt32(geometry.pixelsHigh),
-                refreshRate: geometry.refreshRate
-            ))
-        }
-        modes.append(CGVirtualDisplayMode(
-            width: UInt32(geometry.pointsWide),
-            height: UInt32(geometry.pointsHigh),
-            refreshRate: geometry.refreshRate
-        ))
-        settings.modes = modes
+        let initialPortrait = geometry.pointsHigh > geometry.pointsWide
+        settings.modes = Self.modeList(
+            geometry: geometry,
+            hiDPI: hiDPI,
+            portrait: initialPortrait
+        )
 
         // Create virtual display
         guard let display = CGVirtualDisplay(descriptor: descriptor) else {
@@ -126,6 +126,9 @@ class VirtualDisplayManager {
             $0.descriptor = descriptor
             $0.settings = settings
             $0.pointsSize = CGSize(width: geometry.pointsWide, height: geometry.pointsHigh)
+            $0.geometry = geometry
+            $0.hiDPI = hiDPI
+            $0.isPortrait = initialPortrait
         }
 
         // Apply settings
@@ -141,6 +144,85 @@ class VirtualDisplayManager {
         debugLog("✅ Virtual display created: \(modeDesc) @ \(geometry.refreshRate)Hz, \(Int(geometry.pixelsPerInch)) PPI (ID: \(display.displayID), serial \(descriptor.serialNum))")
 
         registerScreenParamsObserver()
+    }
+
+    /// Build the mode list for the requested orientation, normalized so
+    /// `portrait == false` is always landscape (`long x short`) and
+    /// `portrait == true` is always portrait (`short x long`) regardless of
+    /// which orientation the display was initially created in.
+    static func modeDimensions(
+        geometry: VirtualDisplayLimits.Geometry,
+        portrait: Bool
+    ) -> (pointsWide: Int, pointsHigh: Int, pixelsWide: Int, pixelsHigh: Int) {
+        let longPoints = max(geometry.pointsWide, geometry.pointsHigh)
+        let shortPoints = min(geometry.pointsWide, geometry.pointsHigh)
+        let longPixels = max(geometry.pixelsWide, geometry.pixelsHigh)
+        let shortPixels = min(geometry.pixelsWide, geometry.pixelsHigh)
+        if portrait {
+            return (shortPoints, longPoints, shortPixels, longPixels)
+        }
+        return (longPoints, shortPoints, longPixels, shortPixels)
+    }
+
+    private static func modeList(
+        geometry: VirtualDisplayLimits.Geometry,
+        hiDPI: Bool,
+        portrait: Bool
+    ) -> [CGVirtualDisplayMode] {
+        let dims = modeDimensions(geometry: geometry, portrait: portrait)
+        var modes: [CGVirtualDisplayMode] = []
+        if hiDPI {
+            modes.append(CGVirtualDisplayMode(
+                width: UInt32(dims.pixelsWide),
+                height: UInt32(dims.pixelsHigh),
+                refreshRate: geometry.refreshRate
+            ))
+        }
+        modes.append(CGVirtualDisplayMode(
+            width: UInt32(dims.pointsWide),
+            height: UInt32(dims.pointsHigh),
+            refreshRate: geometry.refreshRate
+        ))
+        return modes
+    }
+
+    /// Whether the virtual display is currently in a portrait mode.
+    var isPortrait: Bool {
+        state.withLock { $0.isPortrait }
+    }
+
+    /// Transpose the virtual display between landscape and portrait mid-session
+    /// by applying the orientation's mode list. The display object, serial, and
+    /// saved position survive — only the mode changes, so macOS reflows windows
+    /// into the new aspect. No-op when already in the requested orientation.
+    func setDisplayOrientation(portrait: Bool) throws {
+        let (display, geometry, hiDPI, currentPortrait) = state.withLock { state -> (CGVirtualDisplay?, VirtualDisplayLimits.Geometry?, Bool, Bool) in
+            (state.display, state.geometry, state.hiDPI, state.isPortrait)
+        }
+        guard let display else {
+            throw VirtualDisplayError.creationFailed("No virtual display to reorient")
+        }
+        guard let geometry else {
+            throw VirtualDisplayError.creationFailed("No stored geometry to reorient with")
+        }
+        guard currentPortrait != portrait else { return }
+
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = hiDPI ? 1 : 0
+        settings.modes = Self.modeList(geometry: geometry, hiDPI: hiDPI, portrait: portrait)
+
+        guard display.apply(settings) else {
+            throw VirtualDisplayError.settingsApplyFailed(
+                "Failed to apply \(portrait ? "portrait" : "landscape") mode"
+            )
+        }
+        let dims = Self.modeDimensions(geometry: geometry, portrait: portrait)
+        state.withLock {
+            $0.settings = settings
+            $0.isPortrait = portrait
+            $0.pointsSize = CGSize(width: dims.pointsWide, height: dims.pointsHigh)
+        }
+        debugLog("✅ Virtual display reoriented to \(portrait ? "portrait" : "landscape") (\(dims.pointsWide)x\(dims.pointsHigh))")
     }
 
     /// Re-assert the physical-main invariant on every display-topology change:

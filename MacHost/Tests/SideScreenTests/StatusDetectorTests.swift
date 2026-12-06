@@ -2,6 +2,22 @@ import XCTest
 @testable import SideScreen
 
 final class StatusDetectorTests: XCTestCase {
+    func testUsbDropProbesImmediatelyAndKeepsFastPollingUntilTheRetryWindowPasses() {
+        var cadence = USBBridgeProbeCadence()
+        let second: UInt64 = 1_000_000_000
+        func at(_ seconds: UInt64) -> UInt64 { seconds * second }
+
+        XCTAssertTrue(cadence.shouldRefresh(now: at(0)))
+        XCTAssertFalse(cadence.shouldRefresh(now: at(2)))
+        cadence.beginRecovery(now: at(2))
+        XCTAssertTrue(cadence.shouldRefresh(now: at(2)))
+        XCTAssertFalse(cadence.shouldRefresh(now: at(3)))
+        XCTAssertTrue(cadence.shouldRefresh(now: at(4)))
+        XCTAssertTrue(cadence.shouldRefresh(now: at(30)))
+        XCTAssertFalse(cadence.shouldRefresh(now: at(32)))
+        XCTAssertTrue(cadence.shouldRefresh(now: at(40)))
+    }
+
     func testLiveStreamWithoutPhysicalSerialDoesNotClaimUsbDetection() {
         let live = ADBUSBDeviceStatus.connected(serial: nil)
         XCTAssertEqual(live.label, "Stream active")

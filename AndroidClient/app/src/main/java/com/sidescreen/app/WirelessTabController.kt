@@ -233,6 +233,17 @@ class WirelessTabController(
         }
     }
 
+    /**
+     * Cancel any in-flight Bonjour discovery recovery when superseded by a
+     * newer user action (USB connect, USB auto-resume, fresh wireless connect,
+     * or explicit disconnect), so a late resolve callback cannot hijack the
+     * newer session.
+     */
+    fun cancelDiscoveryRecovery() {
+        discoveryRecoveryInFlight = false
+        discovery.cancel()
+    }
+
     fun onConnectError(error: StreamClient.WirelessConnectError) {
         val cached = cachedEntry()
         when (error) {

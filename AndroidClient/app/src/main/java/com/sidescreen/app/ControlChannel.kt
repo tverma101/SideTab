@@ -180,8 +180,27 @@ class ControlChannel(
     // ByteBuffer + ByteArray pair for every packet and wake the GC mid-stroke.
     private val pingPacketScratch = ByteArray(9)
     private val keyframePacketScratch = ByteArray(2)
+    private val orientationPacketScratch = ByteArray(2)
     private val touchPacketScratch = ByteArray(22)
     private val stylusPacketScratch = ByteArray(StylusProtocol.EVENT_SIZE)
+
+    /** Latest panel orientation awaiting a connected control socket; survives
+     *  control-channel reconnects so the host re-receives it after a blip. */
+    @Volatile
+    private var pendingOrientationPortrait: Boolean? = null
+
+    /** True while the Mac host is in display sleep / screen lock standby.
+     *  Parks the control reconnect loop until the host wakes. */
+    @Volatile
+    private var hostIdle: Boolean = false
+
+    fun setHostIdle(idle: Boolean) {
+        val changed = hostIdle != idle
+        hostIdle = idle
+        if (changed && !idle) {
+            wakeConnectionLoop()
+        }
+    }
 
     val isConnected: Boolean
         get() = tcpActive
@@ -209,6 +228,10 @@ class ControlChannel(
         var lastConnectedAtNs = 0L
         try {
             while (isLoopActive(loopToken)) {
+                if (hostIdle) {
+                    sleepInterruptibly(HEALTH_POLL_MS)
+                    continue
+                }
                 if (!tcpActive) {
                     if (lastConnectedAtNs != 0L) {
                         val livedNs = System.nanoTime() - lastConnectedAtNs
@@ -395,6 +418,9 @@ class ControlChannel(
                 DiagLog.log("CC", "Control channel ACTIVE mode=tcp generation=$installedGeneration")
                 declareBrightnessSupport()
                 declareStylusSupport()
+                pendingOrientationPortrait?.let { portrait ->
+                    sendOrientation(portrait)
+                }
                 Thread({ tcpReadLoop(candidate, installedGeneration) }, "ControlTcpThread")
                     .apply {
                         isDaemon = true
@@ -735,6 +761,40 @@ class ControlChannel(
         }
     }
 
+    /** Record desired panel orientation synchronously before dispatching the
+     *  blocking socket write on a background thread. */
+    fun setPendingOrientation(portrait: Boolean) {
+        pendingOrientationPortrait = portrait
+    }
+
+    /**
+     * Report the tablet's panel orientation to the host (0 = landscape,
+     * 1 = portrait) over the control channel only (tag 19). Old hosts skip
+     * unknown control tags one byte at a time, and neither payload value is a
+     * known control tag, keeping the stream aligned.
+     */
+    fun sendOrientation(
+        portrait: Boolean,
+        expectedSessionGeneration: Long? = null,
+    ): Boolean {
+        pendingOrientationPortrait = portrait
+        val transport = activeTransport() ?: return false
+        synchronized(sendLock) {
+            if (expectedSessionGeneration != null && sessionGeneration != expectedSessionGeneration) return true
+            if (!isTransportCurrent(transport)) return false
+            return try {
+                orientationPacketScratch[0] = MESSAGE_CLIENT_ORIENTATION.toByte()
+                orientationPacketScratch[1] = if (portrait) 1 else 0
+                writeControlLocked(transport, orientationPacketScratch, 0, orientationPacketScratch.size)
+                true
+            } catch (e: Exception) {
+                DiagLog.log("CC", "Control orientation write failed: ${e.javaClass.simpleName}: ${e.message}")
+                markTcpInactive(transport.socket)
+                false
+            }
+        }
+    }
+
     fun sendTouch(
         x: Float,
         y: Float,
@@ -888,6 +948,8 @@ class ControlChannel(
         const val MESSAGE_TOUCH = 2
         const val MESSAGE_PING = 4
         const val MESSAGE_KEYFRAME_REQUEST = 7
+        /** [type 19][orientation] — 0 = landscape, 1 = portrait. */
+        const val MESSAGE_CLIENT_ORIENTATION = 19
         val BRIGHTNESS_CAPABILITY = byteArrayOf(3)
         val STYLUS_CAPABILITY = byteArrayOf(StylusProtocol.CLIENT_SUPPORTS_STYLUS.toByte())
 

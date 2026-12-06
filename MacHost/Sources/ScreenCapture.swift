@@ -766,13 +766,14 @@ class ScreenCapture {
     // MARK: - Stream setup
 
     static func minimumFrameInterval(targetFPS: Int, displayFPS: Int, connectionMode: ConnectionMode) -> CMTime {
-        // When targetFPS matches the virtual display's native refresh rate (on
-        // either USB or Wi-Fi), a 1/targetFPS minimum can alias against vsync
-        // and drop slightly early changed frames (~50 fps on 60 Hz). Giving
-        // ScreenCaptureKit 2x sampling headroom eliminates that aliasing while
-        // the display and dirty-rect gate still bound actual frame production.
-        let samplingFPS = targetFPS == displayFPS ? targetFPS * 2 : targetFPS
-        return CMTime(value: 1, timescale: CMTimeScale(max(1, samplingFPS)))
+        // A minimum equal to the display period (or a divisor of it) aliases
+        // against vsync: measured live, a 1/60s interval on a 120 Hz virtual
+        // display delivered frames a beat late (16-18 ms capture-to-output age
+        // on near-static content). Sampling at 2x targetFPS on every transport
+        // decouples the capture clock from the display clock; the pacer and
+        // dirty-rect gate still drop redundant frames before encoding.
+        let samplingFPS = max(1, targetFPS) * 2
+        return CMTime(value: 1, timescale: CMTimeScale(samplingFPS))
     }
 
     /// Builds a fully wired stream and hands ownership to the caller. Nothing
@@ -1839,6 +1840,9 @@ class ScreenCapture {
     // MARK: - Settings update
 
     func updateEncoderSettings(bitrateMbps: Int, quality: String, gamingBoost: Bool) {
+        currentBitrateMbps = bitrateMbps
+        currentQuality = quality
+        currentGamingBoost = gamingBoost
         encoder?.updateSettings(bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost)
     }
 
@@ -1856,11 +1860,11 @@ class ScreenCapture {
     /// when either changes the encode setup (a codec switch, or a ceiling
     /// that alters the encode dimensions — issue #41).
     func negotiate(codec newCodec: StreamCodec, clientLimit: (width: Int, height: Int)?) {
-        let (previousCodec, hasEncoder) = sessionLock.withLock { state -> (StreamCodec, Bool) in
+        let (previousCodec, activeEncodeSize) = sessionLock.withLock { state -> (StreamCodec, (width: Int, height: Int)?) in
             let prev = state.codec
-            return (prev, state.encoder != nil)
+            let size = state.encoder.map { (width: $0.width, height: $0.height) }
+            return (prev, size)
         }
-        let sizeBefore = encodeSize(for: previousCodec)
         let codecChanged = newCodec != previousCodec
         if codecChanged {
             debugLog("Switching stream codec: \(previousCodec) -> \(newCodec)")
@@ -1870,7 +1874,7 @@ class ScreenCapture {
             state.clientDecodeLimit = clientLimit
         }
 
-        guard hasEncoder else { return }  // not streaming yet; startStreaming will pick both up
+        guard let sizeBefore = activeEncodeSize else { return }  // not streaming yet; startStreaming will pick both up
 
         let sizeAfter = encodeSize(for: newCodec)
         guard codecChanged || sizeBefore != sizeAfter else { return }
@@ -1890,6 +1894,11 @@ class ScreenCapture {
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe, transportGeneration: transportGeneration)
         }
         newEncoder.requestKeyframe()
+        // Detach the retired encoder's callback before installing the
+        // replacement so an already-in-flight VideoToolbox output from the old
+        // session cannot interleave behind the new encoder's IDR.
+        let previousEncoder = encoder
+        previousEncoder?.onEncodedFrame = nil
         encoder = newEncoder
         // The dirty-rect gate and the USB pacer both drop clean frames. This
         // is the same contract as requestKeyframe(): the next captured frame

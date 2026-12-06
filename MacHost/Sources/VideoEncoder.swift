@@ -114,8 +114,8 @@ class VideoEncoder {
         var lastSafetyAttemptNs: UInt64? = nil
     }
 
-    private let width: Int
-    private let height: Int
+    let width: Int
+    let height: Int
     let codec: StreamCodec
     private let maxBitrateMbps: Int?
     private let wireless: Bool
@@ -384,6 +384,11 @@ class VideoEncoder {
         switch outcome {
         case .noSession:
             hdrSignalled = false
+            // A forced IDR owed to the client must survive a concurrent
+            // session swap so the very next frame after the swap carries it.
+            if shouldForceKeyframe {
+                stateLock.withLock { state in state.pendingForceKeyframe = true }
+            }
             releaseSubmittedFrame(serial: inserted.serial)
         case let .submitted(status, serial, signalled) where status != noErr:
             hdrSignalled = signalled
@@ -603,7 +608,8 @@ class VideoEncoder {
                 experimentalBitrateMbps: expBitrate,
                 sessionCapMbps: isWireless
                     ? WirelessFreshnessPolicy.averageBitrateMbps
-                    : maxBitrateMbps
+                    : maxBitrateMbps,
+                frameRate: config.frameRate
             )
         )
         let targetMbps = rateControl.targetMbps

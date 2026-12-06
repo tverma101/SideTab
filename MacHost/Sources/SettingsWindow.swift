@@ -228,47 +228,64 @@ struct SettingsView: View {
 
                                 // Rotation
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text("Rotation")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.secondary)
-
-                                    HStack(spacing: 12) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
-                                                .frame(width: 80, height: 50)
-                                                .scaleEffect(x: settings.flipHorizontal ? -1 : 1, y: settings.flipVertical ? -1 : 1)
-                                                .rotationEffect(.degrees(Double(settings.rotation)))
-
-                                            Text(settings.rotation == 90 || settings.rotation == 270 ? "Portrait" : "Landscape")
-                                                .font(.system(size: 8))
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Rotation")
+                                                .font(.system(size: 11))
                                                 .foregroundColor(.secondary)
+                                            Text(settings.followTabletOrientation
+                                                 ? "Follows the tablet automatically"
+                                                 : "Set manually below")
+                                                .font(.system(size: 10))
+                                                .foregroundColor(.secondary.opacity(0.7))
                                         }
-                                        .frame(width: 100, height: 80)
+                                        Spacer()
+                                        Toggle("Follow tablet", isOn: $settings.followTabletOrientation)
+                                            .toggleStyle(.switch)
+                                            .controlSize(.mini)
+                                            .labelsHidden()
+                                    }
 
-                                        VStack(spacing: 6) {
-                                            HStack(spacing: 6) {
-                                                RotationButton(degrees: 270, label: "270", isSelected: settings.rotation == 270) {
-                                                    settings.rotation = 270
-                                                }
-                                                RotationButton(degrees: 0, label: "0", isSelected: settings.rotation == 0) {
-                                                    settings.rotation = 0
-                                                }
-                                                RotationButton(degrees: 90, label: "90", isSelected: settings.rotation == 90) {
-                                                    settings.rotation = 90
-                                                }
+                                    if !settings.followTabletOrientation {
+                                        HStack(spacing: 12) {
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
+                                                    .frame(width: 80, height: 50)
+                                                    .scaleEffect(x: settings.flipHorizontal ? -1 : 1, y: settings.flipVertical ? -1 : 1)
+                                                    .rotationEffect(.degrees(Double(settings.rotation)))
+
+                                                Text(settings.rotation == 90 || settings.rotation == 270 ? "Portrait" : "Landscape")
+                                                    .font(.system(size: 8))
+                                                    .foregroundColor(.secondary)
                                             }
-                                            HStack(spacing: 6) {
-                                                Spacer()
-                                                RotationButton(degrees: 180, label: "180", isSelected: settings.rotation == 180) {
-                                                    settings.rotation = 180
+                                            .frame(width: 100, height: 80)
+
+                                            VStack(spacing: 6) {
+                                                HStack(spacing: 6) {
+                                                    RotationButton(degrees: 270, label: "270", isSelected: settings.rotation == 270) {
+                                                        settings.rotation = 270
+                                                    }
+                                                    RotationButton(degrees: 0, label: "0", isSelected: settings.rotation == 0) {
+                                                        settings.rotation = 0
+                                                    }
+                                                    RotationButton(degrees: 90, label: "90", isSelected: settings.rotation == 90) {
+                                                        settings.rotation = 90
+                                                    }
                                                 }
-                                                Spacer()
+                                                HStack(spacing: 6) {
+                                                    Spacer()
+                                                    RotationButton(degrees: 180, label: "180", isSelected: settings.rotation == 180) {
+                                                        settings.rotation = 180
+                                                    }
+                                                    Spacer()
+                                                }
                                             }
                                         }
                                     }
 
-                                    if settings.rotation == 90 || settings.rotation == 270 {
+                                    if !settings.followTabletOrientation,
+                                       settings.rotation == 90 || settings.rotation == 270 {
                                         Text("Display will be in portrait mode")
                                             .font(.system(size: 10))
                                             .foregroundColor(.accentColor)
@@ -1123,7 +1140,7 @@ struct RotationButton: View {
 // MARK: - Display Settings
 
 class DisplaySettings: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let keyPrefix = "SideScreen_"
 
     // Defaults, in one place. The refresh rate is 60 because that is balanced for
@@ -1178,6 +1195,15 @@ class DisplaySettings: ObservableObject {
             syncTransform()
         }
     }
+    /// When enabled, the virtual display transposes to follow the tablet's
+    /// physical orientation (landscape/portrait) and macOS reflows windows into
+    /// the new aspect. When off, manual rotation buttons apply as before.
+    @Published var followTabletOrientation: Bool {
+        didSet {
+            save("followTabletOrientation", followTabletOrientation)
+            syncTransform()
+        }
+    }
     @Published var flipHorizontal: Bool {
         didSet {
             save("flipHorizontal", flipHorizontal)
@@ -1212,7 +1238,8 @@ class DisplaySettings: ObservableObject {
 
     static let fixedResolution = "1400x876"
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         // This client is paired with the 2800×1752 tablet. Keep the logical
         // profile fixed at 1400×876 HiDPI so stale or accidental preferences
         // cannot create a mismatched virtual display.
@@ -1230,6 +1257,7 @@ class DisplaySettings: ObservableObject {
             defaults.object(forKey: keyPrefix + "port") as? Int ?? Int(Self.defaultPort)
         )
         self.rotation = Self.sanitizedRotation(defaults.object(forKey: keyPrefix + "rotation") as? Int ?? 0)
+        self.followTabletOrientation = defaults.object(forKey: keyPrefix + "followTabletOrientation") as? Bool ?? true
         self.flipHorizontal = defaults.bool(forKey: keyPrefix + "flipHorizontal")
         self.flipVertical = defaults.bool(forKey: keyPrefix + "flipVertical")
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
@@ -1296,7 +1324,8 @@ class DisplaySettings: ObservableObject {
     private let transformStore = DisplayTransformStore()
 
     private func syncTransform() {
-        transformStore.update(rotation: rotation, flipHorizontal: flipHorizontal, flipVertical: flipVertical)
+        let effectiveRotation = followTabletOrientation ? 0 : rotation
+        transformStore.update(rotation: effectiveRotation, flipHorizontal: flipHorizontal, flipVertical: flipVertical)
     }
 
     private func save(_ key: String, _ value: Any) {
@@ -1344,7 +1373,7 @@ class DisplaySettings: ObservableObject {
         // back to its default, and leaving one key out means the stored value
         // and the value in memory disagree after a reset.
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
-                    "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical",
+                    "gamingBoost", "port", "rotation", "followTabletOrientation", "flipHorizontal", "flipVertical",
                     "touchEnabled", "connectionMode", "autoStartStreamingOnLaunch", "startupMode"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
@@ -1358,6 +1387,7 @@ class DisplaySettings: ObservableObject {
         gamingBoost = false
         port = Self.defaultPort
         rotation = 0
+        followTabletOrientation = true
         flipHorizontal = false
         flipVertical = false
         touchEnabled = true
@@ -1372,8 +1402,11 @@ class DisplaySettings: ObservableObject {
         let parts = resolution.split(separator: "x")
         let baseWidth = Int(parts[0]) ?? 1920
         let baseHeight = Int(parts[1]) ?? 1200
-        let rotation = transformSnapshot.rotation
-        if rotation == 90 || rotation == 270 {
+        // Follow mode starts the display in its base landscape orientation and
+        // transposes when the tablet's orientation message arrives, so a stale
+        // manual portrait preference must not pre-swap the geometry.
+        if !followTabletOrientation,
+           transformSnapshot.rotation == 90 || transformSnapshot.rotation == 270 {
             return (baseHeight, baseWidth)
         }
         return (baseWidth, baseHeight)
@@ -1430,6 +1463,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
             window.setFrameOrigin(origin)
         }
         showWindow(nil)
+        window.makeKeyAndOrderFront(nil)
     }
 
     func windowDidMove(_ notification: Notification) {

@@ -2037,6 +2037,8 @@ class MainActivity : AppCompatActivity() {
         hostVideoIdle = idle
         binding.hostStandbyMessage.visibility = if (idle) View.VISIBLE else View.GONE
         if (idle) {
+            settingsDialog?.dismiss()
+            settingsDialog = null
             brightnessController.restore()
             applyPowerPolicy()
             binding.surfaceView.visibility = View.INVISIBLE
@@ -2061,16 +2063,21 @@ class MainActivity : AppCompatActivity() {
         binding.textureView.visibility = if (!hostVideoIdle && shouldUseTextureView()) View.VISIBLE else View.GONE
     }
 
-    private fun clearDroppedStreamUi() {
+    private fun clearDroppedStreamUi(keepStreamingChrome: Boolean = false) {
         isConnected = false
         hostVideoIdle = false
         brightnessController.restore()
         binding.hostStandbyMessage.visibility = View.GONE
         macServerKnownAvailable = false
-        updateStatus("Disconnected")
+        if (!keepStreamingChrome) {
+            updateStatus("Disconnected")
+        }
         binding.connectButton.isEnabled = true
         binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_red)
         binding.streamStatusBarBinding.linkStateText.text = getString(R.string.ui_dash_placeholder)
+        binding.streamStatusBarBinding.linkStateText.setTextColor(
+            ContextCompat.getColor(this, R.color.ss_accent),
+        )
         stopPingTimer()
         cancelAutoDisconnect()
         binding.surfaceView.visibility = View.INVISIBLE
@@ -2086,11 +2093,34 @@ class MainActivity : AppCompatActivity() {
         displayFlipVertical = false
         displayConfigReceivedAtMs = 0L
         applyDirectPixelMapping(0, 0)
+        if (!keepStreamingChrome) {
+            restoreDisconnectedUi()
+        }
+    }
+
+    /** Restore the disconnected settings chrome unconditionally (idempotent). */
+    private fun restoreDisconnectedUi() {
         disableFullscreenMode()
         resetOrientationToSensor()
         binding.settingsPanel.visibility = View.VISIBLE
         binding.settingsButton.visibility = View.GONE
         binding.streamStatusBarBinding.statusBar.visibility = View.GONE
+    }
+
+    /** Pure read-only mirror of handleUsbSessionDropped's eligibility check so
+     *  the disconnect branch can keep streaming chrome steady without mutating
+     *  the recovery budget. */
+    private fun usbResumeEligibleNow(
+        generation: Long,
+        dropBelongsToCurrentSession: Boolean,
+    ): Boolean {
+        if (lastUsbSession?.everConnected != true) return false
+        return dropBelongsToCurrentSession &&
+            activeConnectionGeneration == generation &&
+            activityInForeground &&
+            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+            prefs.connectionMode == ConnectionMode.USB &&
+            !usbReconnectPolicy.spent(SystemClock.elapsedRealtime())
     }
 
     /** Wire all stream callbacks through the same client and generation fence. */
@@ -2145,21 +2175,32 @@ class MainActivity : AppCompatActivity() {
                     binding.connectButton.isEnabled = false
                     binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_green)
                     binding.streamStatusBarBinding.linkStateText.text = getString(R.string.link_state_live)
+                    binding.streamStatusBarBinding.linkStateText.setTextColor(
+                        ContextCompat.getColor(this, R.color.ss_accent),
+                    )
                     // TCP acceptance alone does not prove video works. Keep
                     // outage budgets until this session renders real output.
                     usbReconnectJob?.cancel()
                     usbReconnectJob = null
-                    val isForeground =
-                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+                    val isStarted =
+                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                    val isAttended =
+                        isStarted &&
                             (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
-                    client.setLivenessPaused(!isForeground)
+                    client.setLivenessPaused(!isAttended)
                     applyPowerPolicy()
-                    // A reconnect that lands while backgrounded is still an
-                    // unattended session and gets the same bounded lifetime.
-                    if (!isForeground && autoDisconnectJob?.isActive != true) {
-                        scheduleAutoDisconnect("backgrounded")
+                    // A reconnect that lands while backgrounded or with the
+                    // screen off gets the same bounded unattended lifetime.
+                    if (!isAttended && autoDisconnectJob?.isActive != true) {
+                        scheduleAutoDisconnect(if (isStarted) "screen-off" else "backgrounded")
                     }
-                    if (isForeground) startPingTimer() else stopPingTimer()
+                    if (isAttended) startPingTimer() else stopPingTimer()
+                    // Report the current panel orientation so a follow-mode
+                    // host can transpose its virtual display to match.
+                    client.sendOrientation(
+                        resources.configuration.orientation ==
+                            android.content.res.Configuration.ORIENTATION_PORTRAIT,
+                    )
                     stopChecklistUpdates()
                     enableFullscreenMode()
                     binding.settingsPanel.visibility = View.GONE
@@ -2182,8 +2223,24 @@ class MainActivity : AppCompatActivity() {
                     // points at that client.
                     val dropBelongsToCurrentSession = isCurrentConnection(client, generation)
                     streamClient = null
-                    clearDroppedStreamUi()
-                    if (client.isWirelessSession) {
+                    val quietResume =
+                        !client.isWirelessSession &&
+                            usbResumeEligibleNow(generation, dropBelongsToCurrentSession)
+                    clearDroppedStreamUi(keepStreamingChrome = quietResume)
+                    if (quietResume) {
+                        // Keep streaming chrome steady across transient USB
+                        // retries instead of flashing the settings panel on
+                        // every attempt; show an inline RECONNECTING indicator.
+                        updateStatus(getString(R.string.reconnect_usb_quiet))
+                        binding.streamStatusBarBinding.linkStateText.text =
+                            getString(R.string.link_state_reconnecting_wait)
+                        binding.streamStatusBarBinding.linkStateText.setTextColor(
+                            ContextCompat.getColor(this, R.color.ss_warning),
+                        )
+                        binding.streamStatusBarBinding.statusBar.visibility = View.VISIBLE
+                        handleUsbSessionDropped(generation, dropBelongsToCurrentSession)
+                        log("Connection lost — resuming the USB session quietly if the Mac bridge recovers")
+                    } else if (client.isWirelessSession) {
                         // Wireless reconnection uses token-bound discovery and does
                         // not depend on the USB loopback checklist.
                         wirelessController.onStreamDisconnected()
@@ -2293,9 +2350,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishUsbResume(session: UsbSession) {
+        usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
         session.everConnected = false
-        showError(getString(R.string.usb_fail_mac_server_not_running))
+        // Quietly return to the disconnected settings panel with the reason
+        // inline instead of popping a modal dialog over a cable pull.
+        restoreDisconnectedUi()
+        startChecklistUpdates()
+        updateStatus(getString(R.string.usb_fail_mac_server_not_running))
     }
 
     /**
@@ -2352,6 +2414,7 @@ class MainActivity : AppCompatActivity() {
         // failure. The USB attempt budget below is separate and stays put.
         videoRecoveryPolicy.reset()
         videoFailureNotified = false
+        if (::wirelessController.isInitialized) wirelessController.cancelDiscoveryRecovery()
         val generation = activeConnectionGeneration + 1
         activeConnectionGeneration = generation
         // session.everConnected stays true on purpose: this IS the resume of a
@@ -2407,6 +2470,7 @@ class MainActivity : AppCompatActivity() {
         activeWirelessMacName = macName
         videoRecoveryPolicy.reset()
         videoFailureNotified = false
+        if (::wirelessController.isInitialized) wirelessController.cancelDiscoveryRecovery()
         val generation = activeConnectionGeneration + 1
         activeConnectionGeneration = generation
         // Switching to a wireless session retires the remembered wired endpoint
@@ -2465,6 +2529,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         // Invalidate and close the previous client before creating its
         // replacement. Older callbacks are fenced by this generation.
+        if (::wirelessController.isInitialized) wirelessController.cancelDiscoveryRecovery()
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
@@ -2543,6 +2608,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun disconnect(restoreUi: Boolean = true) {
         activeConnectionGeneration += 1
+        if (::wirelessController.isInitialized) wirelessController.cancelDiscoveryRecovery()
         // An explicit Disconnect (or teardown) ends automatic USB recovery. The
         // generation bump below makes the dropped client's status callback inert,
         // so this is the single place that has to cancel the pending resume.
@@ -3018,7 +3084,11 @@ class MainActivity : AppCompatActivity() {
                 90 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
                 270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
-                else -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                // Stay on the device sensor at 0° so physical flips reach
+                // onConfigurationChanged and a follow-mode host can transpose
+                // the virtual display to match. Manual 90/180/270° modes
+                // still lock to their explicit orientation above.
+                else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             }
 
         binding.surfaceView.rotation = 0f
@@ -3054,6 +3124,15 @@ class MainActivity : AppCompatActivity() {
      */
     private fun resetOrientationToSensor() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val portrait =
+            newConfig.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        if (!isConnected) return
+        mainDiag("Orientation flipped: ${if (portrait) "portrait" else "landscape"}")
+        streamClient?.sendOrientation(portrait)
     }
 
     private fun log(message: String) {
@@ -3115,10 +3194,15 @@ class MainActivity : AppCompatActivity() {
         stopPingTimer()
         // Backgrounding ends automatic USB recovery: a resume that lands while
         // the tablet is away is exactly the unattended session the auto-disconnect
-        // timer exists to tear down.
+        // timer exists to tear down. If recovery was holding streaming chrome
+        // quietly, restore the settings panel so returning doesn't show a blank screen.
+        val wasRecoveringUsb = usbReconnectJob != null
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
+        if (wasRecoveringUsb && !isConnected) {
+            restoreDisconnectedUi()
+        }
         // Backgrounded while streaming: arm the auto-disconnect timer.
         if (!isConnected) return
         scheduleAutoDisconnect("backgrounded")
