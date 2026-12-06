@@ -147,6 +147,47 @@ final class DisplaySleepWireTests: XCTestCase {
         await fulfillment(of: [awakeInput, idleInput], timeout: 1)
     }
 
+    func testPhysicalUSBRemovalClosesSleepingClientAndCannotCloseReplacement() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let disconnected = expectation(description: "physical USB disconnect")
+        server.onClientDisconnected = { _, reason in
+            if reason == .usbRemoved { disconnected.fulfill() }
+        }
+        server.start()
+        defer { server.stop() }
+        let first = try await connect(to: server)
+        defer { first.cancel() }
+        let hello = Data([16])
+        let ping = Data([4, 0, 0, 0, 0, 0, 0, 0, 0])
+        let pong = Data([5, 0, 0, 0, 0, 0, 0, 0, 0])
+        first.send(content: hello, completion: .contentProcessed { _ in })
+        _ = try await receive(13, from: first)
+        first.send(content: ping, completion: .contentProcessed { _ in })
+        let firstPong = try await receive(9, from: first)
+        XCTAssertEqual(firstPong, pong)
+        server.setDisplaySleeping(true)
+        let firstIdle = try await receive(1, from: first)
+        XCTAssertEqual(firstIdle, Data([17]))
+        let removed = server.currentSessionEvent()
+        server.disconnectClientForTransportLoss(expected: removed)
+        let eof = try await receive(1, from: first)
+        XCTAssertTrue(eof.isEmpty)
+        await fulfillment(of: [disconnected], timeout: 2)
+        XCTAssertFalse(server.currentSessionSnapshot().live)
+
+        let replacement = try await connect(to: server)
+        defer { replacement.cancel() }
+        replacement.send(content: hello, completion: .contentProcessed { _ in })
+        _ = try await receive(13, from: replacement)
+        let replacementIdle = try await receive(1, from: replacement)
+        XCTAssertEqual(replacementIdle, Data([17]))
+        XCTAssertNotEqual(server.currentSessionEvent(), removed)
+        server.disconnectClientForTransportLoss(expected: removed)
+        replacement.send(content: ping, completion: .contentProcessed { _ in })
+        let replacementPong = try await receive(9, from: replacement)
+        XCTAssertEqual(replacementPong, pong)
+    }
+
     private func touchPacket(x: Float) -> Data {
         var result = Data([2, 1])
         for value in [x.bitPattern, Float(0.5).bitPattern, UInt32(0)] {
