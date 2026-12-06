@@ -3,9 +3,9 @@ import XCTest
 
 final class USBBridgeRepairTests: XCTestCase {
     func testRestoredTabletReportsReverseReestablishment() {
-        let message = USBBridgeRepair.resultMessage(for: .connected(serial: "R52X30G5TNB"))
+        let message = USBBridgeRepair.resultMessage(for: .connected(serial: "TABLET0001"))
 
-        XCTAssertTrue(message.contains("R52X30G5TNB"))
+        XCTAssertTrue(message.contains("TABLET0001"))
         XCTAssertTrue(message.contains("reverse tunnel"))
     }
 
@@ -28,8 +28,8 @@ final class USBBridgeRepairTests: XCTestCase {
     }
 
     func testAuthorizationAndOfflineAfterRepairBlameTheTabletSide() {
-        let authorized = USBBridgeRepair.resultMessage(for: .authorizationRequired(serial: "R52X30G5TNB"))
-        let offline = USBBridgeRepair.resultMessage(for: .offline(serial: "R52X30G5TNB"))
+        let authorized = USBBridgeRepair.resultMessage(for: .authorizationRequired(serial: "TABLET0001"))
+        let offline = USBBridgeRepair.resultMessage(for: .offline(serial: "TABLET0001"))
 
         XCTAssertTrue(authorized.contains("Allow"))
         XCTAssertTrue(offline.contains("offline"))

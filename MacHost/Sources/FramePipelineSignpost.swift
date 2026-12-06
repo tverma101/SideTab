@@ -25,7 +25,7 @@ import os
 ///
 /// Record a trace with:
 ///   xcrun xctrace record --template 'Time Profiler' \
-///     --launch -- /Applications/SideTab.app/Contents/MacOS/SideScreen
+///     --launch -- /Applications/SideScreen.app/Contents/MacOS/SideScreen
 enum FramePipelineSignpost {
     private static let subsystem = "com.sidescreen.framepipeline"
 

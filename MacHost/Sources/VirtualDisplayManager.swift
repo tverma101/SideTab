@@ -40,10 +40,6 @@ class VirtualDisplayManager {
         state.withLock { $0.display?.displayID }
     }
 
-    var isActive: Bool {
-        state.withLock { $0.display != nil }
-    }
-
     /// Create a virtual display with specified configuration
     /// - Parameters:
     ///   - width: Display width in pixels
@@ -164,40 +160,6 @@ class VirtualDisplayManager {
             self?.ensurePhysicalDisplayStaysMain()
         }
         state.withLock { $0.observer = token }
-    }
-
-    /// Clone the main display configuration
-    func cloneMainDisplay() throws {
-        guard let mainDisplay = CGMainDisplayID() as CGDirectDisplayID? else {
-            throw VirtualDisplayError.mainDisplayNotFound
-        }
-
-        let width = Int(CGDisplayPixelsWide(mainDisplay))
-        let height = Int(CGDisplayPixelsHigh(mainDisplay))
-
-        // Get refresh rate
-        var refreshRate = 60
-        if let mode = CGDisplayCopyDisplayMode(mainDisplay) {
-            refreshRate = Int(mode.refreshRate)
-        }
-
-        try createDisplay(
-            width: width,
-            height: height,
-            refreshRate: refreshRate,
-            name: "Virtual Display (Clone)"
-        )
-    }
-
-    /// Enable mirror mode with main display
-    func enableMirrorMode() throws {
-        guard let display = state.withLock({ $0.display }) else {
-            throw VirtualDisplayError.displayNotCreated
-        }
-
-        try applyMirroring(CGMainDisplayID(), action: "enable", to: display)
-        state.withLock { $0.mirroringEnabled = true }
-        print("✅ Mirror mode enabled")
     }
 
     /// Disable mirror mode (extend mode)
@@ -451,19 +413,26 @@ class VirtualDisplayManager {
         let bounds = physicalIDs.map { CGDisplayBounds($0) }
         guard let mainIndex = VirtualDisplayPlacement.mainSlotOwner(in: bounds) else { return }
         let physicalMain = physicalIDs[mainIndex]
-        let physicalWidth = originComponent(bounds[mainIndex].width)
+        let mainOrigin = bounds[mainIndex].origin
+        // Shift all physical monitors by `-mainOrigin` so physicalMain lands at
+        // (0, 0) while every secondary monitor preserves its relative position.
+        // Park the virtual display past the rightmost shifted physical edge so
+        // it cannot overlap a second monitor that sits to the right of main.
+        var maxShiftedRight = bounds[mainIndex].width
+        for (index, rect) in bounds.enumerated() where index != mainIndex {
+            let shiftedMaxX = (rect.origin.x - mainOrigin.x) + rect.width
+            if shiftedMaxX > maxShiftedRight {
+                maxShiftedRight = shiftedMaxX
+            }
+        }
+        let virtualOriginX = originComponent(maxShiftedRight)
 
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config = config else { return }
 
-        // Give the physical display the main slot and park the virtual display
-        // to its right. CGConfigureDisplayOrigin repositions ANY display whose
-        // origin is not explicitly set in the transaction, so every other
-        // physical display is pinned where the user put it — otherwise a second
-        // monitor gets shuffled as a side effect of this guard.
         var result = CGConfigureDisplayOrigin(config, physicalMain, 0, 0)
         if result == .success {
-            result = CGConfigureDisplayOrigin(config, id, physicalWidth, 0)
+            result = CGConfigureDisplayOrigin(config, id, virtualOriginX, 0)
         }
         if result == .success {
             for (index, other) in physicalIDs.enumerated() where index != mainIndex {
@@ -471,8 +440,8 @@ class VirtualDisplayManager {
                 result = CGConfigureDisplayOrigin(
                     config,
                     other,
-                    originComponent(origin.x),
-                    originComponent(origin.y)
+                    originComponent(origin.x - mainOrigin.x),
+                    originComponent(origin.y - mainOrigin.y)
                 )
                 if result != .success { break }
             }
@@ -666,7 +635,6 @@ enum VirtualDisplayError: Error, LocalizedError {
     case creationFailed(String)
     case settingsApplyFailed(String)
     case displayNotCreated
-    case mainDisplayNotFound
     case configurationFailed(String)
     case mirrorModeFailed(String)
     case invalidGeometry(String)
@@ -680,8 +648,6 @@ enum VirtualDisplayError: Error, LocalizedError {
             return "Settings apply failed: \(msg)"
         case .displayNotCreated:
             return "Virtual display has not been created"
-        case .mainDisplayNotFound:
-            return "Main display not found"
         case .configurationFailed(let msg):
             return "Display configuration failed: \(msg)"
         case .mirrorModeFailed(let msg):
@@ -860,14 +826,19 @@ enum VirtualDisplayPlacement {
               virtualSize.width > 0,
               virtualSize.height > 0 else { return false }
         let candidate = CGRect(origin: savedOrigin, size: virtualSize)
+        guard !physicalBounds.contains(where: { overlapsInterior($0, candidate) }) else {
+            return false
+        }
         return physicalBounds.contains { adjoins($0, candidate) }
     }
 
-    private static func adjoins(_ desktop: CGRect, _ candidate: CGRect) -> Bool {
+    private static func overlapsInterior(_ desktop: CGRect, _ candidate: CGRect) -> Bool {
         let overlap = desktop.intersection(candidate)
-        // Interiors must not intersect: a shared edge is a legitimate stack,
-        // a shared area is an overlap.
-        if overlap.width > tolerance && overlap.height > tolerance { return false }
+        return overlap.width > tolerance && overlap.height > tolerance
+    }
+
+    private static func adjoins(_ desktop: CGRect, _ candidate: CGRect) -> Bool {
+        if overlapsInterior(desktop, candidate) { return false }
         return desktop.insetBy(dx: -tolerance, dy: -tolerance).intersects(candidate)
     }
 }

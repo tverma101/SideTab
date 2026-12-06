@@ -69,24 +69,6 @@ enum StatusDetector {
         return adbExecutablePath() != nil
     }
 
-    /// SideTab wireless is a LAN service and does not require an Internet
-    /// route. Reuse the same interface/address resolver as pairing instead of
-    /// constructing a reachability probe to a public IP on every status tick.
-    /// This also reports local-only Wi-Fi/Ethernet correctly.
-    static func wifiReachable() -> Bool {
-        LANAddressResolver.primaryHost() != nil
-    }
-
-    /// Run `adb devices -l`, return physical USB serials in `device` state.
-    /// ADB exposes Wi-Fi transports in the same `device` state, so checking the
-    /// state alone is not sufficient when USB and wireless debugging are both
-    /// enabled for the same tablet.
-    static func usbDevices() -> [String] {
-        guard !wirelessModeActive else { return [] }
-        guard let output = adbDevicesOutput() else { return [] }
-        return usbSerials(from: output)
-    }
-
     /// Preserve unauthorized/offline states so the Mac UI can tell the user
     /// why USB reverse forwarding cannot be configured. A probe that ran but
     /// got no answer is reported as `.serverUnreachable` instead of being
@@ -223,7 +205,7 @@ enum StatusDetector {
         let cached = cachedAdbPath
         let lastCheck = lastAdbCacheCheck
         adbPathCacheLock.unlock()
-        if let cached, now.timeIntervalSince(lastCheck) < 5.0 {
+        if now.timeIntervalSince(lastCheck) < 5.0 {
             return cached
         }
         var candidatePaths: [String] = []

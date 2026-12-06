@@ -51,14 +51,14 @@ final class EncoderGOPPolicyTests: XCTestCase {
         )
     }
 
-    func testWirelessKeepsExistingFiveSecondSafetyGOP() {
+    func testWirelessUsesThirtySecondSafetyGOP() {
         XCTAssertEqual(
             EncoderGOPPolicy.safetySeconds(
                 isWireless: true,
                 frameRate: 60,
                 adaptiveUSBEnabled: false
             ),
-            5
+            30
         )
     }
 }

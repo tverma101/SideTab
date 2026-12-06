@@ -109,4 +109,70 @@ final class HDRConverterTests: XCTestCase {
     func testPQIsNotSignalledWhenHDRIsDisabled() {
         XCTAssertFalse(HDRConverter.isTenBitPQActive(width: 1920, height: 1080))
     }
+
+    // MARK: - Plane conversion
+
+    func testConvertTransformsFullChromaPlaneWidthIncludingRightHalf() throws {
+        let key = "SideScreen_exp_hdr"
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        let width = 32
+        let height = 16
+        var srcBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+            &srcBuffer
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let src = try XCTUnwrap(srcBuffer)
+
+        CVPixelBufferLockBaseAddress(src, [])
+        let yBase = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(src, 0)).assumingMemoryBound(to: UInt8.self)
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(src, 0)
+        for row in 0..<height {
+            for x in 0..<width {
+                yBase[row * yRow + x] = 235
+            }
+        }
+        let uvBase = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(src, 1)).assumingMemoryBound(to: UInt8.self)
+        let uvRow = CVPixelBufferGetBytesPerRowOfPlane(src, 1)
+        let uvW = CVPixelBufferGetWidthOfPlane(src, 1)
+        let uvH = CVPixelBufferGetHeightOfPlane(src, 1)
+        for row in 0..<uvH {
+            for x in 0..<(uvW * 2) {
+                uvBase[row * uvRow + x] = 200
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        HDRConverter.ensureSetup(width: width, height: height)
+        let dst = try XCTUnwrap(HDRConverter.convert(src))
+        defer {
+            if let leaseID = HDRConverter.leaseID(for: dst) {
+                HDRConverter.release(leaseID: leaseID)
+            }
+        }
+
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let dstUVBase = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(dst, 1)).assumingMemoryBound(to: UInt16.self)
+        let dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1) / MemoryLayout<UInt16>.stride
+        let expectedChroma = UInt16(HDRConverter.pqChromaCode(code: 200) << 6)
+        // Left-half and right-half Cb/Cr samples must both be converted.
+        XCTAssertEqual(dstUVBase[0], expectedChroma)
+        XCTAssertEqual(dstUVBase[(uvW * 2) - 1], expectedChroma)
+        XCTAssertEqual(dstUVBase[(uvH - 1) * dstUVStride + (uvW * 2) - 1], expectedChroma)
+    }
 }

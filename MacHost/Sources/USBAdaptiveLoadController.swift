@@ -100,10 +100,11 @@ final class USBAdaptiveLoadController {
     private static let recoveryPulsesForDownshift = 3
     private static let keyframeTransportGraceNs: UInt64 = 250_000_000
     private static let minimumEncodeAgePressureNs: UInt64 = 25_000_000
-    /// Only near-exhaustion is meaningful. A large frame may legitimately be
-    /// bigger than the whole TCP send buffer and Network.framework will drain it
-    /// asynchronously; comparing headroom to frame size would false-trigger.
-    private static let criticallyLowSendHeadroomBytes = 32 * 1024
+    /// Corroborating TCP send-queue threshold. `NWProtocolTCP.Metadata.availableSendBuffer`
+    /// reports bytes currently queued waiting for ACK (0 on a drained loopback
+    /// socket). Only flag congestion when queued unacknowledged bytes exceed one
+    /// frame plus this backlog allowance.
+    private static let highSendQueueBacklogBytes = 256 * 1024
 
     @discardableResult
     func reset(generation: UInt64, maxFPS rawMaxFPS: Int) -> Int {
@@ -183,12 +184,14 @@ final class USBAdaptiveLoadController {
     func observeSendBuffer(
         generation: UInt64,
         availableBytes: UInt32,
-        frameBytes _: Int,
+        frameBytes: Int,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        guard Int(availableBytes) < Self.criticallyLowSendHeadroomBytes else { return }
-        // Headroom is corroboration, never a one-sample hard downshift. Healthy
-        // contentProcessed completions decay this transport strike again.
+        let queuedBytes = Int64(availableBytes)
+        let allowance = Int64(max(0, frameBytes)) + Int64(Self.highSendQueueBacklogBytes)
+        guard queuedBytes > allowance else { return }
+        // Send-queue backlog is corroboration, never a one-sample hard downshift.
+        // Healthy contentProcessed completions decay this transport strike again.
         recordPressure(
             generation: generation,
             kind: .sendBuffer,

@@ -50,10 +50,6 @@ enum LANAddressResolver {
         rankedCandidates().first { $0.family == sa_family_t(AF_INET) }?.address
     }
 
-    static func primaryIPv6() -> String? {
-        rankedCandidates().first { $0.family == sa_family_t(AF_INET6) }?.address
-    }
-
     /// Every candidate, best first. Same ranking as `preferredHosts` but keeps
     /// the interface and tenure information, so callers can explain a choice.
     static func rankedCandidates() -> [Candidate] {

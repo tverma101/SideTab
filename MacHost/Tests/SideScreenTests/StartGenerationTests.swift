@@ -4,7 +4,7 @@ import XCTest
 final class StartGenerationTests: XCTestCase {
     func testSecondStartIsRejectedWhileOneIsInFlight() throws {
         let generation = StartGeneration()
-        let token = try XCTUnwrap(generation.begin())
+        _ = try XCTUnwrap(generation.begin())
 
         XCTAssertTrue(generation.hasInFlightStart)
         XCTAssertNil(generation.begin(), "a double Start must not build a second display/server")

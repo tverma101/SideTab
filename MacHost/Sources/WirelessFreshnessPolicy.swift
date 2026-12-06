@@ -21,8 +21,13 @@ enum WirelessFreshnessPolicy {
     static let averageBitrateMbps = 40
     static let peakBitrateMbps = 60
 
-    static let minimumSendBufferHeadroomBytes = 32 * 1024
+    /// `NWProtocolTCP.Metadata.availableSendBuffer` reports bytes currently
+    /// queued waiting for ACK (0 on an empty socket). Pause further routine
+    /// wireless encodes briefly only when queued bytes exceed one frame plus
+    /// this allowance.
+    static let maxQueuedBacklogBytes = 64 * 1024
     static let sendBufferPauseNs: UInt64 = 20_000_000
+    static let sendStallTimeoutNs: UInt64 = 8_000_000_000
 
     static func shouldRender(decodedLatencyNs: UInt64, isFirstFrame: Bool) -> Bool {
         isFirstFrame || decodedLatencyNs <= maxDecodedFrameAgeNs

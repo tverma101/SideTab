@@ -50,8 +50,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var performance = DisplayPerformanceState()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
-    /// The status item's menu, kept for the open/close diagnostics.
-    private var statusMenu: NSMenu?
     let pairedDeviceStore = PairedDeviceStore()
     /// Name of the wireless device currently streaming (nil when no wireless client is active).
     /// Used to snapshot the disconnect time and identify the live paired-device row.
@@ -69,15 +67,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// is kept so a probe that never returns cannot latch the flag forever.
     private var statusRefreshInFlight = false
     private var statusRefreshStartedAt: Date?
+    private var statusRefreshGeneration: UInt64 = 0
     /// A replug can leave adb reverse unavailable for several retry intervals.
     /// Serialize the self-healing repair so status ticks cannot start a second
     /// repair while the first one is still retrying.
     private var adbReverseRepairInFlight = false
     private var adbReverseRepairStartedAt: Date?
+    private var adbReverseRepairGeneration: UInt64 = 0
     /// The manual USB bridge repair has the same latch discipline: a user
     /// click must not queue a second kill-server while one is still running,
     /// but a wedged repair must also not disable the button forever.
     private var usbRepairStartedAt: Date?
+    private var usbRepairGeneration: UInt64 = 0
+    /// Cached Accessibility trust state to avoid TCC IPC on every 120–240 Hz
+    /// touch/stylus packet. Refreshed on launch, permission checks, and status ticks.
+    private var accessibilityTrusted = false
     /// Cancellation token for startServer(), which runs on the Swift
     /// cooperative pool while stopServer() runs on the main thread. Also owns
     /// the "already starting" reentrancy latch.
@@ -117,11 +121,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Periodic status refresh for the per-mode checklist (ADB / WiFi / Listening IP).
-        statusRefreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshStatusIndicators()
             }
         }
+        timer.tolerance = 0.5
+        statusRefreshTimer = timer
         // Initial refresh so the UI isn't blank for 2 seconds.
         Task { @MainActor in
             refreshStatusIndicators()
@@ -193,26 +199,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Keep the inline permission state current after the user returns from
         // System Settings, without generating another native prompt.
-        runtime.hasScreenRecordingPermission = CGPreflightScreenCaptureAccess()
+        let screenRecordingAllowed = CGPreflightScreenCaptureAccess()
+        if runtime.hasScreenRecordingPermission != screenRecordingAllowed {
+            runtime.hasScreenRecordingPermission = screenRecordingAllowed
+        }
+        let trusted = AXIsProcessTrusted()
+        accessibilityTrusted = trusted
+        if runtime.hasAccessibilityPermission != trusted {
+            runtime.hasAccessibilityPermission = trusted
+        }
+        if trusted { accessibilityWarningShown = false }
 
         // LANAddressResolver already does the interface walk needed by both
         // wireless status fields. Resolve once instead of running getifaddrs()
         // twice every two seconds.
         let lanAddress = LANAddressResolver.primaryHost()
-        runtime.wifiConnected = lanAddress != nil
-        runtime.listeningAddress = lanAddress
+        let wifiUp = lanAddress != nil
+        if runtime.wifiConnected != wifiUp { runtime.wifiConnected = wifiUp }
+        if runtime.listeningAddress != lanAddress { runtime.listeningAddress = lanAddress }
 
         // Wireless streaming never needs ADB. Avoid spawning the detached USB
         // checklist task (and avoid PATH/which work in adbInstalled) on every
-        // wireless status tick. The paired-device UI already renders a live
-        // device as "Connected"; its final lastConnected timestamp is persisted
-        // by the disconnect handler, so there is no reason to rewrite JSON /
-        // UserDefaults every two seconds while a session is active.
+        // wireless status tick.
         guard settings.connectionMode == .usb else {
-            runtime.adbInstalled = false
-            runtime.usbDeviceConnected = false
-            runtime.usbDeviceStatus = .notDetected
-            runtime.adbReverseConfigured = false
+            if runtime.adbInstalled { runtime.adbInstalled = false }
+            if runtime.usbDeviceConnected { runtime.usbDeviceConnected = false }
+            if runtime.usbDeviceStatus != .notDetected { runtime.usbDeviceStatus = .notDetected }
+            if runtime.adbReverseConfigured { runtime.adbReverseConfigured = false }
             return
         }
 
@@ -222,10 +235,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // display standby there are no video bytes to prove the cable path, so
         // the existing cadenced probe continues instead of trusting a quiet socket.
         if runtime.isRunning && runtime.clientConnected && !usbDisplaySleeping {
-            runtime.adbInstalled = true
-            runtime.usbDeviceConnected = true
-            runtime.usbDeviceStatus = .connected(serial: nil)
-            runtime.adbReverseConfigured = true
+            if !runtime.adbInstalled { runtime.adbInstalled = true }
+            if !runtime.usbDeviceConnected { runtime.usbDeviceConnected = true }
+            if runtime.usbDeviceStatus != .connected(serial: nil) { runtime.usbDeviceStatus = .connected(serial: nil) }
+            if !runtime.adbReverseConfigured { runtime.adbReverseConfigured = true }
             return
         }
 
@@ -243,6 +256,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusRefreshInFlight = true
         statusRefreshStartedAt = Date()
+        statusRefreshGeneration &+= 1
+        let probeGeneration = statusRefreshGeneration
 
         Task.detached { [weak self] in
             // All adb/path/process work stays off the main actor. A stuck adb
@@ -256,7 +271,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     && StatusDetector.adbReverseConfigured(serial: serial, port: controlPort)
             } ?? false
             await MainActor.run { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.statusRefreshGeneration == probeGeneration else { return }
                 self.statusRefreshInFlight = false
                 self.statusRefreshStartedAt = nil
 
@@ -265,19 +280,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard self.settings.connectionMode == .usb,
                       Int(self.settings.port) == port else { return }
 
-                self.runtime.adbInstalled = adbInstalled
-                self.runtime.usbDeviceStatus = usbDeviceStatus
-                self.runtime.usbDeviceConnected = usbDeviceStatus.isConnected
-                self.runtime.adbReverseConfigured = reverseOK
+                if self.runtime.adbInstalled != adbInstalled { self.runtime.adbInstalled = adbInstalled }
+                if self.runtime.usbDeviceStatus != usbDeviceStatus { self.runtime.usbDeviceStatus = usbDeviceStatus }
+                if self.runtime.usbDeviceConnected != usbDeviceStatus.isConnected { self.runtime.usbDeviceConnected = usbDeviceStatus.isConnected }
+                if self.runtime.adbReverseConfigured != reverseOK { self.runtime.adbReverseConfigured = reverseOK }
 
-                // Self-healing USB bridge (level-triggered, not edge-triggered):
-                // whenever we are in USB mode with the server running and a
-                // device present but adb reverse missing, (re)establish it.
-                // Covers replug, adb-server restart, etc. The server lifecycle
-                // is NOT tied to device events — it stays up and the tablet
-                // reconnects via its own connect button.
-                // `.connected(serial: nil)` is a valid status, so the serial is
-                // bound here instead of force-unwrapped.
                 if let serial = usbSerial,
                    self.settings.connectionMode == .usb,
                    isConnected,
@@ -361,12 +368,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         adbReverseRepairInFlight = true
         adbReverseRepairStartedAt = Date()
+        adbReverseRepairGeneration &+= 1
+        let repairGeneration = adbReverseRepairGeneration
+        let videoPort = settings.port
         debugLog("🔌 USB bridge missing while running — (re)establishing adb reverse for \(serial)")
 
         Task { [weak self] in
             guard let self = self else { return }
-            await self.setupADBReverse(serial: serial)
+            await self.setupADBReverse(serial: serial, port: videoPort)
             await MainActor.run {
+                guard self.adbReverseRepairGeneration == repairGeneration else { return }
                 self.adbReverseRepairInFlight = false
                 self.adbReverseRepairStartedAt = nil
             }
@@ -400,6 +411,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         runtime.usbRepairInFlight = true
         usbRepairStartedAt = Date()
+        usbRepairGeneration &+= 1
+        let repairGeneration = usbRepairGeneration
         runtime.usbRepairResult = nil
         debugLog("🛠 Manual USB bridge repair requested")
 
@@ -416,7 +429,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 status = .notDetected
             }
             await MainActor.run { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.usbRepairGeneration == repairGeneration else { return }
                 self.usbRepairStartedAt = nil
                 self.runtime.usbRepairInFlight = false
 
@@ -458,29 +471,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Check permissions on demand (called when settings window opens or manually)
-    func refreshPermissions() {
-        Task {
-            await checkPermissions()
-        }
-    }
-
     func setupSettingsObservers() {
-        // Observer cho gaming boost changes
+        // `@Published` emits in `willSet`, before `settings.gamingBoost` mutates,
+        // so compute bitrate/quality from the emitted value rather than reading
+        // `settings.effectiveBitrate` / `settings.effectiveQuality`.
         settings.$gamingBoost
+            .removeDuplicates()
             .dropFirst() // Skip initial value
             .sink { [weak self] gamingBoost in
                 guard let self = self, self.runtime.isRunning else { return }
                 print("🎮 Gaming Boost \(gamingBoost ? "ENABLED" : "DISABLED")")
+                let bitrate = gamingBoost ? 1000 : self.settings.bitrate
+                let quality = gamingBoost ? "ultralow" : self.settings.quality
                 self.screenCapture?.updateEncoderSettings(
-                    bitrateMbps: self.settings.effectiveBitrate,
-                    quality: self.settings.effectiveQuality,
+                    bitrateMbps: bitrate,
+                    quality: quality,
                     gamingBoost: gamingBoost
                 )
             }
             .store(in: &cancellables)
 
-        // Observer cho bitrate/quality changes (chỉ khi không gaming boost)
+        // Observer for bitrate/quality changes (when Gaming Boost is off)
         Publishers.CombineLatest(settings.$bitrate, settings.$quality)
             .dropFirst()
             .sink { [weak self] bitrate, quality in
@@ -512,18 +523,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Observer cho touch enable/disable - propagate to streaming server so
-        // incoming touch frames from the client are dropped early when off.
+        // Propagate touch enable/disable to the streaming server and release
+        // any in-flight drag or stylus stroke if touch is disabled mid-gesture.
         settings.$touchEnabled
+            .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] enabled in
-                self?.streamingServer?.touchEnabled = enabled
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.streamingServer?.touchEnabled = enabled
+                    if !enabled {
+                        self.releaseActiveInput()
+                    }
+                }
             }
             .store(in: &cancellables)
 
-        // Observer cho connection mode changes — restart server with new auth/ADB policy.
+        // Restart server with new auth/ADB policy when connection mode changes.
         settings.$connectionMode
+            .removeDuplicates()
             .dropFirst()
             .sink { [weak self] mode in
                 guard let self = self else { return }
@@ -553,8 +572,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem?.menu = menu
-        statusMenu = menu
-
         // Dim the menu bar icon while the server is stopped — at-a-glance
         // state without opening the menu.
         runtime.$isRunning
@@ -567,7 +584,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc private func toggleServerFromMenu() {
-        if runtime.isRunning {
+        if runtime.isRunning || isStartingServer {
             stopServer()
         } else {
             Task { [weak self] in
@@ -697,7 +714,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func checkAccessibilityPermission() async {
         let trusted = AXIsProcessTrusted()
         await MainActor.run {
+            accessibilityTrusted = trusted
             runtime.hasAccessibilityPermission = trusted
+            if trusted { accessibilityWarningShown = false }
         }
         if trusted {
             print("✅ Accessibility permission granted")
@@ -706,21 +725,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @MainActor
-    func promptAccessibilityPermission() {
-        // This will show the system prompt to grant Accessibility permission
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        let trusted = AXIsProcessTrustedWithOptions(options)
-        runtime.hasAccessibilityPermission = trusted
-
-        if !trusted {
-            print("⚠️  User needs to grant Accessibility permission in System Settings")
-        }
-    }
-
     /// Setup ADB reverse port forwarding for USB connection
-    func setupADBReverse(serial requestedSerial: String? = nil) async {
-        let port = settings.port
+    func setupADBReverse(serial requestedSerial: String? = nil, port explicitPort: UInt16? = nil) async {
+        let port: UInt16
+        if let explicitPort {
+            port = explicitPort
+        } else {
+            port = await MainActor.run { self.settings.port }
+        }
         let controlPort = ControlPortResolver.effective(videoPort: port)
         let ports = [port, controlPort]
         print("🔌 Setting up ADB reverse for ports \(ports)...")
@@ -809,10 +821,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         do {
-            let sessionMode = settings.connectionMode
+            // Snapshot all settings once on MainActor so the background start
+            // never reads `@Published` storage off the main thread and stays
+            // consistent if the user edits a setting during startup.
+            let config = await MainActor.run { () -> (
+                mode: ConnectionMode,
+                requestedRefreshRate: Int,
+                size: (width: Int, height: Int),
+                hiDPI: Bool,
+                videoPort: UInt16,
+                touchEnabled: Bool,
+                effectiveBitrate: Int,
+                effectiveQuality: String,
+                gamingBoost: Bool,
+                transform: DisplayTransformStore.Transform
+            ) in
+                let transform = DisplayTransformStore.Transform(
+                    rotation: self.settings.rotation,
+                    flipHorizontal: self.settings.flipHorizontal,
+                    flipVertical: self.settings.flipVertical
+                )
+                self.displayTransformStore.update(transform)
+                return (
+                    mode: self.settings.connectionMode,
+                    requestedRefreshRate: self.settings.effectiveRefreshRate,
+                    size: self.settings.resolutionSize,
+                    hiDPI: self.settings.hiDPI,
+                    videoPort: self.settings.port,
+                    touchEnabled: self.settings.touchEnabled,
+                    effectiveBitrate: self.settings.effectiveBitrate,
+                    effectiveQuality: self.settings.effectiveQuality,
+                    gamingBoost: self.settings.gamingBoost,
+                    transform: transform
+                )
+            }
+            let sessionMode = config.mode
             let sessionFrameRate = WirelessSessionProfile.frameRate(
                 for: sessionMode,
-                requested: settings.effectiveRefreshRate
+                requested: config.requestedRefreshRate
             )
             let sessionBitrateCap = WirelessSessionProfile.bitrateCap(for: sessionMode)
             debugLog(
@@ -824,12 +870,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Create virtual display and run ADB setup in parallel
             let vdm = VirtualDisplayManager()
             attempt.virtualDisplayManager = vdm
-            let size = settings.resolutionSize
+            let size = config.size
             try vdm.createDisplay(
                 width: size.width,
                 height: size.height,
                 refreshRate: sessionFrameRate,
-                hiDPI: settings.hiDPI,
+                hiDPI: config.hiDPI,
                 name: "SideTab"
             )
 
@@ -840,26 +886,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // Not critical - continue anyway
             }
 
-            await MainActor.run {
+            let publishedDisplay = await MainActor.run { () -> Bool in
+                guard self.startGeneration.isCurrent(token) else { return false }
                 self.virtualDisplayManager = vdm
-                runtime.displayCreated = true
+                self.runtime.displayCreated = true
+                return true
+            }
+            guard publishedDisplay else {
+                await rollbackStart(token: token, attempt: attempt, reason: "cancelled while the display was being created")
+                return
             }
 
             // Run ADB setup (USB only) and display init wait in parallel.
             // For wireless mode, skip ADB entirely — the auth handshake gates LAN connections instead.
             await withTaskGroup(of: Void.self) { group in
-                if settings.connectionMode == .usb {
-                    group.addTask { await self.setupADBReverse() }
+                if sessionMode == .usb {
+                    group.addTask { await self.setupADBReverse(port: config.videoPort) }
                 } else {
                     debugLog("Wireless mode: skipping ADB setup")
                 }
                 group.addTask { try? await Task.sleep(nanoseconds: 500_000_000) }
             }
 
-            // Everything above this point can be waited out by a user who
-            // pressed Cmd-Q or switched connection mode. stopServer() bumps the
-            // generation, so continuing here would resurrect the display, the
-            // server, the capture pipeline and the idle-sleep assertion.
             guard startGeneration.isCurrent(token) else {
                 await rollbackStart(token: token, attempt: attempt, reason: "cancelled while the display was being created")
                 return
@@ -880,10 +928,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let capture = try await ScreenCapture()
             attempt.screenCapture = capture
-            await MainActor.run {
+            let publishedCapture = await MainActor.run { () -> Bool in
+                guard self.startGeneration.isCurrent(token) else { return false }
                 self.screenCapture = capture
+                return true
             }
-            guard startGeneration.isCurrent(token) else {
+            guard publishedCapture else {
                 await rollbackStart(token: token, attempt: attempt, reason: "cancelled while capture was being set up")
                 return
             }
@@ -905,20 +955,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            // Setup server. Control channel (out-of-band ping/pong + keyframe
-            // requests) runs on its own port: settings.port + 1, overridable
-            // via `defaults write com.sidescreen.app SideScreen_controlPort -int N`.
-            // The resolver rejects anything a `defaults write` can produce that
-            // would trap (UInt16(Int) traps above 65535, port + 1 traps at
-            // 65535) or silently disable the control channel.
-            let videoPort = settings.port
+            let videoPort = config.videoPort
             let server = StreamingServer(
                 port: videoPort,
                 controlPort: ControlPortResolver.effective(videoPort: videoPort)
             )
             attempt.streamingServer = server
-            server.touchEnabled = await MainActor.run { self.settings.touchEnabled }
-            if settings.connectionMode == .wireless {
+            server.touchEnabled = config.touchEnabled
+            if sessionMode == .wireless {
                 server.expectedAuthToken = WirelessAuth.loadOrCreate()
                 server.onWirelessClientPaired = { [weak self, weak server] deviceName in
                     // Identity is read on the server's own queue, while the
@@ -927,11 +971,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let event = server.currentSessionEvent()
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }
-                        // Pairing is reported BEFORE the session is installed,
-                        // so the handshake completing bumps the generation
-                        // underneath this hop. The device really did pair, so
-                        // the gate must not compare generations here — only
-                        // prove the event came from the server still on air.
                         guard self.serverEventGate.acceptsFromActiveServer(event) else { return }
                         self.currentWirelessDevice = deviceName
                         self.runtime.currentWirelessDevice = deviceName
@@ -939,19 +978,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            // Provisional size before codec negotiation. onCodecNegotiated below
-            // replaces this with the exact encoded dimensions before the config is
-            // sent, so Android configures MediaCodec and its render surface for the
-            // pixels actually carried by the stream.
-            let transform = await MainActor.run { () -> DisplayTransformStore.Transform in
-                let current = DisplayTransformStore.Transform(
-                    rotation: self.settings.rotation,
-                    flipHorizontal: self.settings.flipHorizontal,
-                    flipVertical: self.settings.flipVertical
-                )
-                self.displayTransformStore.update(current)
-                return current
-            }
+            let transform = config.transform
             server.setDisplaySize(width: size.width, height: size.height, rotation: transform.rotation, flipHorizontal: transform.flipHorizontal, flipVertical: transform.flipVertical)
             // Publish the server AND its callback authority in one main-actor
             // step, and only while this attempt still owns the start latch.
@@ -988,6 +1015,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // monitor tick. The cached replay/keyframe then has a live
                     // pipeline.
                     if let capture, self.screenCapture === capture {
+                        self.idleSleepMonitor?.noteClientConnected()
                         capture.resumeFromIdle()
                         capture.requestKeyframeOrReplayCachedFrame(force: true)
                     }
@@ -1095,8 +1123,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if UserDefaults.standard.bool(forKey: "SideScreen_exp_brightness") {
                 await MainActor.run {
                     let monitor = BrightnessMonitor()
-                    monitor.onBrightness = { [weak server] level in
-                        server?.sendBrightness(level)
+                    monitor.onBrightness = { [weak self, weak server] level in
+                        if let native = self?.nativeBrightness {
+                            native.setLevel(level)
+                        } else {
+                            server?.sendBrightness(level)
+                        }
                     }
                     // start() adds a 3 Hz timer to the main run loop, which is
                     // not thread-safe and does not wake the loop by itself.
@@ -1144,17 +1176,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            server.start(wireless: sessionMode == .wireless)
+            // Wire capture callbacks (including onOversizedFrame) before
+            // starting the listener so networkQueue never observes partial setup.
             capture.startStreaming(
                 to: server,
-                bitrateMbps: settings.effectiveBitrate,
-                quality: settings.effectiveQuality,
-                gamingBoost: settings.gamingBoost,
+                bitrateMbps: config.effectiveBitrate,
+                quality: config.effectiveQuality,
+                gamingBoost: config.gamingBoost,
                 frameRate: sessionFrameRate,
                 bitrateCapMbps: sessionBitrateCap,
                 frameRateCap: sessionMode == .wireless ? WirelessFreshnessPolicy.targetFrameRate : nil,
                 connectionMode: sessionMode
             )
+            server.start(wireless: sessionMode == .wireless)
 
             // Commit in one main-actor step: a stop that landed while the
             // session was being wired is detected here instead of publishing
@@ -1336,7 +1370,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var momentumTimer: Timer?
     private var momentumVelocityX: CGFloat = 0
     private var momentumVelocityY: CGFloat = 0
+    private var momentumAccumX: CGFloat = 0
+    private var momentumAccumY: CGFloat = 0
     private var lastMomentumPosition: CGPoint = .zero
+
+    /// Fast cached Accessibility trust check. Only invokes TCC IPC when not yet
+    /// known trusted, keeping the 120–240 Hz input hot path IPC-free.
+    private func isAccessibilityTrustedForInput() -> Bool {
+        if accessibilityTrusted { return true }
+        let trusted = AXIsProcessTrusted()
+        if trusted {
+            accessibilityTrusted = true
+            accessibilityWarningShown = false
+            Task { @MainActor [weak self] in
+                self?.runtime.hasAccessibilityPermission = true
+            }
+        }
+        return trusted
+    }
 
     // MARK: - Touch Entry Point
 
@@ -1359,7 +1410,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             maxHandledTouchGapMs = 0
         }
 
-        if !AXIsProcessTrusted() {
+        if !isAccessibilityTrustedForInput() {
             if !accessibilityWarningShown {
                 accessibilityWarningShown = true
                 print("⚠️  Accessibility not granted - touch ignored")
@@ -1372,14 +1423,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let displayID = virtualDisplayManager?.displayID else { return }
         let bounds = CGDisplayBounds(displayID)
+        guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return }
 
         let p1 = CGPoint(
-            x: bounds.origin.x + CGFloat(x) * bounds.width,
-            y: bounds.origin.y + CGFloat(y) * bounds.height
+            x: bounds.origin.x + CGFloat(x.clampedUnit) * bounds.width,
+            y: bounds.origin.y + CGFloat(y.clampedUnit) * bounds.height
         )
         let p2 = CGPoint(
-            x: bounds.origin.x + CGFloat(x2) * bounds.width,
-            y: bounds.origin.y + CGFloat(y2) * bounds.height
+            x: bounds.origin.x + CGFloat(x2.clampedUnit) * bounds.width,
+            y: bounds.origin.y + CGFloat(y2.clampedUnit) * bounds.height
         )
 
         if pointerCount >= 2 {
@@ -1399,7 +1451,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func handleStylus(_ event: StylusEvent) {
         guard settings.touchEnabled else { return }
 
-        if !AXIsProcessTrusted() {
+        if !isAccessibilityTrustedForInput() {
             if !accessibilityWarningShown {
                 accessibilityWarningShown = true
                 print("⚠️  Accessibility not granted - S Pen input ignored")
@@ -1412,6 +1464,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let displayID = virtualDisplayManager?.displayID else { return }
         let bounds = CGDisplayBounds(displayID)
+        guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return }
         let point = CGPoint(
             x: bounds.origin.x + CGFloat(event.x.clampedUnit) * bounds.width,
             y: bounds.origin.y + CGFloat(event.y.clampedUnit) * bounds.height
@@ -1527,10 +1580,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         event.setDoubleValueField(.tabletEventPointPressure, value: Double(normalizedPressure))
 
         let normalizedTilt = (tilt / (.pi / 2)).clampedUnit
-        let angle = Double(orientation.isFinite ? orientation : 0)
-        event.setDoubleValueField(.tabletEventTiltX, value: sin(angle) * Double(normalizedTilt))
-        event.setDoubleValueField(.tabletEventTiltY, value: cos(angle) * Double(normalizedTilt))
-        event.setDoubleValueField(.tabletEventRotation, value: angle)
+        let angleRadians = Double(orientation.isFinite ? orientation : 0)
+        event.setDoubleValueField(.tabletEventTiltX, value: sin(angleRadians) * Double(normalizedTilt))
+        event.setDoubleValueField(.tabletEventTiltY, value: cos(angleRadians) * Double(normalizedTilt))
+        // CoreGraphics `.tabletEventRotation` expects degrees, while Android
+        // MotionEvent.AXIS_ORIENTATION reports radians.
+        event.setDoubleValueField(.tabletEventRotation, value: angleRadians * 180.0 / .pi)
     }
 
     // MARK: - 1-Finger Gesture State Machine
@@ -1680,22 +1735,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch action {
         case 0: // Down
+            if gestureState == .dragging {
+                injectMouseUp(at: touchLastPosition)
+            }
             cancelLongPressTimer()
             stopMomentumScroll()
             gestureState = .idle  // Reset so 2-finger detection starts fresh
             initialPinchDistance = distance
             lastPinchDistance = distance
+            touchStartPosition = midpoint
             touchLastPosition = midpoint
 
         case 1: // Move
             let distanceChange = abs(distance - initialPinchDistance)
-            let midDelta = hypot(midpoint.x - touchLastPosition.x, midpoint.y - touchLastPosition.y)
+            let totalMidDelta = hypot(midpoint.x - touchStartPosition.x, midpoint.y - touchStartPosition.y)
 
             // Determine mode if not yet decided
             if gestureState != .twoFingerScroll && gestureState != .pinching {
                 if distanceChange > GestureThresholds.pinchMinDistance {
                     gestureState = .pinching
-                } else if midDelta > GestureThresholds.tapMaxDistance {
+                } else if totalMidDelta > GestureThresholds.tapMaxDistance {
                     gestureState = .twoFingerScroll
                 }
             }
@@ -1831,6 +1890,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         stopMomentumScroll()
         momentumVelocityX = velocityX
         momentumVelocityY = velocityY
+        momentumAccumX = 0
+        momentumAccumY = 0
         lastMomentumPosition = position
         momentumTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
             self?.momentumTick()
@@ -1846,7 +1907,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        injectScrollEvent(deltaX: momentumVelocityX, deltaY: momentumVelocityY, at: lastMomentumPosition)
+        momentumAccumX += momentumVelocityX
+        momentumAccumY += momentumVelocityY
+        let stepX = momentumAccumX.rounded(.towardZero)
+        let stepY = momentumAccumY.rounded(.towardZero)
+        if stepX != 0 || stepY != 0 {
+            injectScrollEvent(deltaX: stepX, deltaY: stepY, at: lastMomentumPosition)
+            momentumAccumX -= stepX
+            momentumAccumY -= stepY
+        }
         momentumVelocityX *= decay
         momentumVelocityY *= decay
     }
@@ -1856,6 +1925,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         momentumTimer = nil
         momentumVelocityX = 0
         momentumVelocityY = 0
+        momentumAccumX = 0
+        momentumAccumY = 0
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1883,27 +1954,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Menu bar quick actions
 
 extension AppDelegate: NSMenuDelegate {
-    func menuWillOpen(_ menu: NSMenu) {
-        guard menu === statusMenu else { return }
-        debugLog("Status menu opened (active=\(NSApp.isActive))")
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        guard menu === statusMenu else { return }
-        let event = NSApp.currentEvent
-        debugLog(
-            "Status menu closing: event=\(event.map { "\($0.type.rawValue)/\($0.subtype.rawValue)" } ?? "none") " +
-                "mouse=\(NSEvent.mouseLocation) active=\(NSApp.isActive) " +
-                "front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none")"
-        )
-    }
-
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
         // Live status line (not clickable)
         let statusTitle: String
-        if runtime.isRunning {
+        if isStartingServer {
+            statusTitle = "🟡 Starting SideTab…"
+        } else if runtime.isRunning {
             if runtime.clientConnected {
                 let device = runtime.currentWirelessDevice ?? "tablet"
                 statusTitle = "🟢 Connected — \(device)"
@@ -1920,7 +1978,7 @@ extension AppDelegate: NSMenuDelegate {
 
         // Start / Stop
         let toggle = NSMenuItem(
-            title: runtime.isRunning ? "Stop Streaming" : "Start Streaming",
+            title: (runtime.isRunning || isStartingServer) ? "Stop Streaming" : "Start Streaming",
             action: #selector(toggleServerFromMenu),
             keyEquivalent: "t"
         )
@@ -1952,12 +2010,13 @@ extension AppDelegate: NSMenuDelegate {
         // never runs `adb kill-server` on purpose, so this is the only
         // in-app way out of a stuck USB bridge.
         let repairUSB = NSMenuItem(
-            title: "Repair USB Bridge",
+            title: runtime.usbRepairInFlight ? "Repairing USB Bridge…" : "Repair USB Bridge",
             action: #selector(repairUSBBridge),
             keyEquivalent: ""
         )
         repairUSB.target = self
         repairUSB.isEnabled = settings.connectionMode == .usb
+            && !runtime.usbRepairInFlight
             && !(runtime.isRunning && runtime.clientConnected)
         menu.addItem(repairUSB)
 

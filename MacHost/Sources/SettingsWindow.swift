@@ -77,7 +77,6 @@ struct SettingsView: View {
     /// status/metric update through the entire settings view.
     let runtime: DisplayRuntimeState
     let performance: DisplayPerformanceState
-    @State private var showPermissionAlert = false
     @State private var showResetConfirmation = false
     @State private var headerHovered = false
     @State private var daemonEnabled = false
@@ -163,6 +162,7 @@ struct SettingsView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(settings.connectionMode == mode ? Color.accentColor : Color.clear)
+                            .contentShape(Rectangle())
                             .foregroundColor(settings.connectionMode == mode ? .white : .primary)
                             .cornerRadius(6)
                         }
@@ -489,7 +489,7 @@ struct SettingsView: View {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .foregroundColor(.green)
                                                 .font(.system(size: 10))
-                                            Text("High bitrate (1000 Mbps)")
+                                            Text("Bounded low-latency bitrate (6 Mbps)")
                                                 .font(.system(size: 11))
                                         }
                                         HStack(spacing: 4) {
@@ -564,7 +564,7 @@ struct SettingsView: View {
                                         HStack(spacing: 4) {
                                             Image(systemName: "bolt.fill")
                                                 .font(.system(size: 10))
-                                            Text("Locked at 1000 Mbps in Gaming Boost")
+                                            Text("Locked to bounded Ultra Low profile in Gaming Boost")
                                                 .font(.system(size: 10))
                                         }
                                         .foregroundColor(.orange)
@@ -617,16 +617,17 @@ struct SettingsView: View {
 
     /// Restart the app by launching a new instance and terminating current one
     private func restartApp() {
-        // Get the app bundle path
-        guard let appPath = Bundle.main.bundlePath as String? else {
+        let appPath = Bundle.main.bundlePath
+        guard !appPath.isEmpty else {
             print("❌ Could not get app path")
             return
         }
 
-        // Use Process to launch a new instance after a short delay
+        // Pass appPath as a positional argument ($1) instead of interpolating
+        // into a shell command string.
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.5 && open \"\(appPath)\""]
+        task.arguments = ["-c", "sleep 0.5 && open \"$1\"", "--", appPath]
 
         do {
             try task.run()
@@ -760,7 +761,8 @@ private struct RuntimeStatusSection: View {
                     StatusRow(title: "Listening on",
                               status: runtime.listeningAddress.map { LANAddressResolver.endpoint(host: $0, port: settings.port) } ?? "—",
                               color: runtime.listeningAddress != nil ? .green : .secondary,
-                              hint: "The QR includes the preferred local address plus compatible fallbacks. If the Mac changes networks, refresh the QR before pairing a new tablet.")
+                              hint: "The QR includes the preferred local address plus compatible fallbacks. If the Mac changes networks, refresh the QR before pairing a new tablet.",
+                              showsAddress: true)
                 }
 
                 if !runtime.hasScreenRecordingPermission {
@@ -980,11 +982,31 @@ struct StatusRow: View {
     let status: String
     let color: Color
     var hint: String?
+    var showsAddress = false
     @State private var showHint = false
     @State private var hovering = false
 
     var body: some View {
-        HStack {
+        if showsAddress {
+            VStack(alignment: .leading, spacing: 4) {
+                rowTitle
+                statusValue
+                    .monospaced()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .textSelection(.enabled)
+            }
+        } else {
+            HStack {
+                rowTitle
+                Spacer()
+                statusValue
+            }
+        }
+    }
+
+    private var rowTitle: some View {
+        HStack(spacing: 6) {
             Text(title)
                 .font(.system(size: 12))
             if let hint = hint {
@@ -1007,15 +1029,17 @@ struct StatusRow: View {
                         .padding(12)
                 }
             }
-            Spacer()
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
-                Text(status)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(color)
-            }
+        }
+    }
+
+    private var statusValue: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(status)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(color)
         }
     }
 }
@@ -1026,7 +1050,6 @@ struct BitrateButton: View {
     let currentValue: Int
     let disabled: Bool
     let action: () -> Void
-    @State private var isHovered = false
 
     var isSelected: Bool { currentValue == value }
 
@@ -1054,7 +1077,6 @@ struct BitrateButton: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.5 : 1)
-        .onHover { isHovered = $0 }
     }
 }
 
@@ -1063,7 +1085,6 @@ struct RotationButton: View {
     let label: String
     let isSelected: Bool
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
@@ -1096,7 +1117,6 @@ struct RotationButton: View {
             }
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
     }
 }
 
@@ -1484,9 +1504,6 @@ struct WirelessSection: View {
     @State private var qrRequest = 0
     @State private var pairedDevices: [PairedDevice] = []
     @State private var showResetConfirm = false
-    /// A token minted while the server was running only becomes the one the
-    /// listener accepts after the next Start.
-    @State private var tokenResetPending = false
     /// `Host.current()` is a per-session constant, and reading it is main-thread
     /// work by Apple's account, so it is resolved once here rather than per tick.
     @State private var macName: String?
@@ -1503,20 +1520,7 @@ struct WirelessSection: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
-                    Text("Click Start at the top to begin listening, then scan the QR.")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
-                .padding(8)
-                .background(Color.orange.opacity(0.12))
-                .cornerRadius(6)
-            }
-            if tokenResetPending && runtime.isRunning {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange)
-                    Text("New pairing token saved. Stop the server and start it again to put the new QR into effect.")
+                    Text("Click Start below to begin listening, then scan the QR.")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -1641,20 +1645,16 @@ struct WirelessSection: View {
             refreshPaired()
             nowTick = Date()
         }
-        // A fresh listener snapshots the Keychain at start, which is the moment
-        // a token reset becomes the token in effect.
-        .onChange(of: runtime.isRunning) { running in
-            if running { tokenResetPending = false }
-        }
         // One-parameter onChange(of:perform:) works on macOS 13+. The
         // two-parameter form requires macOS 14 and would block Ventura.
         // Deprecation is a compile-time warning only on Xcode 15+ SDKs.
         .onChange(of: settings.port) { _ in refreshQR() }
         // Default mode, not .common: in the common modes this also fires while
         // the window is being dragged or a menu is being tracked — the two
-        // moments a main-thread stall is most visible — and the refresh below
-        // is the expensive work.
-        .onReceive(Timer.publish(every: 5, on: .main, in: .default).autoconnect()) { now in
+        // moments a main-thread stall is most visible. Skip all work when the
+        // Settings window is hidden (`isReleasedWhenClosed == false`).
+        .onReceive(Timer.publish(every: 5, tolerance: 1, on: .main, in: .default).autoconnect()) { now in
+            guard NSApp.windows.contains(where: { $0.isVisible && $0.title == "SideTab" }) else { return }
             nowTick = now
             // Refresh the address list while the window remains open so a
             // Wi-Fi roam updates both the preferred host and its fallbacks.
@@ -1686,7 +1686,7 @@ struct WirelessSection: View {
         qrRequest += 1
         let request = qrRequest
         DispatchQueue.global(qos: .userInitiated).async {
-            let token = liveToken ?? WirelessAuth.load() ?? WirelessAuth.loadOrCreate()
+            let token = liveToken ?? WirelessAuth.loadOrCreate()
             let hosts = LANAddressResolver.preferredHosts()
             let payload = hosts.first.flatMap {
                 PairingURL.build(
@@ -1720,25 +1720,16 @@ struct WirelessSection: View {
     private static let noAddressReason = "No LAN address on this Mac. Connect to Wi-Fi or Ethernet, then scan the QR — a pairing code needs an address the tablet can reach."
     private static let renderFailedReason = "Could not render the pairing QR. Try refreshing."
 
-    /// Mints a new token and forgets every paired device.
+    /// Mints a new token off the main thread, forgets every paired device, and
+    /// pushes the minted token directly into any running listener.
     private func resetToken() {
-        // Nothing is pending when no listener is running: the next start reads
-        // the freshly persisted token itself.
-        tokenResetPending = runtime.isRunning
         DispatchQueue.global(qos: .userInitiated).async {
             // SecItemDelete + SecItemAdd is one synchronous securityd round trip
             // that measured ~9 ms on the main thread — 56% of a 60 Hz frame.
-            _ = WirelessAuth.reset()
+            let freshToken = WirelessAuth.reset()
             DispatchQueue.main.async {
                 pairedDeviceStore.clear()
-                // The running listener holds a snapshot taken at start, so a
-                // freshly minted token would be rejected. Push the new token
-                // into it, or the alert's promise to re-scan is a lie.
-                (NSApp.delegate as? AppDelegate)?.adoptPairingToken(WirelessAuth.loadOrCreate())
-                tokenResetPending = false
-                // Re-derives from the listener's snapshot while a server is
-                // running, so the QR on screen never advertises a token the
-                // running listener would reject.
+                (NSApp.delegate as? AppDelegate)?.adoptPairingToken(freshToken)
                 refreshQR()
                 refreshPaired()
             }

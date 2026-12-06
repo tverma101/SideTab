@@ -95,6 +95,7 @@ final class FrameSendBudget {
         var accepting = true
         var frames = 0
         var bytes = 0
+        var progressNs: UInt64 = 0
     }
 
     private let state = OSAllocatedUnfairLock<State?>(initialState: nil)
@@ -107,7 +108,11 @@ final class FrameSendBudget {
         }
     }
 
-    func reserve(bytes: Int, transportGeneration: UInt64 = 0) -> Admission {
+    func reserve(
+        bytes: Int,
+        transportGeneration: UInt64 = 0,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Admission {
         state.withLock { value in
             guard let current = value, current.accepting,
                   current.transportGeneration == transportGeneration else { return .inactive }
@@ -115,17 +120,34 @@ final class FrameSendBudget {
                 value?.accepting = false
                 return .saturated(current.generation)
             }
+            if current.frames == 0 { value?.progressNs = nowNs }
             value?.frames += 1
             value?.bytes += bytes
             return .accepted(current.generation)
         }
     }
 
-    func complete(generation: UInt64, bytes: Int) {
+    func complete(
+        generation: UInt64,
+        bytes: Int,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
         state.withLock {
             guard $0?.generation == generation else { return }
             $0?.frames -= 1
             $0?.bytes -= bytes
+            $0?.progressNs = nowNs
+        }
+    }
+
+    func isStalled(
+        generation: UInt64,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        state.withLock {
+            guard let current = $0, current.generation == generation, current.frames > 0,
+                  nowNs >= current.progressNs else { return false }
+            return nowNs - current.progressNs >= WirelessFreshnessPolicy.sendStallTimeoutNs
         }
     }
 
@@ -168,6 +190,7 @@ class StreamingServer {
     private var controlListener: NWListener?
     private var controlConnection: NWConnection?
     private var controlInputBuffer = Data()
+    private var controlInputOffset = 0
     private var controlAuthenticated = false
     private var controlTouchCount = 0
     private var lastControlTouchNs: UInt64 = 0
@@ -222,7 +245,10 @@ class StreamingServer {
     // Whether host wants to receive touch events from client. Ping/pong is
     // handled regardless. When false, incoming touch frames are dropped
     // immediately without parsing or dispatching to main queue.
-    var touchEnabled: Bool = true
+    var touchEnabled: Bool {
+        get { sessionState.withLock { $0.touchEnabled } }
+        set { sessionState.withLock { $0.touchEnabled = newValue } }
+    }
 
     // Wireless auth: when non-nil, non-loopback connections must present this
     // 32-byte token before being allowed to proceed. nil means wireless mode
@@ -235,29 +261,29 @@ class StreamingServer {
 
     private let frameQueue = DispatchQueue(label: "frameQueue", qos: .userInteractive)
     private let frameSendBudget = FrameSendBudget()
-    private let receiveQueue = DispatchQueue(label: "receiveQueue", qos: .userInteractive)
     private let networkQueue = DispatchQueue(label: "networkQueue", qos: .userInteractive)
 
     /// Everything both the video and the control socket can observe, plus the
-    /// session lifecycle flags. These fields are written by the input parser on
-    /// receiveQueue, read by the control parser on controlQueue, by the
-    /// startup timer on networkQueue and by the frame sender on frameQueue, so
-    /// a plain `sync` on any one of those queues orders nothing. `sessionState`
-    /// is a LEAF lock: it is never held across a queue hop, a connection send,
-    /// or a callback into the host.
+    /// session lifecycle flags. These fields are written on networkQueue/controlQueue
+    /// and read by the frame sender and MainActor, so a plain `sync` on any one
+    /// queue orders nothing. `sessionState` is a LEAF lock: it is never held
+    /// across a queue hop, a connection send, or a callback into the host.
     private struct SessionState {
         var stopped = false
         var receiving = false
         var connectionReady = false
+        var touchEnabled = true
         var clientSupportsFrameMetadata = false
         var clientIsAvcOnly = false
         /// SESSION-scoped, not per-connection: the client advertises it on
         /// whichever socket is up, and a video-socket reconnect must not erase
         /// what the still-live control socket established — otherwise every S
-        /// Pen stroke is dropped mid-drag with no client-visible error. Only
-        /// a full stop() clears it; nothing is sent to the client on the
-        /// strength of it, so a device switch cannot be harmed by a stale true.
+        /// Pen stroke is dropped mid-drag with no client-visible error.
         var clientSupportsStylus = false
+        /// Per-video-connection acknowledgement flag: Android resets
+        /// `stylusSupported = false` on every connect and requires type 13 on
+        /// the video socket, even on reconnect or when control connects first.
+        var stylusAckSentOnVideo = false
         var clientDecodeLimits: (width: Int, height: Int)?
         var selectedCodec: StreamCodec?
         var codecSelectedSent = false
@@ -353,7 +379,8 @@ class StreamingServer {
         self.controlPort = controlPort ?? ControlPortResolver.effective(videoPort: port)
     }
 
-    /// Read-only mirror of the control listener's port, for the pairing tests.
+    /// Read-only mirrors of the listener ports.
+    var videoPortNumber: UInt16 { port }
     var controlPortNumber: UInt16 { controlPort }
 
     var boundVideoPort: NWEndpoint.Port? { networkQueue.sync { listener?.port } }
@@ -548,63 +575,66 @@ class StreamingServer {
     /// directly and close it. A real client starts with the BRIGHT capability
     /// (type 3), so promote it and preserve the bytes already received.
     private func routeLoopbackControlCandidate(_ candidate: NWConnection) {
-        var buffer = Data()
-        // The probe window is bounded in both size and time. A ping is 9 bytes
-        // and a client opener is 1, so anything past this cap is a flood that
-        // would otherwise re-arm this receive loop forever, appending up to 256
-        // bytes per completion. Reachable by any local process in USB mode.
         let timeout = DispatchWorkItem { [weak candidate] in
             debugLog("Loopback control probe silent — rejecting, active control untouched")
             candidate?.cancel()
         }
         controlQueue.asyncAfter(deadline: .now() + Self.contenderProofWindow, execute: timeout)
-        var receiveNext: (() -> Void)!
-        receiveNext = { [weak self, weak candidate] in
-            guard let self, let candidate else { return }
-            candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { data, _, isComplete, error in
-                guard error == nil, !isComplete else {
-                    timeout.cancel()
-                    candidate.cancel()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    buffer.append(data)
-                }
-                guard buffer.count <= Self.loopbackControlProbeMaxBytes else {
-                    timeout.cancel()
-                    debugLog("Loopback control probe exceeded \(Self.loopbackControlProbeMaxBytes)B without identifying itself — rejecting")
-                    candidate.cancel()
-                    return
-                }
-                guard let first = buffer.first else {
-                    receiveNext()
-                    return
-                }
+        receiveLoopbackControlProbe(candidate: candidate, buffer: Data(), timeout: timeout)
+    }
 
-                if first == WireMessage.ping {
-                    guard buffer.count >= 9 else {
-                        receiveNext()
-                        return
-                    }
-                    timeout.cancel()
-                    let clientTimestamp = Data(buffer.dropFirst().prefix(8))
-                    var pong = Data(capacity: 17)
-                    pong.append(WireMessage.pong)
-                    pong.append(clientTimestamp)
-                    var serverTimestamp = DispatchTime.now().uptimeNanoseconds
-                    withUnsafeBytes(of: &serverTimestamp) { pong.append(contentsOf: $0) }
-                    debugLog("Loopback control probe answered without replacing active control")
-                    candidate.send(content: pong, completion: .contentProcessed { _ in
-                        candidate.cancel()
-                    })
-                } else {
-                    timeout.cancel()
-                    debugLog("Loopback control client replacing prior control connection")
-                    self.installControlConnection(candidate, initialBuffer: buffer, authenticated: true)
+    private func receiveLoopbackControlProbe(
+        candidate: NWConnection,
+        buffer: Data,
+        timeout: DispatchWorkItem
+    ) {
+        candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak candidate] data, _, isComplete, error in
+            guard let self, let candidate else {
+                timeout.cancel()
+                return
+            }
+            guard error == nil, !isComplete else {
+                timeout.cancel()
+                candidate.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data, !data.isEmpty {
+                accumulated.append(data)
+            }
+            guard accumulated.count <= Self.loopbackControlProbeMaxBytes else {
+                timeout.cancel()
+                debugLog("Loopback control probe exceeded \(Self.loopbackControlProbeMaxBytes)B without identifying itself — rejecting")
+                candidate.cancel()
+                return
+            }
+            guard let first = accumulated.first else {
+                self.receiveLoopbackControlProbe(candidate: candidate, buffer: accumulated, timeout: timeout)
+                return
+            }
+
+            if first == WireMessage.ping {
+                guard accumulated.count >= 9 else {
+                    self.receiveLoopbackControlProbe(candidate: candidate, buffer: accumulated, timeout: timeout)
+                    return
                 }
+                timeout.cancel()
+                let clientTimestamp = Data(accumulated.dropFirst().prefix(8))
+                var pong = Data(capacity: 17)
+                pong.append(WireMessage.pong)
+                pong.append(clientTimestamp)
+                var serverTimestamp = DispatchTime.now().uptimeNanoseconds
+                withUnsafeBytes(of: &serverTimestamp) { pong.append(contentsOf: $0) }
+                debugLog("Loopback control probe answered without replacing active control")
+                candidate.send(content: pong, completion: .contentProcessed { _ in
+                    candidate.cancel()
+                })
+            } else {
+                timeout.cancel()
+                debugLog("Loopback control client replacing prior control connection")
+                self.installControlConnection(candidate, initialBuffer: accumulated, authenticated: true)
             }
         }
-        receiveNext()
     }
 
     /// Authenticate a wireless contender without evicting the current client.
@@ -614,47 +644,66 @@ class StreamingServer {
             candidate.cancel()
             return
         }
-        let requiredBytes = controlAuthMagic.count + expected.count
-        var buffer = Data()
-        let timeout = DispatchWorkItem { candidate.cancel() }
-        controlQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
-
-        var receiveNext: (() -> Void)!
-        receiveNext = { [weak self, weak candidate] in
-            guard let self, let candidate else { return }
-            candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { data, _, isComplete, error in
-                if error != nil || isComplete {
-                    timeout.cancel()
-                    candidate.cancel()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    buffer.append(data)
-                }
-                guard buffer.count >= requiredBytes else {
-                    receiveNext()
-                    return
-                }
-                let magic = Data(buffer.prefix(controlAuthMagic.count))
-                let tokenStart = buffer.index(buffer.startIndex, offsetBy: controlAuthMagic.count)
-                let tokenEnd = buffer.index(tokenStart, offsetBy: expected.count)
-                let token = Data(buffer[tokenStart..<tokenEnd])
-                guard magic == controlAuthMagic, WirelessAuth.validate(token, expected: expected) else {
-                    debugLog("Control authentication rejected")
-                    timeout.cancel()
-                    candidate.cancel()
-                    return
-                }
-                timeout.cancel()
-                debugLog("Control authentication accepted")
-                self.installControlConnection(
-                    candidate,
-                    initialBuffer: Data(buffer.dropFirst(requiredBytes)),
-                    authenticated: true
-                )
-            }
+        let timeout = DispatchWorkItem { [weak candidate] in
+            candidate?.cancel()
         }
-        receiveNext()
+        controlQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        receiveWirelessControlAuth(
+            candidate: candidate,
+            expected: expected,
+            buffer: Data(),
+            timeout: timeout
+        )
+    }
+
+    private func receiveWirelessControlAuth(
+        candidate: NWConnection,
+        expected: Data,
+        buffer: Data,
+        timeout: DispatchWorkItem
+    ) {
+        let requiredBytes = controlAuthMagic.count + expected.count
+        candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak candidate] data, _, isComplete, error in
+            guard let self, let candidate else {
+                timeout.cancel()
+                return
+            }
+            if error != nil || isComplete {
+                timeout.cancel()
+                candidate.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data, !data.isEmpty {
+                accumulated.append(data)
+            }
+            guard accumulated.count >= requiredBytes else {
+                self.receiveWirelessControlAuth(
+                    candidate: candidate,
+                    expected: expected,
+                    buffer: accumulated,
+                    timeout: timeout
+                )
+                return
+            }
+            let magic = Data(accumulated.prefix(controlAuthMagic.count))
+            let tokenStart = accumulated.index(accumulated.startIndex, offsetBy: controlAuthMagic.count)
+            let tokenEnd = accumulated.index(tokenStart, offsetBy: expected.count)
+            let token = Data(accumulated[tokenStart..<tokenEnd])
+            guard magic == controlAuthMagic, WirelessAuth.validate(token, expected: expected) else {
+                debugLog("Control authentication rejected")
+                timeout.cancel()
+                candidate.cancel()
+                return
+            }
+            timeout.cancel()
+            debugLog("Control authentication accepted")
+            self.installControlConnection(
+                candidate,
+                initialBuffer: Data(accumulated.dropFirst(requiredBytes)),
+                authenticated: true
+            )
+        }
     }
 
     /// Promote an authenticated connection, replacing the prior client only now.
@@ -670,6 +719,7 @@ class StreamingServer {
         // connection is then guaranteed to fail the identity guard below.
         let oldConnection = controlConnection
         controlInputBuffer = initialBuffer  // fresh storage — never keep poisoned inline slices
+        controlInputOffset = 0
         controlAuthenticated = authenticated
         controlTouchCount = 0
         lastControlTouchNs = 0
@@ -751,50 +801,58 @@ class StreamingServer {
         }
     }
 
+    private var controlAvailableBytes: Int {
+        controlInputBuffer.count - controlInputOffset
+    }
+
+    private func controlByte(at relativeOffset: Int) -> UInt8 {
+        let index = controlInputBuffer.index(controlInputBuffer.startIndex, offsetBy: controlInputOffset + relativeOffset)
+        return controlInputBuffer[index]
+    }
+
+    private func controlSlice(length: Int) -> Data {
+        let start = controlInputBuffer.index(controlInputBuffer.startIndex, offsetBy: controlInputOffset)
+        let end = controlInputBuffer.index(start, offsetBy: length)
+        return controlInputBuffer[start..<end]
+    }
+
+    private func consumeControlBytes(_ count: Int) {
+        controlInputOffset += count
+        if controlInputOffset >= controlInputBuffer.count {
+            controlInputBuffer.removeAll(keepingCapacity: true)
+            controlInputOffset = 0
+        } else if controlInputOffset >= 4096 {
+            let start = controlInputBuffer.index(controlInputBuffer.startIndex, offsetBy: controlInputOffset)
+            controlInputBuffer.removeSubrange(controlInputBuffer.startIndex..<start)
+            controlInputOffset = 0
+        }
+    }
+
     private func processControlBuffer(connection: NWConnection) {
-        if !controlAuthenticated {
-            guard let expected = expectedAuthToken else {
-                debugLog("Rejecting non-loopback control connection without wireless auth")
-                controlConnection = nil
-                connection.cancel()
-                return
-            }
-            let requiredBytes = controlAuthMagic.count + expected.count
-            guard controlInputBuffer.count >= requiredBytes else { return }
-            let magic = Data(controlInputBuffer.prefix(controlAuthMagic.count))
-            let tokenStart = controlInputBuffer.index(
-                controlInputBuffer.startIndex,
-                offsetBy: controlAuthMagic.count
-            )
-            let token = Data(controlInputBuffer[tokenStart..<controlInputBuffer.index(tokenStart, offsetBy: expected.count)])
-            guard magic == controlAuthMagic, WirelessAuth.validate(token, expected: expected) else {
-                debugLog("Control authentication rejected")
-                controlConnection = nil
-                connection.cancel()
-                return
-            }
-            controlInputBuffer = Data(controlInputBuffer.dropFirst(requiredBytes))
-            controlAuthenticated = true
-            debugLog("Control authentication accepted")
+        guard controlAuthenticated else {
+            controlConnection = nil
+            connection.cancel()
+            return
         }
 
-        while let msgType = controlInputBuffer.first {
+        while controlAvailableBytes > 0 {
+            let msgType = controlByte(at: 0)
             switch msgType {
             case WireMessage.touchEvent:
                 // Same payload as the legacy in-band path: type, pointer
                 // count, normalized points, action. Keeping it on this socket
                 // prevents cursor movement from queueing behind video frames.
-                guard controlInputBuffer.count >= 2 else { return }
-                let pointerCount = Int(controlInputBuffer[controlInputBuffer.index(after: controlInputBuffer.startIndex)])
+                guard controlAvailableBytes >= 2 else { return }
+                let pointerCount = Int(controlByte(at: 1))
                 guard pointerCount == 1 || pointerCount == 2 else {
                     debugLog("Invalid control touch pointer count: \(pointerCount)")
-                    controlInputBuffer = Data(controlInputBuffer.dropFirst())
+                    consumeControlBytes(1)
                     continue
                 }
                 let expectedSize = 2 + pointerCount * 8 + 4
-                guard controlInputBuffer.count >= expectedSize else { return }
-                let message = Data(controlInputBuffer.prefix(expectedSize))
-                controlInputBuffer = Data(controlInputBuffer.dropFirst(expectedSize))
+                guard controlAvailableBytes >= expectedSize else { return }
+                let message = controlSlice(length: expectedSize)
+                consumeControlBytes(expectedSize)
 
                 let now = DispatchTime.now().uptimeNanoseconds
                 let actionOffset = 2 + pointerCount * 8
@@ -821,9 +879,9 @@ class StreamingServer {
                 }
 
             case WireMessage.stylusEvent:
-                guard controlInputBuffer.count >= Self.stylusEventSize else { return }
-                let message = Data(controlInputBuffer.prefix(Self.stylusEventSize))
-                controlInputBuffer = Data(controlInputBuffer.dropFirst(Self.stylusEventSize))
+                guard controlAvailableBytes >= Self.stylusEventSize else { return }
+                let message = controlSlice(length: Self.stylusEventSize)
+                consumeControlBytes(Self.stylusEventSize)
                 if touchEnabled, clientSupportsStylus {
                     handleStylusMessage(message)
                 } else {
@@ -832,30 +890,28 @@ class StreamingServer {
 
             case WireMessage.ping:
                 // [type 4][clientTs 8 LE] -> pong [type 5][clientTs 8][serverSendTs 8]
-                guard controlInputBuffer.count >= 9 else { return }
-                let clientTs = controlInputBuffer.withUnsafeBytes {
+                guard controlAvailableBytes >= 9 else { return }
+                let message = controlSlice(length: 9)
+                let clientTs = message.withUnsafeBytes {
                     $0.loadUnaligned(fromByteOffset: 1, as: UInt64.self)
                 }
-                controlInputBuffer = Data(controlInputBuffer.dropFirst(9))
-                let receivedAt = DispatchTime.now().uptimeNanoseconds
+                consumeControlBytes(9)
                 var pong = Data(capacity: 17)
                 pong.append(WireMessage.pong)
                 withUnsafeBytes(of: clientTs) { pong.append(contentsOf: $0) }
                 var sendTs = DispatchTime.now().uptimeNanoseconds
                 withUnsafeBytes(of: &sendTs) { pong.append(contentsOf: $0) }
-                let procDelayMs = Double(sendTs - receivedAt) / 1_000_000.0
-                debugLog(String(format: "CTRL pong: procDelay=%.3fms", procDelayMs))
                 connection.send(content: pong, completion: .contentProcessed { _ in })
 
             case WireMessage.keyframeRequest:
-                guard controlInputBuffer.count >= 2 else { return }
-                let flags = controlInputBuffer[controlInputBuffer.index(controlInputBuffer.startIndex, offsetBy: 1)]
-                controlInputBuffer = Data(controlInputBuffer.dropFirst(2))
+                guard controlAvailableBytes >= 2 else { return }
+                let flags = controlByte(at: 1)
+                consumeControlBytes(2)
                 onKeyframeRequested?((flags & 1) != 0)
 
             case WireMessage.clientSupportsBrightness:
                 // [type 3] payload-free capability: client understands BRIGHT.
-                controlInputBuffer = Data(controlInputBuffer.dropFirst())
+                consumeControlBytes(1)
                 clientSupportsBrightness = true
                 debugLog("Client supports brightness (BRIGHT armed)")
                 if let value = lastBrightness {
@@ -869,7 +925,7 @@ class StreamingServer {
                 // stayed false until a video reconnect re-sent the advert, and
                 // every stroke on the control socket was dropped with no error
                 // visible to the client.
-                controlInputBuffer = Data(controlInputBuffer.dropFirst())
+                consumeControlBytes(1)
                 let firstAdvert = !sessionState.withLock { state -> Bool in
                     let wasSupported = state.clientSupportsStylus
                     state.clientSupportsStylus = true
@@ -881,7 +937,7 @@ class StreamingServer {
 
             default:
                 debugLog("Unknown control type: \(msgType)")
-                controlInputBuffer = Data(controlInputBuffer.dropFirst())
+                consumeControlBytes(1)
             }
         }
     }
@@ -972,6 +1028,7 @@ class StreamingServer {
             state.inputGeneration &+= 1
             state.clientSupportsFrameMetadata = false
             state.clientIsAvcOnly = false
+            state.stylusAckSentOnVideo = false
             state.clientDecodeLimits = nil
             state.selectedCodec = nil
             state.codecSelectedSent = false
@@ -1015,7 +1072,7 @@ class StreamingServer {
         if alreadyStarted {
             if newConnection.state == .ready {
                 networkQueue.async { [weak self, weak newConnection] in
-                    guard let self, let newConnection else { return }
+                    guard let self, let newConnection, self.connection === newConnection else { return }
                     self.onConnectionReady(newConnection, alreadyAuthenticated: alreadyAuthenticated)
                 }
             }
@@ -1234,10 +1291,14 @@ class StreamingServer {
     /// A loopback USB contender proves itself by sending any protocol byte.
     /// Wireless contenders use the full auth handshake above instead.
     private func armLoopbackContenderProof(_ newConnection: NWConnection) {
-        newConnection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak newConnection] data, _, _, error in
+        newConnection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak newConnection] data, _, isComplete, error in
             guard let self = self, let newConnection = newConnection else { return }
             guard self.contender === newConnection else { return }
-            guard error == nil, let data, !data.isEmpty else { return }  // deadline handles silence
+            if error != nil || isComplete {
+                self.clearContender(newConnection, cancelSocket: true)
+                return
+            }
+            guard let data, !data.isEmpty else { return }  // deadline handles silence
             debugLog("Contender spoke (\(data.count)B) — promoting to client")
             self.clearContender(newConnection, cancelSocket: false)
             self.installConnection(newConnection, alreadyStarted: true)
@@ -1281,6 +1342,8 @@ class StreamingServer {
         let disconnectedConnection = connection
         sessionState.withLock { state in
             state.connectionReady = false
+            state.startupPublished = false
+            state.stylusAckSentOnVideo = false
             state.inputGeneration &+= 1
             state.receiving = false
             state.sessionGeneration &+= 1
@@ -1325,11 +1388,13 @@ class StreamingServer {
         // when the socket is. This runs on controlQueue, so the read and any
         // teardown hop to networkQueue, which owns `connection`.
         networkQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             if self.connection != nil {
                 debugLog("Control socket closed; video still live — session continues")
                 return
             }
+            let hasActiveSession = self.sessionState.withLock { $0.connectionReady || $0.startupPublished }
+            guard hasActiveSession else { return }
             debugLog("Control socket closed with no live video — ending session")
             self.markDisconnected()
         }
@@ -1388,6 +1453,17 @@ class StreamingServer {
         // A session with no stamped activity is not being judged, it is waiting
         // on its install. Ending it here would be a false positive.
         guard generation == currentGeneration, let lastInbound else { return }
+        if live, transportMode == .wireless, let connection {
+            frameQueue.async { [weak self, weak connection] in
+                guard let self, let connection, self.frameSendConnection === connection,
+                      self.frameTransportReady,
+                      self.frameSendBudget.isStalled(generation: self.frameSendGeneration) else { return }
+                self.frameTransportReady = false
+                self.frameSendBudget.reset()
+                debugLog("Wireless video send stalled — reconnecting the stream")
+                connection.cancel()
+            }
+        }
         let silence = .now - lastInbound
         guard SessionLifetimePolicy.shouldEndSession(
             sessionLive: live,
@@ -1670,7 +1746,7 @@ class StreamingServer {
     static func normalizedRotation(_ rotation: Int) -> Int {
         let wrapped = ((rotation % 360) + 360) % 360
         let snapped = ((wrapped + 45) / 90) * 90
-        return min(snapped, 270)
+        return snapped % 360
     }
 
     static func clampedDisplaySize(width: Int, height: Int) -> (width: Int, height: Int) {
@@ -1741,7 +1817,9 @@ class StreamingServer {
             state.flipHorizontal = flipHorizontal
             state.flipVertical = flipVertical
         }
-        sendDisplaySize()
+        networkQueue.async { [weak self] in
+            self?.sendDisplaySize()
+        }
     }
 
     func sendDisplaySize() {
@@ -1769,10 +1847,7 @@ class StreamingServer {
         sessionState.withLock { $0.receiving = true }
         debugLog("Starting input receive loop... (touch=\(touchEnabled ? "on" : "off"))")
 
-        // Use loop-based pattern instead of recursion to prevent stack overflow
-        receiveQueue.async { [weak self] in
-            self?.touchReceiveLoop()
-        }
+        touchReceiveLoop()
     }
 
     private func touchReceiveLoop() {
@@ -1781,11 +1856,12 @@ class StreamingServer {
             return
         }
 
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak connection] data, _, isComplete, error in
             // Identity guard: a stale completion from a replaced connection must
             // not kill the live connection's receive loop (isReceiving=false on
             // an old connection would starve the new client's input path).
-            guard let self = self, self.isReceiving, !self.isStopped, self.connection === connection else { return }
+            guard let self = self, let connection = connection,
+                  self.isReceiving, !self.isStopped, self.connection === connection else { return }
 
             if error != nil || isComplete {
                 // A peer that closed cleanly reports isComplete, and a reset
@@ -1808,9 +1884,7 @@ class StreamingServer {
                 self.processInputBuffer(connection: connection)
             }
 
-            self.receiveQueue.async {
-                self.touchReceiveLoop()
-            }
+            self.touchReceiveLoop()
         }
     }
 
@@ -1927,16 +2001,18 @@ class StreamingServer {
                 finishProtocolStartup(on: connection)
 
             case WireMessage.clientSupportsStylus:
-                // Payload-free opt-in. The acknowledgement is emitted only
-                // for a client that explicitly sent this byte, so old Android
-                // clients never receive an unknown server message.
+                // Payload-free opt-in. Always acknowledge once per video
+                // connection (even on reconnect or when the control socket
+                // advertised stylus support first), because Android resets
+                // `stylusSupported = false` on every new connection.
                 consumeInputBytes(1)
-                let firstAdvert = !sessionState.withLock { state -> Bool in
-                    let wasSupported = state.clientSupportsStylus
+                let shouldAck = sessionState.withLock { state -> Bool in
                     state.clientSupportsStylus = true
-                    return wasSupported
+                    guard !state.stylusAckSentOnVideo else { return false }
+                    state.stylusAckSentOnVideo = true
+                    return true
                 }
-                if firstAdvert {
+                if shouldAck {
                     connection.send(
                         content: Data([WireMessage.serverSupportsStylus]),
                         completion: .contentProcessed { _ in }
@@ -2298,9 +2374,8 @@ class StreamingServer {
     }
 
     /// Main-thread only (AppDelegate.stopServer is @MainActor). MUST NOT be
-    /// called from networkQueue, receiveQueue, controlQueue or frameQueue: the
-    /// blocks below `sync` onto each of them, so a call from inside one would
-    /// self-deadlock.
+    /// called from networkQueue, controlQueue or frameQueue: the blocks below
+    /// `sync` onto each of them, so a call from inside one would self-deadlock.
     func stop() {
         // Latch first: a .ready or newConnectionHandler already queued behind
         // this point sees `stopped` and cancels its own socket instead of
@@ -2309,6 +2384,8 @@ class StreamingServer {
             state.stopped = true
             state.receiving = false
             state.connectionReady = false
+            state.startupPublished = false
+            state.stylusAckSentOnVideo = false
             state.inputGeneration &+= 1
             state.clientSupportsStylus = false
             // stop() ENDS the live session, so it advances the generation like
@@ -2340,6 +2417,7 @@ class StreamingServer {
             controlConnection = nil
             controlListener = nil
             controlInputBuffer.removeAll(keepingCapacity: true)
+            controlInputOffset = 0
             controlAuthenticated = false
             controlTouchCount = 0
             lastControlTouchNs = 0
@@ -2350,6 +2428,5 @@ class StreamingServer {
         // Its own frameQueue.sync — never call this from frameQueue.
         retireFrameTransport(nil)
         frameQueue.sync {}
-        receiveQueue.sync {}
     }
 }

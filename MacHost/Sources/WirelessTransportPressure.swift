@@ -2,7 +2,7 @@ import Foundation
 
 /// Crosses the Network.framework -> VideoToolbox boundary without dropping
 /// already-encoded reference frames. StreamingServer records shallow local
-/// send pressure and samples TCP send-buffer headroom; VideoEncoder consults
+/// send pressure and samples TCP send-queue occupancy; VideoEncoder consults
 /// the Wi-Fi gate before submitting routine captures. Forced keyframes bypass it.
 ///
 /// Despite the historical name, this type also owns the per-connection send
@@ -33,9 +33,15 @@ enum WirelessTransportPressure {
     }
 
     /// Start a new video transport generation and return its pressure token.
+    /// Hold `lock` across the USB load-controller transition so a preempted
+    /// USB reset cannot re-activate the controller after a newer wireless reset
+    /// retired it. Lock hierarchy is strictly `WirelessTransportPressure.lock`
+    /// -> `USBAdaptiveLoadController.lock`.
     @discardableResult
     static func reset(wireless: Bool) -> UInt64 {
+        let configuredMaxFPS = wireless ? 60 : USBAdaptiveFramePacer.configuredMaxFPS()
         lock.lock()
+        defer { lock.unlock() }
         state.generation &+= 1
         state.wireless = wireless
         state.ready = false
@@ -45,14 +51,13 @@ enum WirelessTransportPressure {
         state.lastAvailableSendBuffer = nil
         state.usbSendStartTimesNs.removeAll(keepingCapacity: true)
         let generation = state.generation
-        lock.unlock()
 
         if wireless {
             USBAdaptiveLoadController.shared.retireCurrent()
         } else {
             USBAdaptiveLoadController.shared.reset(
                 generation: generation,
-                maxFPS: USBAdaptiveFramePacer.configuredMaxFPS()
+                maxFPS: configuredMaxFPS
             )
         }
         return generation
@@ -125,22 +130,13 @@ enum WirelessTransportPressure {
         }
     }
 
-    /// Sample real TCP sender headroom before submitting an encoded frame.
+    /// Sample TCP send-queue occupancy before submitting an encoded frame.
     ///
-    /// USB forwards the sample to the adaptive FPS controller instead of using
-    /// the Wi-Fi pause below.
-    ///
-    /// On Wi-Fi, if the socket has less than a small amount of headroom, pause
-    /// *future pre-encode* routine captures for a short bounded window. Do not
-    /// require the kernel to have room for the entire encoded frame: a normal
-    /// HEVC frame can be larger than the currently available TCP window even
-    /// when the connection is healthy, and Network.framework will stream that
-    /// frame while the bounded in-flight budget prevents an unbounded queue.
-    /// Using the whole frame as the threshold self-throttles a healthy 60-Hz
-    /// stream to roughly every other frame on small Wi-Fi send buffers.
-    ///
-    /// The deadline always expires by itself, guaranteeing that a probe frame
-    /// eventually gets through and re-samples the socket.
+    /// Apple's `nw_tcp_get_available_send_buffer` / `NWProtocolTCP.Metadata.availableSendBuffer`
+    /// reports bytes currently queued waiting to be acknowledged (0 when the
+    /// socket is drained), not free buffer space. Pause routine Wi-Fi encodes
+    /// briefly when the queued backlog exceeds one frame plus the queue allowance.
+    /// USB forwards the sample to its adaptive load controller instead.
     static func observeSendBuffer(
         generation: UInt64,
         availableBytes: UInt32,
@@ -166,25 +162,15 @@ enum WirelessTransportPressure {
         }
         defer { lock.unlock() }
 
-        // `frameBytes` is intentionally not part of this threshold. It is a
-        // useful diagnostic input at call sites, but requiring one complete
-        // frame of kernel headroom made the sender skip every next frame when
-        // the frame was larger than the socket's advertised free window.
-        let required = UInt64(WirelessFreshnessPolicy.minimumSendBufferHeadroomBytes)
-        // Network.framework reports zero for this metadata on some healthy
-        // Wi-Fi paths (including the IPv6 route used by the live tablet). Zero
-        // is therefore not a reliable low-water mark here. The explicit
-        // in-flight frame/byte budgets remain the hard safety boundary when
-        // the kernel does not provide a usable headroom sample.
-        if availableBytes > 0 && UInt64(availableBytes) < required {
+        let queuedBytes = Int64(availableBytes)
+        let allowance = Int64(max(0, frameBytes)) + Int64(WirelessFreshnessPolicy.maxQueuedBacklogBytes)
+        if queuedBytes > allowance {
             let deadline = nowNs &+ WirelessFreshnessPolicy.sendBufferPauseNs
             if deadline > state.pauseUntilNs {
                 state.pauseUntilNs = deadline
             }
         } else {
-            // Fresh evidence that the TCP queue has room should release an older
-            // buffer-pressure hold immediately. Local sends-in-flight pressure is
-            // still evaluated independently below.
+            // Fresh evidence that the TCP queue drained releases an older hold immediately.
             state.pauseUntilNs = 0
         }
     }
