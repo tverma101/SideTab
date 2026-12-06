@@ -100,6 +100,20 @@ enum StatusDetector {
         return usbDeviceStatus(from: result.output)
     }
 
+    static func physicalUSBSerialsForPresence() -> [String]? {
+        guard !wirelessModeActive, let output = adbDevicesOutput() else { return nil }
+        return physicalUSBSerialsForPresence(from: output)
+    }
+
+    /// A successful but empty list is evidence; a failed or unrecognized
+    /// response is not. Keep physically listed offline/unauthorized devices.
+    static func physicalUSBSerialsForPresence(from output: String) -> [String]? {
+        guard output.split(whereSeparator: \.isNewline).contains(where: {
+            $0.trimmingCharacters(in: .whitespaces) == "List of devices attached"
+        }) else { return nil }
+        return usbRows(from: output).map(\.serial)
+    }
+
     static func usbDeviceStatus(from output: String) -> ADBUSBDeviceStatus {
         let rows = usbRows(from: output)
         if let ready = rows.first(where: { $0.state == "device" }) {

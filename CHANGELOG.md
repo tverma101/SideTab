@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live streams without a verified USB serial no longer claim physical USB detection.
 - Failed Android decoders release rejected input slots and rebuild within a finite budget, with a visible terminal error.
 - Previously live foreground USB sessions retry within a 60-second window, with up to eight attempts and delays growing from 2.5 s to a 10 s cap. This gives the Mac time to relaunch or repair its ADB bridge without retrying indefinitely.
+- A confirmed USB unplug now retires the half-open wired client, pauses capture, and releases the virtual display after a 90-second reconnect grace if no tablet returns.
 - Mac session events and capture rebuilds reject stale callbacks and clean up superseded streams.
 - VideoToolbox settings rebuilds retain the working encoder if replacement allocation fails.
 - Long-running host logs rotate while the file handle stays open and tolerate unavailable storage.

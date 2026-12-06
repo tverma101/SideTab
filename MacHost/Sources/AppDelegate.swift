@@ -59,6 +59,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var statusRefreshTimer: Timer?
     private var lastBackgroundStatusRefreshNs: UInt64 = 0
+    private var usbPresenceSession: StreamingServer.SessionEvent?
+    private var usbPresencePolicy = USBPhysicalPresencePolicy()
+    private var usbPresenceProbeInFlight = false
+    private var lastUSBPresenceProbe: ContinuousClock.Instant?
     /// Prevent overlapping adb subprocess probes when a device or adb server
     /// is slow to answer. The status UI is best-effort; it must never queue
     /// work faster than the connection backend can finish it. The start time
@@ -167,6 +171,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
         let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
+        if settings.connectionMode == .usb, runtime.clientConnected, let server = streamingServer {
+            probeUSBPhysicalPresenceIfDue(server: server)
+        }
 
         // A hidden, disconnected service still checks for a replug so it can
         // repair adb reverse, but it does not need the visible checklist's
@@ -279,6 +286,60 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.scheduleADBReverseRepair(serial: serial)
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func probeUSBPhysicalPresenceIfDue(server: StreamingServer) {
+        let now = ContinuousClock.now
+        guard !usbPresenceProbeInFlight,
+              lastUSBPresenceProbe.map({ now - $0 >= .seconds(10) }) ?? true else { return }
+        let snapshot = server.currentSessionSnapshot()
+        guard snapshot.live else { return }
+        let event = StreamingServer.SessionEvent(serverID: snapshot.serverID, sessionGeneration: snapshot.generation)
+        guard event == usbPresenceSession else { return }
+        let port = settings.port
+        let controlPort = ControlPortResolver.effective(videoPort: port)
+        let needsBinding = usbPresencePolicy.boundSerial == nil
+        usbPresenceProbeInFlight = true
+        lastUSBPresenceProbe = now
+
+        Task.detached(priority: .utility) { [weak self, weak server] in
+            let serials = StatusDetector.physicalUSBSerialsForPresence()
+            var verifiedSerial: String?
+            if needsBinding, let serials, serials.count == 1, let serial = serials.first,
+               StatusDetector.adbReverseConfigured(serial: serial, port: Int(port)),
+               StatusDetector.adbReverseConfigured(serial: serial, port: Int(controlPort)) {
+                verifiedSerial = serial
+            }
+            let verified = verifiedSerial
+            await MainActor.run { [weak self, weak server] in
+                guard let self else { return }
+                self.usbPresenceProbeInFlight = false
+                guard let server, self.streamingServer === server,
+                      self.settings.connectionMode == .usb, self.settings.port == port,
+                      ControlPortResolver.effective(videoPort: port) == controlPort,
+                      self.usbPresenceSession == event,
+                      server.currentSessionEvent() == event else { return }
+                if self.usbPresencePolicy.observe(physicalSerials: serials, verifiedSerial: verified) {
+                    debugLog("Physical USB absence confirmed; retiring the wired client")
+                    server.disconnectClientForTransportLoss(expected: event)
+                }
+            }
+        }
+    }
+
+    /// Leave the listener up for the tablet's 60-second USB resume window.
+    @MainActor
+    private func scheduleUSBRemovalTeardown(event: StreamingServer.SessionEvent, server: StreamingServer) {
+        Task { @MainActor [weak self, weak server] in
+            try? await Task.sleep(for: .seconds(90))
+            guard let self, let server, self.streamingServer === server,
+                  self.runtime.isRunning, !self.runtime.clientConnected else { return }
+            let snapshot = server.currentSessionSnapshot()
+            guard snapshot.serverID == event.serverID, snapshot.generation == event.sessionGeneration,
+                  !snapshot.live else { return }
+            self.stopServer()
         }
     }
 
@@ -918,8 +979,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // networkQueue, where releaseStylusIfNeeded() would post a mouse-up
             // for a pen stroke that handleStylus is still driving on the main
             // thread.
-            server.onClientConnected = { [weak self, weak capture] event in
-                Task { @MainActor [weak self, weak capture] in
+            server.onClientConnected = { [weak self, weak capture, weak server] event in
+                Task { @MainActor [weak self, weak capture, weak server] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     // If the no-client idle policy paused capture, resume it at
@@ -935,6 +996,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // capability negotiation completes.
                     self.nativeBrightness?.pushCurrent()
                     self.runtime.clientConnected = true
+                    self.usbPresenceSession = sessionMode == .usb ? event : nil
+                    self.usbPresencePolicy = USBPhysicalPresencePolicy()
+                    self.lastUSBPresenceProbe = nil
+                    if sessionMode == .usb, let server {
+                        self.probeUSBPhysicalPresenceIfDue(server: server)
+                    }
                 }
             }
             // Runs synchronously on the server's network queue BEFORE the
@@ -953,14 +1020,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 capture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
 
-            server.onClientDisconnected = { [weak self] event in
-                Task { @MainActor [weak self] in
+            server.onClientDisconnected = { [weak self, weak server] event, reason in
+                Task { @MainActor [weak self, weak server] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     self.releaseActiveInput()
+                    self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
+                    if reason == .usbRemoved, let server {
+                        self.screenCapture?.pauseForIdle()
+                        self.performance.currentFPS = 0
+                        self.performance.currentBitrate = 0
+                        self.scheduleUSBRemovalTeardown(event: event, server: server)
+                    }
                 }
             }
 
@@ -1182,6 +1256,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if virtualDisplayManager === attempt.virtualDisplayManager { virtualDisplayManager = nil }
 
         guard clearingSettings else { return }
+        usbPresenceSession = nil
+        usbPresencePolicy = USBPhysicalPresencePolicy()
+        lastUSBPresenceProbe = nil
         releaseActiveInput()
         runtime.isRunning = false
         runtime.displayCreated = false
