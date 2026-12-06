@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Mac menu-bar menu could disappear or jump to an empty Space again.** SideTab had drifted back to a regular Dock app while its dev/release bundlers embedded separate `Info.plist` copies with `LSUIElement=false`; on macOS 27 the status-item click then went through app activation and the system cancelled the menu. The host again runs as an accessory app, both bundlers copy one canonical `LSUIElement=true` plist, and CI rejects a non-accessory regression. The installer now defaults to `/Applications` because macOS 27 menu-bar hiding can force-hide apps run from `~/Applications` regardless of a Hidden Bar visible placement.
 - Live streams without a verified USB serial no longer claim physical USB detection.
 - Failed Android decoders release rejected input slots and rebuild within a finite budget, with a visible terminal error.
-- Previously live foreground USB sessions resume after transient drops within four attempts and 60 seconds.
+- Previously live foreground USB sessions retry within a 60-second window, with up to eight attempts and delays growing from 2.5 s to a 10 s cap. This gives the Mac time to relaunch or repair its ADB bridge without retrying indefinitely.
 - Mac session events and capture rebuilds reject stale callbacks and clean up superseded streams.
 - VideoToolbox settings rebuilds retain the working encoder if replacement allocation fails.
 - Long-running host logs rotate while the file handle stays open and tolerate unavailable storage.
