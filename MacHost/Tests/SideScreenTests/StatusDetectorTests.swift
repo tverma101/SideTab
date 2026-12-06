@@ -13,13 +13,13 @@ final class StatusDetectorTests: XCTestCase {
     func testUsbSerialsIgnoreReadyWifiTransport() {
         let output = """
         List of devices attached
-        R52X30G5TNB\tdevice usb:0-2 product:gts8pwifixx model:SM_X800 device:gts8pwifi transport_id:3
-        192.168.1.130:45809\tdevice product:gts8pwifixx model:SM_X800 device:gts8pwifi transport_id:1
+        TABLET0001\tdevice usb:0-2 product:tablet_wifi model:Tablet_X1 device:tablet_wifi transport_id:3
+        192.168.1.130:45809\tdevice product:tablet_wifi model:Tablet_X1 device:tablet_wifi transport_id:1
         unauthorized-device\tunauthorized usb:0-3
         offline-device\toffline usb:0-4
         """
 
-        XCTAssertEqual(StatusDetector.usbSerials(from: output), ["R52X30G5TNB"])
+        XCTAssertEqual(StatusDetector.usbSerials(from: output), ["TABLET0001"])
     }
 
     func testUsbSerialsAcceptSpaceSeparatedDeviceListing() {
@@ -34,12 +34,12 @@ final class StatusDetectorTests: XCTestCase {
 
     func testUsbStatusExplainsAuthorizationAndOfflineStates() {
         XCTAssertEqual(
-            StatusDetector.usbDeviceStatus(from: "R52X30G5TNB unauthorized usb:0-2 model:SM_X800"),
-            .authorizationRequired(serial: "R52X30G5TNB")
+            StatusDetector.usbDeviceStatus(from: "TABLET0001 unauthorized usb:0-2 model:Tablet_X1"),
+            .authorizationRequired(serial: "TABLET0001")
         )
         XCTAssertEqual(
-            StatusDetector.usbDeviceStatus(from: "R52X30G5TNB offline usb:0-2 model:SM_X800"),
-            .offline(serial: "R52X30G5TNB")
+            StatusDetector.usbDeviceStatus(from: "TABLET0001 offline usb:0-2 model:Tablet_X1"),
+            .offline(serial: "TABLET0001")
         )
         XCTAssertEqual(StatusDetector.usbDeviceStatus(from: "List of devices attached"), .notDetected)
     }
@@ -48,13 +48,13 @@ final class StatusDetectorTests: XCTestCase {
         let output = """
         List of devices attached
         unauthorized-device unauthorized usb:0-3
-        R52X30G5TNB device usb:0-2 model:SM_X800
-        192.168.1.130:45809 device model:SM_X800
+        TABLET0001 device usb:0-2 model:Tablet_X1
+        192.168.1.130:45809 device model:Tablet_X1
         """
 
         XCTAssertEqual(
             StatusDetector.usbDeviceStatus(from: output),
-            .connected(serial: "R52X30G5TNB")
+            .connected(serial: "TABLET0001")
         )
     }
 

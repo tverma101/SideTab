@@ -51,6 +51,19 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(budget.pendingFrames, 1)
     }
 
+    func testSendBudgetReportsStallOnlyAfterTimeoutWithoutProgress() {
+        let budget = FrameSendBudget()
+        budget.reset(generation: 1, transportGeneration: 10)
+        XCTAssertEqual(budget.reserve(bytes: 1_024, transportGeneration: 10, nowNs: 1_000), .accepted(1))
+
+        XCTAssertFalse(budget.isStalled(generation: 1, nowNs: 1_000 + WirelessFreshnessPolicy.sendStallTimeoutNs - 1))
+        XCTAssertTrue(budget.isStalled(generation: 1, nowNs: 1_000 + WirelessFreshnessPolicy.sendStallTimeoutNs))
+
+        // Completing a send advances progress and clears stall state.
+        budget.complete(generation: 1, bytes: 1_024, nowNs: 1_000 + WirelessFreshnessPolicy.sendStallTimeoutNs)
+        XCTAssertFalse(budget.isStalled(generation: 1, nowNs: 1_000 + WirelessFreshnessPolicy.sendStallTimeoutNs * 2))
+    }
+
     // MARK: - Tag table
 
     /// Two messages sharing one tag value cannot be told apart by a client that
@@ -131,6 +144,8 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(StreamingServer.normalizedRotation(180), 180)
         XCTAssertEqual(StreamingServer.normalizedRotation(270), 270)
         XCTAssertEqual(StreamingServer.normalizedRotation(360), 0)
+        XCTAssertEqual(StreamingServer.normalizedRotation(359), 0)
+        XCTAssertEqual(StreamingServer.normalizedRotation(-1), 0)
         XCTAssertEqual(StreamingServer.normalizedRotation(-90), 270)
         XCTAssertEqual(StreamingServer.normalizedRotation(45), 90)
         XCTAssertEqual(StreamingServer.normalizedRotation(300), 270)

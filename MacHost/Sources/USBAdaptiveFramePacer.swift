@@ -80,11 +80,10 @@ final class USBAdaptiveFramePacer {
     func shouldSkip(
         frameHasChanges: Bool?,
         mutatesCapturedPixels: Bool,
-        defaults: UserDefaults = .standard,
+        maxFPS: Int,
+        adaptiveEnabled: Bool,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> Bool {
-        let maxFPS = Self.configuredMaxFPS(defaults: defaults)
-        let adaptiveEnabled = Self.isEnabled(maxFPS: maxFPS, defaults: defaults)
         let motionTarget = adaptiveEnabled
             ? USBAdaptiveLoadController.shared.motionTargetFPS(maxFPS: maxFPS, nowNs: nowNs)
             : maxFPS
@@ -96,6 +95,23 @@ final class USBAdaptiveFramePacer {
             motionTargetFPS: motionTarget,
             nowNs: nowNs
         ).skip
+    }
+
+    func shouldSkip(
+        frameHasChanges: Bool?,
+        mutatesCapturedPixels: Bool,
+        defaults: UserDefaults = .standard,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        let maxFPS = Self.configuredMaxFPS(defaults: defaults)
+        let adaptiveEnabled = Self.isEnabled(maxFPS: maxFPS, defaults: defaults)
+        return shouldSkip(
+            frameHasChanges: frameHasChanges,
+            mutatesCapturedPixels: mutatesCapturedPixels,
+            maxFPS: maxFPS,
+            adaptiveEnabled: adaptiveEnabled,
+            nowNs: nowNs
+        )
     }
 
     /// Deterministic entry point used by tests and diagnostics.

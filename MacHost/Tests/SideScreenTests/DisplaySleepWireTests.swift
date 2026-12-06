@@ -192,6 +192,23 @@ final class DisplaySleepWireTests: XCTestCase {
         XCTAssertEqual(replacementPong, pong)
     }
 
+    func testStylusAckIsReSentOnReconnect() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.start()
+        defer { server.stop() }
+
+        for _ in 0..<2 {
+            let client = try await connect(to: server)
+            defer { client.cancel() }
+            _ = try await receive(13, from: client)
+            client.send(content: Data([WireMessage.clientSupportsStylus]), completion: .contentProcessed { _ in })
+            let ack = try await receive(1, from: client)
+            XCTAssertEqual(ack, Data([WireMessage.serverSupportsStylus]))
+            client.cancel()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     private func touchPacket(x: Float) -> Data {
         var result = Data([2, 1])
         for value in [x.bitPattern, Float(0.5).bitPattern, UInt32(0)] {

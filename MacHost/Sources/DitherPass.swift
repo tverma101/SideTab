@@ -104,26 +104,31 @@ enum DitherPass {
                 break  // time-boxed: photo frames degrade gracefully, no drops
             }
             let row = y * rowBytes
-            let y8 = max(0, y - windowPx) * rowBytes
+            let ringBase = (y & (sourceRingRows - 1)) * w
             let byRow = (y & 7) * 8
-            // Row pre-check: sample both axes at 8 columns. All-zero => flat
-            // row (the common UI case) -> skip in ~µs. A miss only means the
-            // row pays the full per-pixel pass (never an artifact).
+            // Row pre-check: sample both axes against pristine source pixels.
+            // Flat rows still update sourceRing so later non-flat rows never
+            // compare against stale or zeroed ring entries.
             var rowFlat = true
             for s in 0..<8 {
                 let sx = (s * 2 + 1) * w / 16
-                if Int(p[row + sx]) - Int(p[row + max(0, sx - windowPx)]) != 0
-                    || Int(p[row + sx]) - Int(p[y8 + sx]) != 0 {
+                let v = Int(p[row + sx])
+                let vy = y >= windowPx ? Int(sourceRing[ringBase + sx]) : v
+                if v - Int(p[row + max(0, sx - windowPx)]) != 0 || v - vy != 0 {
                     rowFlat = false
                     break
                 }
             }
-            if rowFlat { continue }
+            if rowFlat {
+                for x in 0..<w {
+                    sourceRing[ringBase + x] = p[row + x]
+                }
+                continue
+            }
 
             // Pass 1 — amplitudes, from the source only. Slot `y & 7` still
             // holds row y-8's pristine samples, because rows are snapshotted
             // after they are measured and before they are written.
-            let ringBase = (y & (sourceRingRows - 1)) * w
             for x in 0..<w {
                 let v = Int(p[row + x])
                 let vx = Int(p[row + max(0, x - windowPx)])

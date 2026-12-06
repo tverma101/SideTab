@@ -14,20 +14,24 @@ enum WirelessAuth {
     }
 
     /// Test callers may supply an isolated defaults suite. Production callers use Keychain.
-    static func persist(_ token: Data, defaults: UserDefaults? = nil) {
+    /// Returns true when the token was persisted successfully.
+    @discardableResult
+    static func persist(_ token: Data, defaults: UserDefaults? = nil) -> Bool {
         guard let defaults else {
             let query = keychainQuery()
             SecItemDelete(query as CFDictionary)
             var item = query
             item[kSecValueData as String] = token
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
-                assertionFailure("Unable to persist wireless pairing token in Keychain")
-                return
+            let status = SecItemAdd(item as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                debugLog("Unable to persist wireless pairing token in Keychain (OSStatus=\(status))")
+                return false
             }
-            return
+            return true
         }
         defaults.set(token, forKey: userDefaultsKey)
+        return true
     }
 
     /// Production migration reads the legacy defaults value once, then removes it.
@@ -48,8 +52,9 @@ enum WirelessAuth {
         guard let legacy = UserDefaults.standard.data(forKey: userDefaultsKey), legacy.count == 32 else {
             return nil
         }
-        persist(legacy)
-        UserDefaults.standard.removeObject(forKey: userDefaultsKey)
+        if persist(legacy) {
+            UserDefaults.standard.removeObject(forKey: userDefaultsKey)
+        }
         return legacy
     }
 

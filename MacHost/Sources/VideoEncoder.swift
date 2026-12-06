@@ -79,10 +79,9 @@ class VideoEncoder {
     /// kVTCompressionPropertyKey_AverageBitRate is a CFNumber<SInt32>, so a
     /// target above Int32.max fails the property set silently and 0 or negative
     /// makes VideoToolbox drop the rate control. Everything that reaches the
-    /// session goes through this clamp, including the experimental override,
-    /// which is user-typed text.
-    static let bitrateFloorMbps = 1
-    static let bitrateCeilingMbps = 2_000
+    /// session goes through `EncoderRateControlPolicy`.
+    static let bitrateFloorMbps = EncoderRateControlPolicy.floorMbps
+    static let bitrateCeilingMbps = EncoderRateControlPolicy.ceilingMbps
 
     private struct SessionConfig {
         var bitrateMbps: Int
@@ -120,6 +119,9 @@ class VideoEncoder {
     let codec: StreamCodec
     private let maxBitrateMbps: Int?
     private let wireless: Bool
+    /// Cached once per encoder instance to avoid synchronized UserDefaults reads
+    /// on the 60–120 Hz hot path.
+    private let hdrEnabled: Bool
 
     private let stateLock = OSAllocatedUnfairLock(
         initialState: EncoderState(config: SessionConfig(bitrateMbps: 20, quality: "medium", gamingBoost: false, frameRate: 60))
@@ -163,6 +165,17 @@ class VideoEncoder {
             slots[index] = SubmittedFrame()
             return frame
         }
+
+        mutating func drainLeaseIDs() -> [UInt64] {
+            var leaseIDs: [UInt64] = []
+            for i in slots.indices where slots[i].serial != 0 {
+                if slots[i].hdrLeaseID != 0 {
+                    leaseIDs.append(slots[i].hdrLeaseID)
+                }
+                slots[i] = SubmittedFrame()
+            }
+            return leaseIDs
+        }
     }
 
     private let submittedFrames = OSAllocatedUnfairLock(initialState: SubmittedFrameTable())
@@ -191,6 +204,7 @@ class VideoEncoder {
         }
         self.maxBitrateMbps = maxBitrateMbps.map { max(Self.bitrateFloorMbps, $0) }
         self.wireless = wireless
+        self.hdrEnabled = HDRConverter.enabled
         sessionLock.withLock { $0 = makeConfiguredSession() }
     }
 
@@ -292,7 +306,7 @@ class VideoEncoder {
     /// swapped the session out and the frame never reached VideoToolbox, so no
     /// output callback will run.
     private enum EncodeOutcome {
-        case submitted(OSStatus, serial: UInt64)
+        case submitted(OSStatus, serial: UInt64, hdrSignalled: Bool)
         case noSession
     }
 
@@ -305,7 +319,7 @@ class VideoEncoder {
         // is done reading it. The lease rides along as sourceFrameRefcon and is
         // released by the output callback; a skipped or failed encode has no
         // callback, so it releases here.
-        let leaseID = HDRConverter.enabled ? HDRConverter.leaseID(for: pixelBuffer) : nil
+        let leaseID = hdrEnabled ? HDRConverter.leaseID(for: pixelBuffer) : nil
 
         let callNumber: UInt64? = wireless
             ? stateLock.withLock { state -> UInt64 in
@@ -347,7 +361,7 @@ class VideoEncoder {
             HDRConverter.release(leaseID: inserted.displacedLeaseID)
         }
         let outcome = sessionLock.withLock { handle -> EncodeOutcome in
-            guard let session = handle?.session else { return .noSession }
+            guard let handle else { return .noSession }
             // Measures the *submit* call, not the encode itself: the hardware
             // media engine does the work asynchronously and reports through the
             // output callback below. The gap between this interval and
@@ -355,7 +369,7 @@ class VideoEncoder {
             let encodeSignpost = FramePipelineSignpost.vtEncodeSubmit.beginInterval("submit")
             defer { FramePipelineSignpost.vtEncodeSubmit.endInterval("submit", encodeSignpost) }
             let status = VTCompressionSessionEncodeFrame(
-                session,
+                handle.session,
                 imageBuffer: image.value,
                 presentationTimeStamp: presentationTimeStamp,
                 duration: duration,
@@ -363,18 +377,20 @@ class VideoEncoder {
                 sourceFrameRefcon: submittedFrameRefcon(inserted.serial),
                 infoFlagsOut: nil
             )
-            return .submitted(status, serial: inserted.serial)
+            return .submitted(status, serial: inserted.serial, hdrSignalled: handle.hdrSignalled)
         }
 
+        let hdrSignalled: Bool
         switch outcome {
         case .noSession:
+            hdrSignalled = false
             releaseSubmittedFrame(serial: inserted.serial)
-        case let .submitted(status, serial) where status != noErr:
+        case let .submitted(status, serial, signalled) where status != noErr:
+            hdrSignalled = signalled
             // The forced IDR that was supposed to ride this frame is still owed:
             // a non-monotonic PTS, a session invalidated mid-flight or
             // kVTVideoEncoderMalfunctionErr all drop the request, and the client
-            // then shows frozen/black video until the next natural GOP (up to 5 s
-            // on wireless). This is exactly the codec-switch/reconnect path.
+            // then shows frozen/black video until the next natural GOP.
             if shouldForceKeyframe {
                 stateLock.withLock { state in state.pendingForceKeyframe = true }
             }
@@ -391,12 +407,12 @@ class VideoEncoder {
             if errorCount <= 3 || errorCount.isMultiple(of: 60) {
                 debugLog("VideoToolbox encode rejected frame (\(wireless ? "wireless" : "usb")): status=\(status), errors=\(errorCount)")
             }
-        case .submitted:
-            break
+        case let .submitted(_, _, signalled):
+            hdrSignalled = signalled
         }
 
-        if sessionLock.withLock({ $0?.hdrSignalled ?? false }) != frameIsTenBit {
-            noteColorimetryMismatch(frameIsTenBit: frameIsTenBit)
+        if hdrSignalled != frameIsTenBit {
+            noteColorimetryMismatch(frameIsTenBit: frameIsTenBit, signalled: hdrSignalled)
         }
 
         if wireless, let callNumber = callNumber, callNumber.isMultiple(of: 60) {
@@ -420,6 +436,16 @@ class VideoEncoder {
         stateLock.withLock { $0.encodedOutputs &+= 1 }
     }
 
+    func noteAsyncEncodeError(status: OSStatus) {
+        let errorCount = stateLock.withLock { state -> UInt64 in
+            state.encodeErrors &+= 1
+            return state.encodeErrors
+        }
+        if errorCount <= 3 || errorCount.isMultiple(of: 60) {
+            debugLog("VideoToolbox async encode failed (\(wireless ? "wireless" : "usb")): status=\(status), errors=\(errorCount)")
+        }
+    }
+
     private static func isTenBitBuffer(_ buffer: CVPixelBuffer) -> Bool {
         let format = CVPixelBufferGetPixelFormatType(buffer)
         return format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -430,14 +456,13 @@ class VideoEncoder {
     /// receiver is applying a transfer function the pixels were not encoded
     /// with (PQ on 8-bit SDR, or the reverse). It cannot be fixed per frame —
     /// the VUI lives in the bitstream header — so it is surfaced loudly.
-    private func noteColorimetryMismatch(frameIsTenBit: Bool) {
+    private func noteColorimetryMismatch(frameIsTenBit: Bool, signalled: Bool) {
         let count = stateLock.withLock { state -> UInt64 in
             state.colorimetryMismatches &+= 1
             return state.colorimetryMismatches
         }
         if count <= 3 || count.isMultiple(of: 60) {
-            let signalled = sessionLock.withLock { $0?.hdrSignalled ?? false }
-            debugLog("Colorimetry mismatch #\(count): session VUI says \(signalled ? "10-bit PQ" : "8-bit SDR") but the frame is \(frameIsTenBit ? "10-bit" : "8-bit") — ScreenCapture fell back after HDRConverter.convert returned nil; the stream is mislabelled until the session is rebuilt")
+            debugLog("Colorimetry mismatch #\(count): session VUI says \(signalled ? "10-bit PQ" : "8-bit SDR") but the frame is \(frameIsTenBit ? "10-bit" : "8-bit")")
         }
     }
 
@@ -453,6 +478,9 @@ class VideoEncoder {
         }
         if let session = outgoing?.session {
             VTCompressionSessionInvalidate(session)
+        }
+        for leaseID in submittedFrames.withLock({ $0.drainLeaseIDs() }) {
+            HDRConverter.release(leaseID: leaseID)
         }
     }
 
@@ -501,6 +529,13 @@ class VideoEncoder {
 
         // Ultra-low latency config for real-time streaming
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        if #available(macOS 14.0, *) {
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                value: kCFBooleanTrue
+            )
+        }
 
         let hdrRequested = HDRConverter.isTenBitPQActive(width: width, height: height)
         // VideoToolbox exposes no 10-bit H.264 profile constant, so an AVC
@@ -556,54 +591,37 @@ class VideoEncoder {
         default: presetMbps = 20
         }
 
-        let expBitrate = Self.clampBitrateMbps(
-            UserDefaults.standard.object(forKey: "SideScreen_exp_bitrate") as? Int
-        )
-        // Transport mode is captured when this encoder is created. Reading the
-        // mutable preference here lets a mode toggle or stale defaults change
-        // rate control/GOP policy underneath an already-running USB session.
+        let expBitrate = UserDefaults.standard.object(forKey: "SideScreen_exp_bitrate") as? Int
         let isWireless = wireless
 
-        // The historic UI bitrate control was designed for the USB path and
-        // defaults to 1000 Mbps. Feeding that value into Wi-Fi defeats the
-        // bounded 6..60 Mbps quality ladder and can ask VideoToolbox for a
-        // gigabit stream before TCP/backpressure has any chance to help.
-        // Wireless follows the quality preset, then applies its session cap.
-        // USB keeps the old explicit floor for users who deliberately want
-        // very high cable bitrate. The wireless session cap also bounds an
-        // experimental bitrate override so a debug knob cannot defeat the
-        // production LAN safety contract.
-        let uiFloor = (!isWireless && config.bitrateMbps >= 100 && config.bitrateMbps <= 2000) ? config.bitrateMbps : 0
-        let uncappedTargetMbps = expBitrate
-            ?? ((config.gamingBoost || isWireless) ? presetMbps : max(presetMbps, uiFloor))
-        let sessionBitrateCapMbps = (isWireless
-            ? WirelessFreshnessPolicy.averageBitrateMbps
-            : maxBitrateMbps
-        ).map { min(max($0, Self.bitrateFloorMbps), Self.bitrateCeilingMbps) }
-        let cappedTargetMbps = sessionBitrateCapMbps.map { min(uncappedTargetMbps, $0) } ?? uncappedTargetMbps
-        let targetMbps = Self.clampBitrateMbps(cappedTargetMbps) ?? Self.bitrateFloorMbps
+        let rateControl = EncoderRateControlPolicy.resolve(
+            EncoderRateControlPolicy.Request(
+                qualityPresetMbps: presetMbps,
+                uiBitrateMbps: config.bitrateMbps,
+                gamingBoost: config.gamingBoost,
+                isWireless: isWireless,
+                experimentalBitrateMbps: expBitrate,
+                sessionCapMbps: isWireless
+                    ? WirelessFreshnessPolicy.averageBitrateMbps
+                    : maxBitrateMbps
+            )
+        )
+        let targetMbps = rateControl.targetMbps
         let avgBps = targetMbps * 1_000_000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: avgBps as CFNumber)
 
-        // Hard cap: bytes over a 1s window at 1.5x target — the guarantee
-        // that keeps per-frame size (and thus decoder+transport load) bounded
-        // during complex motion. This is the property pair VideoToolbox
-        // documents for live streaming, and it is effective here: encode()
-        // submits a real per-frame duration, which is what makes the rate
-        // controller (and therefore DataRateLimits) meaningful. (Passing
-        // kCMTimeInvalid for duration, as the VirtualDisplayKit reference does,
-        // gives the encoder no timeline and no rate control at all.)
-        // The property pair only works because Quality is never set on this
-        // session.
-        let requestedPeakMbps = targetMbps + targetMbps / 2
-        let peakCeilingMbps = isWireless
-            ? WirelessFreshnessPolicy.peakBitrateMbps
-            : sessionBitrateCapMbps.map { $0 + $0 / 2 } ?? Int.max
-        let peakMbps = min(requestedPeakMbps, peakCeilingMbps)
+        // Hard cap: bytes over a 1s window at 1.5x target. Target and peak
+        // ceiling are resolved together by EncoderRateControlPolicy.
+        let peakMbps = rateControl.peakMbps
         let capBytes = peakMbps * 1_000_000 / 8
         let dataRateLimits = [capBytes, 1] as CFArray
         let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
-        debugLog("Rate control: path=\(isWireless ? "wireless" : "usb") avg=\(targetMbps)Mbps cap=\(peakMbps)Mbps/1s (DataRateLimits status=\(limitStatus))")
+        debugLog(
+            "Rate control: path=\(isWireless ? "wireless" : "usb") avg=\(targetMbps)Mbps cap=\(peakMbps)Mbps/1s " +
+            "source=\(rateControl.source.rawValue) ui=\(config.bitrateMbps)Mbps preset=\(presetMbps)Mbps " +
+            (rateControl.clampedInput ? "clamped=true " : "") +
+            "(DataRateLimits status=\(limitStatus))"
+        )
 
         // Frame rate settings
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: config.frameRate as CFNumber)
@@ -661,10 +679,6 @@ class VideoEncoder {
         let codecName = codec == .hevc ? "H.265" : "H.264"
         debugLog("VideoToolbox encoder configured (" + codecName + ", quality=" + mode + ", " + String(config.frameRate) + "fps)")
         return SessionHandle(session: session, hdrSignalled: hdrSignalled, targetMbps: targetMbps)
-    }
-
-    private static func clampBitrateMbps(_ value: Int?) -> Int? {
-        value.map { min(max($0, bitrateFloorMbps), bitrateCeilingMbps) }
     }
 }
 
@@ -752,7 +766,11 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         HDRConverter.release(leaseID: leaseID)
     }
 
-    guard status == noErr, let submitted,
+    guard status == noErr else {
+        encoder.noteAsyncEncodeError(status: status)
+        return
+    }
+    guard let submitted,
           let sampleBuffer = sampleBuffer else {
         return
     }
@@ -791,6 +809,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     )
 
     guard statusCode == kCMBlockBufferNoErr,
+          totalLength > 0,
           let dataPointer = dataPointer else {
         return
     }
@@ -806,11 +825,26 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         appendParameterSets(for: sampleBuffer, codec: encoder.codec, into: &frameData)
     }
 
-    VideoEncoder.appendAnnexBFrame(
-        from: UnsafeRawPointer(dataPointer),
-        totalLength: totalLength,
-        into: &frameData
-    )
+    if lengthAtOffset >= totalLength {
+        VideoEncoder.appendAnnexBFrame(
+            from: UnsafeRawPointer(dataPointer),
+            totalLength: totalLength,
+            into: &frameData
+        )
+    } else {
+        // Non-contiguous CMBlockBuffer: copy into a contiguous buffer before
+        // walking length-prefixed NALUs so we never read past the first block.
+        var contiguous = [UInt8](repeating: 0, count: totalLength)
+        let copyStatus = contiguous.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+            return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLength, destination: base)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+        contiguous.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            VideoEncoder.appendAnnexBFrame(from: base, totalLength: totalLength, into: &frameData)
+        }
+    }
 
     encoder.noteEncodedOutput()
     encoder.onEncodedFrame?(frameData, timestamp, isKeyframe, submitted.transportGeneration)

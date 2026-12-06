@@ -38,14 +38,16 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding)
     }
 
-    func testLowTcpHeadroomCreatesOnlyBoundedPause() {
+    func testHighTcpQueuedBacklogCreatesOnlyBoundedPause() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 1_000_000_000
 
+        // availableSendBuffer reports queued bytes waiting for ACK.
+        // 200 KB queued > 64 KB frame + 64 KB headroom triggers bounded pause.
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 8 * 1024,
+            availableBytes: 200 * 1024,
             frameBytes: 64 * 1024,
             nowNs: now
         )
@@ -54,11 +56,12 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding(at: now + 20_000_000))
     }
 
-    func testZeroTcpHeadroomSampleDoesNotSelfThrottleHealthyRoute() {
+    func testDrainedTcpSendBufferDoesNotThrottleHealthyRoute() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 1_500_000_000
 
+        // Zero queued bytes means the send buffer is completely drained.
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
             availableBytes: 0,
@@ -69,14 +72,14 @@ final class WirelessTransportPressureTests: XCTestCase {
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding(at: now + 1))
     }
 
-    func testHealthyTcpHeadroomReleasesOlderBufferPauseImmediately() {
+    func testDrainedTcpSendBufferReleasesOlderBufferPauseImmediately() {
         let generation = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: generation)
         let now: UInt64 = 2_000_000_000
 
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 4 * 1024,
+            availableBytes: 200 * 1024,
             frameBytes: 48 * 1024,
             nowNs: now
         )
@@ -84,7 +87,7 @@ final class WirelessTransportPressureTests: XCTestCase {
 
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 256 * 1024,
+            availableBytes: 0,
             frameBytes: 48 * 1024,
             nowNs: now + 2
         )
@@ -99,7 +102,7 @@ final class WirelessTransportPressureTests: XCTestCase {
         WirelessTransportPressure.beginSend(generation: generation)
         WirelessTransportPressure.observeSendBuffer(
             generation: generation,
-            availableBytes: 0,
+            availableBytes: 2_000_000,
             frameBytes: 1_000_000,
             nowNs: 100
         )
@@ -118,7 +121,7 @@ final class WirelessTransportPressureTests: XCTestCase {
         WirelessTransportPressure.completeSend(generation: oldGeneration)
         WirelessTransportPressure.observeSendBuffer(
             generation: oldGeneration,
-            availableBytes: 0,
+            availableBytes: 1_000_000,
             frameBytes: 500_000,
             nowNs: 100
         )

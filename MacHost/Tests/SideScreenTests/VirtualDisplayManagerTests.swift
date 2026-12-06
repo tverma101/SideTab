@@ -286,6 +286,19 @@ final class VirtualDisplayManagerTests: XCTestCase {
         )
     }
 
+    func testOriginAdjacentToOneDisplayButOverlappingAnotherIsRejected() {
+        let second = CGRect(x: 3024, y: 0, width: 2560, height: 1440)
+        // Origin (3024, 0) touches `laptop`'s right edge, so a per-display check
+        // against `laptop` alone would accept it — even though it overlaps `second`.
+        XCTAssertFalse(
+            VirtualDisplayPlacement.isReachable(
+                savedOrigin: CGPoint(x: 3024, y: 0),
+                virtualSize: virtualSize,
+                physicalBounds: [laptop, second]
+            )
+        )
+    }
+
     func testDegenerateInputsAreNotReachable() {
         XCTAssertFalse(
             VirtualDisplayPlacement.isReachable(

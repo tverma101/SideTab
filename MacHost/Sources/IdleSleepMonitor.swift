@@ -48,8 +48,17 @@ final class IdleSleepMonitor {
                 self?.tick()
             }
         }
+        t.tolerance = 0.5
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    /// Notify the monitor immediately when the host already resumed capture on
+    /// client connect so the next 2 s tick does not fire a duplicate resume
+    /// and spurious recovery pulse.
+    func noteClientConnected() {
+        idleSince = nil
+        paused = false
     }
 
     func stop() {

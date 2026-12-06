@@ -149,6 +149,29 @@ final class DitherPassTests: XCTestCase {
         XCTAssertGreaterThan(changed, width * height / 4, "a 2 LSB/px ramp must be dithered")
     }
 
+    func testFlatTopRegionFollowedByGradientDoesNotCorruptSourceRing() throws {
+        // Rows 0..<24 are flat (value 100); rows 24..<64 ramp across x.
+        // Previously, skipping the ring copy on flat rows left stale bytes in
+        // sourceRing when the first non-flat row read 8 rows above.
+        let buffer = try makeBuffer { x, y in y < 24 ? 100 : UInt8(60 + (x / 8) * 2) }
+        XCTAssertTrue(DitherPass.apply(buffer))
+        for y in 0..<16 {
+            for x in 0..<width {
+                XCTAssertEqual(luma(of: buffer, x: x, y: y), 100, "top flat pixel (\(x),\(y)) was dithered")
+            }
+        }
+        var dithered = 0
+        for y in 24..<height {
+            for x in 0..<width {
+                let source = UInt8(60 + (x / 8) * 2)
+                let delta = abs(Int(luma(of: buffer, x: x, y: y)) - Int(source))
+                XCTAssertLessThanOrEqual(delta, 2)
+                if delta != 0 { dithered += 1 }
+            }
+        }
+        XCTAssertGreaterThan(dithered, (width * (height - 24)) / 4)
+    }
+
     func testUnsupportedFormatIsRejected() throws {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(

@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 
 /// In-sender test-pattern injection — RIG VALIDATION ONLY. This exists so a
 /// validation run shows known pixels.
@@ -21,6 +22,8 @@ import ImageIO
 /// interleaved CbCr) are supported — 10-bit biplanar buffers no-op with a log
 /// line.
 enum PatternInjector {
+    private static let cachedFileImage = OSAllocatedUnfairLock<(path: String, image: RGBImage)?>(initialState: nil)
+
     static func isActive() -> Bool {
         UserDefaults.standard.string(forKey: "SideScreen_exp_pattern") != nil
     }
@@ -41,18 +44,27 @@ enum PatternInjector {
         // Used for the native-vs-stream chart A/B (2026-08-15).
         if kind == "file" {
             let path = UserDefaults.standard.string(forKey: "SideScreen_exp_patternFile") ?? ""
-            guard !path.isEmpty, let rgb = loadPNG(path) else {
+            guard !path.isEmpty, let rgb = cachedOrLoadPNG(path) else {
                 debugLog("PatternInjector: file mode but no loadable PNG at '\(path)'")
                 return
             }
             fillFromRGB(rgb, into: buffer, fullRange: fullRange)
-            debugLog("PatternInjector: injected file \(path) (\(rgb.width)x\(rgb.height))")
             return
         }
         fillPattern(kind, buffer: buffer, base: base, fullRange: fullRange)
     }
 
     struct RGBImage { let width: Int; let height: Int; let pixels: [UInt8] } // RGBA
+
+    private static func cachedOrLoadPNG(_ path: String) -> RGBImage? {
+        if let cached = cachedFileImage.withLock({ $0 }), cached.path == path {
+            return cached.image
+        }
+        guard let loaded = loadPNG(path) else { return nil }
+        cachedFileImage.withLock { $0 = (path, loaded) }
+        debugLog("PatternInjector: loaded file \(path) (\(loaded.width)x\(loaded.height))")
+        return loaded
+    }
 
     static func loadPNG(_ path: String) -> RGBImage? {
         let url = URL(fileURLWithPath: path) as CFURL

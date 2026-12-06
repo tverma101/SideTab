@@ -42,7 +42,7 @@ final class BrightnessMonitor {
         prefsPath: String = NSHomeDirectory() + "/Library/Preferences/pro.betterdisplay.BetterDisplay.plist",
         pollS: TimeInterval = 0.33,
         debounceS: TimeInterval = 0.10,
-        displayNames: [String] = ["SideScreen", "BetterCast Display (Android (USB))"]
+        displayNames: [String] = ["SideTab", "SideScreen", "BetterCast Display (Android (USB))"]
     ) {
         self.prefsPath = prefsPath
         self.pollS = pollS
@@ -91,7 +91,11 @@ final class BrightnessMonitor {
             else { return false }
             return connected && displayNames.contains(where: { name.contains($0) })
         }
-        guard let did = candidates.keys.max() else { return }
+        guard let did = candidates.keys.max(by: { lhs, rhs in
+            let li = Int(lhs) ?? -1
+            let ri = Int(rhs) ?? -1
+            return li == ri ? lhs < rhs : li < ri
+        }) else { return }
         let value = candidates[did]?["value"] as? Double
 
         if !baselineTaken {
@@ -135,24 +139,21 @@ final class BrightnessMonitor {
 
     private func send(_ v: Double, display: String) {
         let clamped = max(0.0, min(1.0, v))
-        let level = UInt8((clamped * 255.0).rounded())
+        let level = NativeBrightnessController.level(forNormalizedValue: clamped)
         debugLog(String(format: "BrightnessMonitor: Display:%@ v=%.3f -> BRIGHT %d", display, clamped, level))
         onBrightness?(level)
     }
 
     /// Parse the BetterDisplay prefs plist (binary or XML) into
     /// [displayId: ["name": String, "connected": Bool, "value": Double]].
-    private func parsePrefs() -> [String: [String: Any]]? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: prefsPath)) else { return nil }
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-              let root = plist as? [String: Any]
-        else { return nil }
+    static func parsePrefsDictionary(_ root: [String: Any]) -> [String: [String: Any]] {
+        let marker = "@Display:"
         var out: [String: [String: Any]] = [:]
         for (key, raw) in root {
-            let parts = key.split(separator: "@", maxSplits: 1)
-            guard parts.count == 2, parts[1].hasPrefix("Display:") else { continue }
-            let prop = String(parts[0])
-            let did = String(parts[1].dropFirst("Display:".count))
+            guard let range = key.range(of: marker, options: .backwards) else { continue }
+            let prop = String(key[..<range.lowerBound])
+            let did = String(key[range.upperBound...])
+            guard !did.isEmpty else { continue }
             var entry = out[did] ?? [:]
             if prop == "name", let s = raw as? String {
                 entry["name"] = s
@@ -164,5 +165,13 @@ final class BrightnessMonitor {
             out[did] = entry
         }
         return out
+    }
+
+    private func parsePrefs() -> [String: [String: Any]]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: prefsPath)) else { return nil }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let root = plist as? [String: Any]
+        else { return nil }
+        return Self.parsePrefsDictionary(root)
     }
 }

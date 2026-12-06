@@ -31,7 +31,7 @@ final class BrightnessMenuItemView: NSView {
         slider.isContinuous = true
         slider.target = self
         slider.action = #selector(valueChanged(_:))
-        slider.setAccessibilityLabel("SideScreen tablet brightness")
+        slider.setAccessibilityLabel("SideTab tablet brightness")
 
         valueLabel.alignment = .right
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)

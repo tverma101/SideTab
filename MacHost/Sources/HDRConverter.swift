@@ -339,13 +339,6 @@ enum HDRConverter {
     /// count, so a stale or odd buffer is an out-of-bounds write, not an error
     /// return.
     private static func convertPlanes(_ src: CVPixelBuffer, _ dst: CVPixelBuffer, width: Int, height: Int) -> Bool {
-        guard let srcY = CVPixelBufferGetBaseAddressOfPlane(src, 0),
-              let srcC = CVPixelBufferGetBaseAddressOfPlane(src, 1),
-              let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
-              let dstC = CVPixelBufferGetBaseAddressOfPlane(dst, 1) else {
-            debugLog("HDRConverter: unmapped plane (src planes=\(CVPixelBufferGetPlaneCount(src)), dst planes=\(CVPixelBufferGetPlaneCount(dst)))")
-            return false
-        }
         let cW = width / 2
         let cH = height / 2
         guard CVPixelBufferGetWidthOfPlane(src, 0) == width,
@@ -360,11 +353,19 @@ enum HDRConverter {
             return false
         }
 
-        CVPixelBufferLockBaseAddress(src, [])
-        CVPixelBufferLockBaseAddress(dst, [])
-        defer {
-            CVPixelBufferUnlockBaseAddress(dst, [])
-            CVPixelBufferUnlockBaseAddress(src, [])
+        // IOSurface-backed pixel buffers return nil from GetBaseAddressOfPlane
+        // until locked, so lock both buffers before resolving plane pointers.
+        guard CVPixelBufferLockBaseAddress(src, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+
+        guard let srcY = CVPixelBufferGetBaseAddressOfPlane(src, 0),
+              let srcC = CVPixelBufferGetBaseAddressOfPlane(src, 1),
+              let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+              let dstC = CVPixelBufferGetBaseAddressOfPlane(dst, 1) else {
+            debugLog("HDRConverter: unmapped plane (src planes=\(CVPixelBufferGetPlaneCount(src)), dst planes=\(CVPixelBufferGetPlaneCount(dst)))")
+            return false
         }
 
         var srcYBuf = vImage_Buffer(
@@ -375,12 +376,14 @@ enum HDRConverter {
             data: dstY, height: vImagePixelCount(height), width: vImagePixelCount(width),
             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
         )
+        // Plane 1 is interleaved CbCr: each chroma pixel has 2 samples (Cb, Cr),
+        // so there are 2 * cW UInt8 inputs and 2 * cW UInt16 outputs per row.
         var srcCBuf = vImage_Buffer(
-            data: srcC, height: vImagePixelCount(cH), width: vImagePixelCount(cW),
+            data: srcC, height: vImagePixelCount(cH), width: vImagePixelCount(cW * 2),
             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(src, 1)
         )
         var dstCBuf = vImage_Buffer(
-            data: dstC, height: vImagePixelCount(cH), width: vImagePixelCount(cW),
+            data: dstC, height: vImagePixelCount(cH), width: vImagePixelCount(cW * 2),
             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
         )
 

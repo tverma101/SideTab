@@ -145,11 +145,12 @@ final class ScreenCaptureTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
     }
 
-    func testWiredNativeSixtySamplesWithHeadroomWithoutRaisingOtherModes() {
+    func testNativeCadenceSamplesWithHeadroomAcrossUSBAndWireless() {
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .usb), CMTime(value: 1, timescale: 120))
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 60))
-        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 120, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 120))
-        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless), CMTime(value: 1, timescale: 60))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 120, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 240))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .wireless), CMTime(value: 1, timescale: 120))
+        XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .wireless), CMTime(value: 1, timescale: 60))
     }
 
     // MARK: - Encode backpressure
@@ -258,6 +259,35 @@ final class ScreenCaptureTests: XCTestCase {
         XCTAssertFalse(capture.displaySleeping)
         XCTAssertTrue(capture.idlePaused, "The absent-client pause survives both wakes")
         capture.resumeFromDisplaySleep()
+        XCTAssertEqual(transitions, [true, false])
+    }
+
+    @MainActor
+    func testScreenLockPausesIndependentlyAndPublishesAggregateEdges() async throws {
+        let capture = try await ScreenCapture()
+        var transitions: [Bool] = []
+        capture.onDisplaySleepChanged = { transitions.append($0) }
+        capture.markSessionLiveForTests()
+        defer { capture.stopStreaming() }
+
+        capture.pauseForScreenLock()
+        XCTAssertTrue(capture.displaySleeping)
+        XCTAssertTrue(capture.idlePaused)
+        XCTAssertEqual(transitions, [true])
+
+        // Reconnect must not resume capture while screen is locked.
+        capture.resumeFromIdle()
+        XCTAssertTrue(capture.idlePaused)
+
+        // Coexisting display sleep keeps standby active even if screen unlocks first.
+        capture.pauseForDisplaySleep()
+        capture.resumeFromScreenLock()
+        XCTAssertTrue(capture.displaySleeping)
+        XCTAssertEqual(transitions, [true])
+
+        capture.resumeFromDisplaySleep()
+        XCTAssertFalse(capture.displaySleeping)
+        XCTAssertFalse(capture.idlePaused)
         XCTAssertEqual(transitions, [true, false])
     }
 

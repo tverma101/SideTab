@@ -30,13 +30,18 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
         XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 110 * ms), 90)
     }
 
-    func testLargeFrameDoesNotImplyCongestionWhenBufferStillHasHeadroom() {
+    func testSmallQueuedBacklogWithinFrameAllowanceDoesNotTriggerPressure() {
         let controller = USBAdaptiveLoadController()
         controller.reset(generation: 20, maxFPS: 120)
 
-        // Frame is far larger than current TCP headroom, but Network.framework
-        // can consume it asynchronously. This must not recreate the old false
-        // "one whole frame must fit" rule.
+        // availableSendBuffer reports bytes currently queued waiting for ACK.
+        // Zero or <= frameBytes + 256 KB is healthy.
+        controller.observeSendBuffer(
+            generation: 20,
+            availableBytes: 0,
+            frameBytes: 1_000_000,
+            nowNs: 90 * ms
+        )
         controller.observeSendBuffer(
             generation: 20,
             availableBytes: 64 * 1024,
@@ -48,13 +53,13 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
         XCTAssertEqual(controller.snapshotForTest().mildPressureStrikes, 0)
     }
 
-    func testCriticalHeadroomIsOnlyMildAndHealthyCompletionDecaysIt() {
+    func testLargeQueuedBacklogIsOnlyMildAndHealthyCompletionDecaysIt() {
         let controller = USBAdaptiveLoadController()
         controller.reset(generation: 21, maxFPS: 120)
 
         controller.observeSendBuffer(
             generation: 21,
-            availableBytes: 1,
+            availableBytes: 1_500_000,
             frameBytes: 1_000_000,
             nowNs: 100 * ms
         )
@@ -159,7 +164,7 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
 
         controller.observeSendBuffer(
             generation: 10,
-            availableBytes: 1,
+            availableBytes: 500_000,
             frameBytes: 100_000,
             nowNs: 100 * ms
         )
