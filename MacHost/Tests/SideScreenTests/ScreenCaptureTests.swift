@@ -212,6 +212,20 @@ final class ScreenCaptureTests: XCTestCase {
         )
     }
 
+    func testStreamOutputRepeatedDeliveryAndClearing() throws {
+        let sample = try XCTUnwrap(SampleBufferFactory.readySampleBuffer())
+        let output = StreamOutput()
+        var delivered = 0
+        output.onFrameReceived = { _ in delivered += 1 }
+        for _ in 0..<24_000 {
+            output.deliverFrame(sample, of: .screen)
+        }
+        XCTAssertEqual(delivered, 24_000)
+        output.onFrameReceived = nil
+        output.deliverFrame(sample, of: .screen)
+        XCTAssertEqual(delivered, 24_000)
+    }
+
     // MARK: - Session fences
 
     func testIdlePauseRequiresALiveStream() async throws {
