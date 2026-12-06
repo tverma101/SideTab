@@ -44,6 +44,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var virtualDisplayManager: VirtualDisplayManager?
     var brightnessMonitor: BrightnessMonitor?
     var nativeBrightness: NativeBrightnessController?
+    /// Mirrors Night Shift into the tablet's Eye comfort shield while a
+    /// client is connected (NightShiftMonitor.swift).
+    @MainActor private lazy var nightShiftMirror = NightShiftMirror()
     var idleSleepMonitor: IdleSleepMonitor?
     var settings = DisplaySettings()
     var runtime = DisplayRuntimeState()
@@ -100,6 +103,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("✅ App launched")
+
+        // Constructing the mirror starts any pending-restore retry even when
+        // no tablet reconnects during this launch.
+        _ = nightShiftMirror
 
         nativeBrightness = NativeBrightnessController()
         nativeBrightness?.onBrightness = { [weak self] level in
@@ -962,9 +969,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
             attempt.streamingServer = server
             server.touchEnabled = config.touchEnabled
+            let wirelessClientModel = OSAllocatedUnfairLock<String?>(initialState: nil)
             if sessionMode == .wireless {
                 server.expectedAuthToken = WirelessAuth.loadOrCreate()
                 server.onWirelessClientPaired = { [weak self, weak server] deviceName in
+                    // Written synchronously before the server installs the
+                    // session, so onClientConnected never depends on MainActor
+                    // task ordering for this identity.
+                    wirelessClientModel.withLock { $0 = deviceName }
                     // Identity is read on the server's own queue, while the
                     // handshake that produced it is still the live session.
                     guard let server else { return }
@@ -1023,6 +1035,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // client has joined; StreamingServer queues it until BRIGHT
                     // capability negotiation completes.
                     self.nativeBrightness?.pushCurrent()
+                    let activeVideoPort = Int(server?.videoPortNumber ?? videoPort)
+                    let activeControlPort = Int(
+                        server?.controlPortNumber ?? ControlPortResolver.effective(videoPort: videoPort)
+                    )
+                    self.nightShiftMirror.clientConnected(
+                        connectionMode: sessionMode,
+                        wirelessDeviceModel: wirelessClientModel.withLock { $0 },
+                        wirelessClientHost: event.clientHost,
+                        usbVideoPort: activeVideoPort,
+                        usbControlPort: activeControlPort,
+                        sessionGeneration: event.sessionGeneration
+                    )
                     self.runtime.clientConnected = true
                     self.usbPresenceSession = sessionMode == .usb ? event : nil
                     self.usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -1053,6 +1077,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     self.releaseActiveInput()
+                    self.nightShiftMirror.clientDisconnected(sessionGeneration: event.sessionGeneration)
                     self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
@@ -1294,6 +1319,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         usbPresencePolicy = USBPhysicalPresencePolicy()
         lastUSBPresenceProbe = nil
         releaseActiveInput()
+        nightShiftMirror.releaseNow()
         runtime.isRunning = false
         runtime.displayCreated = false
         runtime.clientConnected = false
@@ -1938,6 +1964,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // for the whole termination sequence.
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = nil
+
+        // Hand the tablet its own Eye comfort settings back before quitting.
+        nightShiftMirror.releaseForTermination()
 
         // Stop server and cleanup
         stopServer()
