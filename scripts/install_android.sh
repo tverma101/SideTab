@@ -29,16 +29,38 @@ echo "📱 Installing Android app..."
 # Confirm the target before spending time on a build. A normal install always
 # rebuilds so an old ignored APK can never masquerade as the current source.
 "$ADB_BIN" start-server >/dev/null
-ADB_DEVICES="$($ADB_BIN devices -l 2>&1 || true)"
-ADB_SERIAL="$(printf '%s\n' "$ADB_DEVICES" | sidescreen_first_usb_serial)"
+ADB_DEVICES="$("$ADB_BIN" devices -l 2>&1 || true)"
+REQUESTED_SERIAL="${SIDESCREEN_ADB_SERIAL:-${ANDROID_SERIAL:-${SIDESCREEN_WIRELESS_ADB:-}}}"
+if [ -n "$REQUESTED_SERIAL" ]; then
+    ADB_SERIAL="$(printf '%s\n' "$ADB_DEVICES" | awk -v serial="$REQUESTED_SERIAL" '$1 == serial && $2 == "device" { print $1; exit }')"
+    if [ -z "$ADB_SERIAL" ] && sidescreen_is_network_serial "$REQUESTED_SERIAL"; then
+        ADB_SERIAL="$(sidescreen_connect_wireless_adb "$ADB_BIN" "$REQUESTED_SERIAL" || true)"
+    fi
+    if [ -z "$ADB_SERIAL" ]; then
+        echo "❌ Requested ADB device is not connected and ready: $REQUESTED_SERIAL"
+        printf '%s\n' "$ADB_DEVICES" | sed 's/^/   /'
+        exit 1
+    fi
+else
+    # USB first, then any already-connected network transport.
+    ADB_SERIAL="$(printf '%s\n' "$ADB_DEVICES" | sidescreen_first_ready_serial)"
+fi
+
+if [ -z "$ADB_SERIAL" ]; then
+    echo "🔎 No USB device; looking for a wireless ADB target..."
+    ADB_SERIAL="$(sidescreen_connect_wireless_adb "$ADB_BIN" 2>/dev/null || true)"
+fi
 if [ -z "$ADB_SERIAL" ]; then
     echo "❌ No Android device found via ADB"
     echo "   ADB: $ADB_BIN"
     printf '%s\n' "$ADB_DEVICES" | sed 's/^/   /'
-    echo "   Unlock the tablet, select a data-capable USB mode, and accept the USB debugging prompt."
+    echo "   USB: unlock the tablet, select a data-capable USB mode, and accept the USB debugging prompt."
+    echo "   Wi-Fi: enable Wireless debugging on the same network, pair once, then run"
+    echo "          ./scripts/connect_wireless_adb.sh"
     exit 1
 fi
 echo "  ✓ Android device connected: $ADB_SERIAL"
+export SIDESCREEN_ADB_SERIAL="$ADB_SERIAL"
 
 # Preserve the currently installed APK and every existing local APK output
 # before the fresh build can replace the ignored build artifact.
@@ -60,13 +82,16 @@ fi
 echo ""
 echo "✅ App installed successfully!"
 echo ""
-echo "📲 Setting up USB port forwarding..."
-"$ADB_BIN" -s "$ADB_SERIAL" reverse --remove tcp:"$ANDROID_USB_VIDEO_PORT" 2>/dev/null || true
-"$ADB_BIN" -s "$ADB_SERIAL" reverse --remove tcp:"$ANDROID_USB_CONTROL_PORT" 2>/dev/null || true
-"$ADB_BIN" -s "$ADB_SERIAL" reverse tcp:"$ANDROID_USB_VIDEO_PORT" tcp:"$ANDROID_USB_VIDEO_PORT"
-"$ADB_BIN" -s "$ADB_SERIAL" reverse tcp:"$ANDROID_USB_CONTROL_PORT" tcp:"$ANDROID_USB_CONTROL_PORT"
-
-echo "✅ Ports $ANDROID_USB_VIDEO_PORT (video) and $ANDROID_USB_CONTROL_PORT (control) forwarded"
+if sidescreen_is_network_serial "$ADB_SERIAL"; then
+    echo "📶 Network ADB target selected; USB reverse ports are not changed."
+else
+    echo "📲 Setting up USB port forwarding..."
+    "$ADB_BIN" -s "$ADB_SERIAL" reverse --remove tcp:"$ANDROID_USB_VIDEO_PORT" 2>/dev/null || true
+    "$ADB_BIN" -s "$ADB_SERIAL" reverse --remove tcp:"$ANDROID_USB_CONTROL_PORT" 2>/dev/null || true
+    "$ADB_BIN" -s "$ADB_SERIAL" reverse tcp:"$ANDROID_USB_VIDEO_PORT" tcp:"$ANDROID_USB_VIDEO_PORT"
+    "$ADB_BIN" -s "$ADB_SERIAL" reverse tcp:"$ANDROID_USB_CONTROL_PORT" tcp:"$ANDROID_USB_CONTROL_PORT"
+    echo "✅ Ports $ANDROID_USB_VIDEO_PORT (video) and $ANDROID_USB_CONTROL_PORT (control) forwarded"
+fi
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "Ready! Open 'SideTab' on your Android device"
