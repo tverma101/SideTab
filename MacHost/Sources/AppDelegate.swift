@@ -50,6 +50,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var performance = DisplayPerformanceState()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
+    /// The status item's menu, kept for the open/close diagnostics.
+    private var statusMenu: NSMenu?
     let pairedDeviceStore = PairedDeviceStore()
     /// Name of the wireless device currently streaming (nil when no wireless client is active).
     /// Used to snapshot the disconnect time and identify the live paired-device row.
@@ -164,13 +166,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatusIndicators() {
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
+        let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
 
         // A hidden, disconnected service still checks for a replug so it can
         // repair adb reverse, but it does not need the visible checklist's
-        // two-second cadence. Skip completed live sessions entirely; the
-        // disconnect callback re-enables the background probe on the next tick.
+        // two-second cadence. Skip actively streaming sessions; a standby
+        // session's quiet socket is not proof that the USB cable and reverse
+        // mapping are still present, so it keeps the existing 10s probe cadence.
         if !settingsVisible {
-            if runtime.clientConnected { return }
+            if runtime.clientConnected && !usbDisplaySleeping { return }
             let now = DispatchTime.now().uptimeNanoseconds
             if lastBackgroundStatusRefreshNs > 0,
                now >= lastBackgroundStatusRefreshNs,
@@ -205,12 +209,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Once the loopback stream is live, it is already proof that the
-        // selected USB reverse mapping works. Do not keep spawning adb while
-        // the latency-sensitive capture/send path is active. If the cable or
-        // reverse socket actually disappears, the Network.framework terminal
-        // callback clears clientConnected and the next tick resumes repair.
-        if runtime.isRunning && runtime.clientConnected {
+        // Once the loopback stream is actively streaming, it is already proof
+        // that the selected USB reverse mapping works. Do not keep spawning adb
+        // while the latency-sensitive capture/send path is active. During
+        // display standby there are no video bytes to prove the cable path, so
+        // the existing cadenced probe continues instead of trusting a quiet socket.
+        if runtime.isRunning && runtime.clientConnected && !usbDisplaySleeping {
             runtime.adbInstalled = true
             runtime.usbDeviceConnected = true
             runtime.usbDeviceStatus = .connected(serial: nil)
@@ -478,10 +482,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Items are rebuilt on every open (menuNeedsUpdate) so the menu always
         // reflects live server/connection state.
+        //
+        // Standard system presentation, like every other menu-bar app. The
+        // app runs as an accessory (main.swift), so a click opens the menu
+        // under the icon without activating SideTab or switching Spaces.
+        // Custom routes (activate + NSMenu.popUp) were tried on macOS 27 and
+        // either switched to an empty Space or had the menu cancelled.
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem?.menu = menu
+        statusMenu = menu
 
         // Dim the menu bar icon while the server is stopped — at-a-glance
         // state without opening the menu.
@@ -554,7 +565,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc func showSettings() {
-        settingsWindow?.showWindow(nil)
+        settingsWindow?.present()
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor [weak self] in
             self?.refreshStatusIndicators()
@@ -563,10 +574,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Adopt a freshly minted pairing token on a listener that is already up.
     /// Without this the settings window can only show the new QR after a full
-    /// Stop/Start, because the listener snapshots the token at start.
+    /// Stop/Start, because the listener snapshots the token at start. The
+    /// Bonjour instance name is that same token, so the advertisement has to
+    /// move with it; auth alone leaves discovery searching for the old name.
     @MainActor
     func adoptPairingToken(_ token: Data) {
         streamingServer?.expectedAuthToken = token
+        streamingServer?.updateAdvertisedServiceName(WirelessServiceIdentity.name(for: token))
     }
 
     /// Refresh permission state without opening a system prompt. Screen capture
@@ -886,6 +900,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let published = await MainActor.run { () -> Bool in
                 guard self.startGeneration.isCurrent(token) else { return false }
                 self.streamingServer = server
+                capture.onDisplaySleepChanged = { [weak self, weak server, weak capture] sleeping in
+                    guard let self, let server, let capture,
+                          self.streamingServer === server, self.screenCapture === capture else { return }
+                    server.setDisplaySleeping(sleeping)
+                    if sleeping { self.releaseActiveInput() }
+                }
+                server.setDisplaySleeping(capture.displaySleeping)
                 self.serverEventGate.adopt(server)
                 return true
             }
@@ -936,10 +957,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
-                    // Stylus state is main-confined and this posts a mouse-up:
-                    // a disconnect in the middle of an S Pen drag otherwise left
-                    // the button logically down until the user clicked again.
-                    self.releaseStylusIfNeeded()
+                    self.releaseActiveInput()
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
@@ -1164,7 +1182,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if virtualDisplayManager === attempt.virtualDisplayManager { virtualDisplayManager = nil }
 
         guard clearingSettings else { return }
-        releaseStylusIfNeeded()
+        releaseActiveInput()
         runtime.isRunning = false
         runtime.displayCreated = false
         runtime.clientConnected = false
@@ -1381,6 +1399,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         stylusIsDown = false
         stylusUsesRightButton = false
         debugLog("S PEN released during connection/server cleanup")
+    }
+
+    @MainActor
+    private func releaseActiveInput() {
+        releaseStylusIfNeeded()
+        cancelLongPressTimer()
+        stopMomentumScroll()
+        if gestureState == .dragging { injectMouseUp(at: touchLastPosition) }
+        gestureState = .idle
+        lastTapTime = 0
     }
 
     private func injectStylusMouseDown(at point: CGPoint, pressure: Float, tilt: Float, orientation: Float) {
@@ -1778,6 +1806,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Menu bar quick actions
 
 extension AppDelegate: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        debugLog("Status menu opened (active=\(NSApp.isActive))")
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        let event = NSApp.currentEvent
+        debugLog(
+            "Status menu closing: event=\(event.map { "\($0.type.rawValue)/\($0.subtype.rawValue)" } ?? "none") " +
+                "mouse=\(NSEvent.mouseLocation) active=\(NSApp.isActive) " +
+                "front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none")"
+        )
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 

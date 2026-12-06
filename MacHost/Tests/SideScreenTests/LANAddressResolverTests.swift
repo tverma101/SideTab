@@ -103,6 +103,43 @@ final class LANAddressResolverTests: XCTestCase {
         }
     }
 
+    func testTenureIsRecordedAndOnlyExpiresAfterTheAddressIsGone() {
+        var recorded: [String: Date] = [:]
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        let first = LANAddressResolver.noteTenure(
+            &recorded, currentAddresses: ["stable", "temp"], now: t0
+        )
+        XCTAssertEqual(first, [])
+        XCTAssertEqual(recorded["stable"], t0)
+
+        let stillThere = LANAddressResolver.noteTenure(
+            &recorded,
+            currentAddresses: ["stable", "rotating"],
+            now: t0.addingTimeInterval(120),
+            ttl: 60
+        )
+        XCTAssertTrue(stillThere.contains("stable"))
+        XCTAssertFalse(stillThere.contains("rotating"))
+        XCTAssertEqual(recorded["stable"], t0.addingTimeInterval(120))
+        XCTAssertNil(recorded["temp"])
+
+        // Absent past the TTL, the credit is gone. Coming back is a new address.
+        _ = LANAddressResolver.noteTenure(
+            &recorded,
+            currentAddresses: ["rotating"],
+            now: t0.addingTimeInterval(200),
+            ttl: 60
+        )
+        let returned = LANAddressResolver.noteTenure(
+            &recorded,
+            currentAddresses: ["stable"],
+            now: t0.addingTimeInterval(201),
+            ttl: 60
+        )
+        XCTAssertFalse(returned.contains("stable"))
+        XCTAssertEqual(recorded["stable"], t0.addingTimeInterval(201))
+    }
+
     /// A rotating RFC 4941 temporary must not outrank an address that has
     /// already been up, and both must stay in the list as fallbacks.
     func testEstablishedAddressOutranksAFreshArrivalOnTheSameInterface() {

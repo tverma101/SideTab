@@ -9,6 +9,8 @@ enum EncoderGOPPolicy {
         adaptiveUSBEnabled: Bool
     ) -> Int {
         if isWireless { return 5 }
+        // Large periodic USB keyframes can briefly stall the tablet decoder.
+        if frameRate == 60 { return 3 }
         if adaptiveUSBEnabled && frameRate > 60 { return 5 }
         return 1
     }

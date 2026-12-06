@@ -47,12 +47,13 @@ refresh, USB, brightness, or sleep/wake behavior on the target hardware.
 
 ## Screenshots (if applicable)
 
-Required before merge for any UI, diagnostic-state, or hardware-recovery
-change. Recovery work should show the failing state and the recovered state.
-Name the device and app revision in the caption, and redact tokens, addresses,
-and MAC identifiers.
+Required before merge only for changes to the design or flow of the
+user-facing interface. Screenshots are not required for copy-only corrections
+or reliability fixes that restore the intended UX. Show the affected screens
+or interaction states, name the device and app revision in the caption, and
+redact tokens, addresses, and MAC identifiers.
 
-- [ ] Screenshots attached for UI / state / recovery changes
+- [ ] Screenshots attached for UX changes
 
 ## Checklist
 

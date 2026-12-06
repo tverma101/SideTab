@@ -57,9 +57,10 @@ class VideoDecoder(
     // checks the queue. Treating that normal hand-off race as frame loss is
     // especially destructive for HEVC: one discarded P-frame invalidates the
     // reference chain and the forced IDR used to recover creates another large
-    // decode burst. Wait for at most three 120-Hz frame periods instead. The wait
-    // also provides bounded backpressure to the socket when a producer burst
-    // briefly outruns the hardware decoder.
+    // decode burst. USB waits long enough for post-IDR slots to return, while
+    // wireless keeps its tighter latency bound. The wait also provides bounded
+    // backpressure to the socket when a producer burst briefly outruns the
+    // hardware decoder.
     private var inputBufferWaitCount = 0L
     private var inputBufferWaitSumNs = 0L
     private var inputBufferWaitMaxNs = 0L
@@ -199,9 +200,9 @@ class VideoDecoder(
          * handful of input buffers: it absorbs four frames, produces nothing,
          * and then every later `queueInputBuffer` is impossible, so the accepted
          * count freezes below any threshold while the screen is black. Attempts
-         * are what keeps that case provable, and the accepted count stays in
-         * the rule too so a pure stream of empty offers without a single
-         * accepted frame still cannot trip it.
+         * are what keeps that case provable. Offers that never time out still
+         * cannot trip the watchdog; repeated input-wait timeouts can, because
+         * the output that preceded a hang zeroes the accepted count.
          */
         val attemptsSinceOutput = AtomicLong(0L)
 
@@ -265,6 +266,8 @@ class VideoDecoder(
      * Reconfigure for a new stream size. Serialized because a resolution
      * change can now arrive from a background dispatcher: two overlapping
      * rebuilds would interleave release() and setupDecoder() on one codec.
+     * [release] takes the same monitor; otherwise a teardown that lands during
+     * [setupDecoder] quits the new looper and publishes a codec nobody releases.
      */
     @Synchronized
     fun updateResolution(
@@ -274,7 +277,10 @@ class VideoDecoder(
         if (width != currentWidth || height != currentHeight) {
             currentWidth = width
             currentHeight = height
-            release()
+            // Same instance, same owner. Detaching here dropped onDecoderFailure,
+            // so a codec that wedged after a resolution change never asked the
+            // activity to rebuild or disconnect and the panel stayed black.
+            releaseCodec(detachFailureCallback = false)
             setupDecoder()
             requestKeyframe("resolution changed", force = true)
         }
@@ -287,6 +293,7 @@ class VideoDecoder(
         height: Int,
     ): Boolean = width != currentWidth || height != currentHeight
 
+    @Synchronized
     private fun setupDecoder() {
         val generation = decoderGeneration + 1L
         decoderGeneration = generation
@@ -554,17 +561,22 @@ class VideoDecoder(
                     "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}",
             )
         }
+        val generation = decoderGeneration
         val codec =
             decoder ?: run {
                 diagLog("decoder is null in decode()")
                 return
             }
+        if (!isRunning || generation != decoderGeneration) return
 
         if (needsKeyframe && !isKeyframe) {
             dropFrame(
                 isKeyframe,
                 "waiting for keyframe",
                 waitForKeyframe = true,
+                // Avoid asking the host for a large refresh while the wired
+                // decoder still has no input slot to accept it.
+                requestRefresh = wireless || availableInputBuffers.any { it.generation == generation },
             )
             // Waiting for an IDR looks like silence but is a normal state: the
             // host may take a few hundred ms to answer a forced keyframe, and
@@ -578,17 +590,11 @@ class VideoDecoder(
             return
         }
 
-        // Fast path is still non-blocking. Only wait when the callback hand-off
-        // queue is momentarily empty, and never for longer than one 60-Hz frame.
-        val generation = decoderGeneration
-        val waitStartedNs = System.nanoTime()
-        var index = pollInputBuffer(generation)
-        if (index == null) {
-            val waitedNs = System.nanoTime() - waitStartedNs
-            inputBufferWaitCount++
-            inputBufferWaitSumNs += waitedNs
-            if (waitedNs > inputBufferWaitMaxNs) inputBufferWaitMaxNs = waitedNs
-        }
+        // Wait only when the callback queue is empty. USB can briefly exhaust
+        // its input slots after a large keyframe; Wi-Fi keeps its latency bound.
+        val inputWaitMs = if (wireless) WIRELESS_INPUT_BUFFER_WAIT_MS else WIRED_INPUT_BUFFER_WAIT_MS
+        val index = pollInputBuffer(generation, inputWaitMs)
+        if (!isRunning || generation != decoderGeneration || decoder !== codec || Thread.currentThread().isInterrupted) return
         if (index == null) {
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
@@ -598,7 +604,7 @@ class VideoDecoder(
             needsKeyframe = true
             if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
                 diagLog(
-                    "Dropping frame (no input buffer after ${INPUT_BUFFER_WAIT_MS}ms, " +
+                    "Dropping frame (no input buffer after ${inputWaitMs}ms, " +
                         "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)",
                 )
             }
@@ -622,19 +628,25 @@ class VideoDecoder(
      * MediaCodec callbacks may still enqueue after release(), so silently
      * discard those references while preserving the bounded wait budget.
      */
-    private fun pollInputBuffer(generation: Long): Int? {
-        val deadlineNs = System.nanoTime() + INPUT_BUFFER_WAIT_MS * 1_000_000L
+    private fun pollInputBuffer(generation: Long, waitMs: Long): Int? {
+        val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
         while (isRunning && decoderGeneration == generation) {
             val ref =
                 availableInputBuffers.poll()
                     ?: run {
-                        val remainingNs = deadlineNs - System.nanoTime()
+                        val waitStartedNs = System.nanoTime()
+                        val remainingNs = deadlineNs - waitStartedNs
                         if (remainingNs <= 0L) return null
                         try {
                             availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             return null
+                        } finally {
+                            val waitedNs = System.nanoTime() - waitStartedNs
+                            inputBufferWaitCount++
+                            inputBufferWaitSumNs += waitedNs
+                            inputBufferWaitMaxNs = maxOf(inputBufferWaitMaxNs, waitedNs)
                         }
                     }
                     ?: return null
@@ -849,7 +861,11 @@ class VideoDecoder(
     ) {
         val now = System.nanoTime()
         val interval =
-            if (force) FORCE_KEYFRAME_REQUEST_INTERVAL_NS else KEYFRAME_REQUEST_INTERVAL_NS
+            when {
+                force -> FORCE_KEYFRAME_REQUEST_INTERVAL_NS
+                wireless -> KEYFRAME_REQUEST_INTERVAL_NS
+                else -> WIRED_KEYFRAME_REQUEST_INTERVAL_NS
+            }
         if (now - lastKeyframeRequestNs < interval) {
             return
         }
@@ -897,6 +913,12 @@ class VideoDecoder(
                     maxRenderLatencyNs = MAX_RENDER_LATENCY_NS,
                 )
 
+            // A buffer the freshness gate will not paint is still a decoded
+            // output. Rearming only the rendered path lets a wireless session
+            // whose frames are all past the age budget look wedged, burn the
+            // rebuild budget, and disconnect a codec that is producing frames.
+            feedPressure.onOutputDecoded(watchdogNowMs())
+
             if (!shouldRender) {
                 droppedFrames++
                 staleOutputDrops++
@@ -910,13 +932,6 @@ class VideoDecoder(
                 updateStats()
                 return
             }
-
-            // The codec produced a frame, so it is demonstrably making
-            // progress: rearm the output-progress watchdog. This happens for
-            // every accepted output, before the CfL hand-off and the surface
-            // render, because the buffer being available is the proof that
-            // matters.
-            feedPressure.onOutputDecoded(watchdogNowMs())
 
             // ByteBuffer mode (CfL): hand the plane-accessible Image to the
             // renderer; it releases the buffer from its render thread via
@@ -1008,7 +1023,20 @@ class VideoDecoder(
         }
     }
 
+    @Synchronized
     fun release() {
+        releaseCodec(detachFailureCallback = true)
+    }
+
+    /**
+     * @param detachFailureCallback full teardown drops the owner callback so a
+     * late signal cannot reach a pipeline that has already been replaced.
+     * An in-place resolution rebuild must pass false: the same instance keeps
+     * the callback [MainActivity] bound at publish time, and [setupDecoder]
+     * only re-arms the one-shot latch.
+     */
+    @Synchronized
+    private fun releaseCodec(detachFailureCallback: Boolean) {
         isRunning = false
         codecStarted = false
         decoderGeneration += 1L
@@ -1026,21 +1054,19 @@ class VideoDecoder(
         decoderThread?.quitSafely()
         decoderThread = null
         decoderHandler = null
-        // Detach last. A failure already delivered reached the owner
-        // synchronously, and a late signal from the retiring codec is now
-        // discarded rather than reporting against a pipeline the owner has
-        // already replaced. A held-but-undelivered failure cannot exist here:
-        // it is only held before the owner ever attached, and an unattached
-        // pipeline cannot be released.
-        failureSink.detach()
+        if (detachFailureCallback) {
+            failureSink.detach()
+        }
     }
 
     companion object {
         private const val TAG = "VideoDecoder"
         private const val STALL_DETECT_INPUT_FRAMES = 120L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 1_000_000_000L
+        private const val WIRED_KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val FORCE_KEYFRAME_REQUEST_INTERVAL_NS = 200_000_000L
-        private const val INPUT_BUFFER_WAIT_MS = 25L
+        private const val WIRELESS_INPUT_BUFFER_WAIT_MS = 25L
+        private const val WIRED_INPUT_BUFFER_WAIT_MS = 120L
         private const val MAX_RENDER_LATENCY_NS = 100_000_000L
         private const val MAX_REASONABLE_LATENCY_NS = 2_000_000_000L
         private const val MIN_MAX_INPUT_SIZE = 256 * 1024

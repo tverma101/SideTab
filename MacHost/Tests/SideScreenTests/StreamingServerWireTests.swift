@@ -36,6 +36,21 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(budget.pendingFrames, 0)
     }
 
+    func testLateEncodedFramesCannotConsumeOrSaturateReplacementTransport() {
+        let budget = FrameSendBudget()
+        budget.reset(generation: 1, transportGeneration: 10)
+        XCTAssertEqual(budget.reserve(bytes: 1, transportGeneration: 10), .accepted(1))
+
+        budget.reset(generation: 2, transportGeneration: 11)
+        for _ in 0..<40 {
+            XCTAssertEqual(budget.reserve(bytes: 5 * 1024 * 1024, transportGeneration: 10), .inactive)
+        }
+        XCTAssertEqual(budget.pendingFrames, 0)
+        XCTAssertEqual(budget.reserve(bytes: 1, transportGeneration: 11), .accepted(2))
+        budget.complete(generation: 1, bytes: 1)
+        XCTAssertEqual(budget.pendingFrames, 1)
+    }
+
     // MARK: - Tag table
 
     /// Two messages sharing one tag value cannot be told apart by a client that
@@ -67,6 +82,9 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(WireMessage.serverSupportsStylus, 13)
         XCTAssertEqual(WireMessage.stylusEvent, 14)
         XCTAssertEqual(WireMessage.clientDecoderLimits, 15)
+        XCTAssertEqual(WireMessage.clientSupportsHostIdle, 16)
+        XCTAssertEqual(WireMessage.hostIdle, 17)
+        XCTAssertEqual(WireMessage.hostActive, 18)
     }
 
     /// Android builds from before the move to 15 still send decoder limits

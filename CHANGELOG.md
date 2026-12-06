@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `analyzeNALUnits`, the only Annex-B *reader* in the repository, is preserved as `HEVCNALInspector` in `MacHost/Sources` where it is linted and covered by tests. It also fixes an out-of-bounds trap on short input and names the AUD/EOS/EOB/FD unit types the harness omitted.
 
 ### Fixed
+- **The Mac menu-bar menu could disappear or jump to an empty Space again.** SideTab had drifted back to a regular Dock app while its dev/release bundlers embedded separate `Info.plist` copies with `LSUIElement=false`; on macOS 27 the status-item click then went through app activation and the system cancelled the menu. The host again runs as an accessory app, both bundlers copy one canonical `LSUIElement=true` plist, and CI rejects a non-accessory regression. The installer now defaults to `/Applications` because macOS 27 menu-bar hiding can force-hide apps run from `~/Applications` regardless of a Hidden Bar visible placement.
 - Live streams without a verified USB serial no longer claim physical USB detection.
 - Failed Android decoders release rejected input slots and rebuild within a finite budget, with a visible terminal error.
 - Previously live foreground USB sessions resume after transient drops within four attempts and 60 seconds.

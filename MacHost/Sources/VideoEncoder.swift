@@ -101,7 +101,7 @@ class VideoEncoder {
         var config: SessionConfig
         /// The VT output callback is documented to run on another thread, so the
         /// sink is read under the same lock that publishes it.
-        var onEncodedFrame: ((Data, UInt64, Bool) -> Void)?
+        var onEncodedFrame: ((Data, UInt64, Bool, UInt64) -> Void)?
     }
 
     /// The session handle is swapped by the settings thread while the encode
@@ -111,6 +111,8 @@ class VideoEncoder {
     private struct SessionHandle: @unchecked Sendable {
         let session: VTCompressionSession
         let hdrSignalled: Bool
+        var targetMbps: Int
+        var lastSafetyAttemptNs: UInt64? = nil
     }
 
     private let width: Int
@@ -124,8 +126,49 @@ class VideoEncoder {
     )
     private let sessionLock = OSAllocatedUnfairLock<SessionHandle?>(initialState: nil)
 
-    /// data, timestamp, isKeyframe
-    var onEncodedFrame: ((Data, UInt64, Bool) -> Void)? {
+    /// Fixed table of frames VideoToolbox has accepted but not called back.
+    /// The sourceFrameRefcon stays a single integer (no per-frame allocation);
+    /// the transport generation and HDR lease live here so a late callback can
+    /// be charged to the connection that submitted the frame.
+    private struct SubmittedFrame {
+        var serial: UInt64 = 0
+        var transportGeneration: UInt64 = 0
+        var hdrLeaseID: UInt64 = 0
+    }
+
+    private struct SubmittedFrameTable {
+        static let capacity = 64
+        var nextSerial: UInt64 = 1
+        var slots = [SubmittedFrame](repeating: SubmittedFrame(), count: SubmittedFrameTable.capacity)
+
+        mutating func insert(generation: UInt64, leaseID: UInt64?) -> (serial: UInt64, displacedLeaseID: UInt64) {
+            let serial = nextSerial
+            nextSerial &+= 1
+            if nextSerial == 0 { nextSerial = 1 }
+            let index = Int(serial % UInt64(Self.capacity))
+            let displaced = slots[index]
+            let displacedLeaseID = displaced.serial == 0 ? 0 : displaced.hdrLeaseID
+            slots[index] = SubmittedFrame(
+                serial: serial,
+                transportGeneration: generation,
+                hdrLeaseID: leaseID ?? 0
+            )
+            return (serial, displacedLeaseID)
+        }
+
+        mutating func take(serial: UInt64) -> SubmittedFrame? {
+            let index = Int(serial % UInt64(Self.capacity))
+            guard slots[index].serial == serial else { return nil }
+            let frame = slots[index]
+            slots[index] = SubmittedFrame()
+            return frame
+        }
+    }
+
+    private let submittedFrames = OSAllocatedUnfairLock(initialState: SubmittedFrameTable())
+
+    /// data, timestamp, isKeyframe, submitted transport generation
+    var onEncodedFrame: ((Data, UInt64, Bool, UInt64) -> Void)? {
         get { stateLock.withLock { $0.onEncodedFrame } }
         set { stateLock.withLock { $0.onEncodedFrame = newValue } }
     }
@@ -184,6 +227,41 @@ class VideoEncoder {
         }
     }
 
+    /// Reduce the live target before retrying a USB frame that exceeded the
+    /// client's size limit. The next encoder session uses the saved setting.
+    @discardableResult
+    func reduceBitrateForOversizedFrame(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Int? {
+        guard !wireless else { return nil }
+        let reducedTarget = sessionLock.withLock { handle -> Int? in
+            guard var current = handle else { return nil }
+            if let last = current.lastSafetyAttemptNs,
+               nowNs < last || nowNs - last < 1_000_000_000 { return nil }
+            let next = min(100, max(6, current.targetMbps / 2))
+            guard next < current.targetMbps else { return nil }
+            handle?.lastSafetyAttemptNs = nowNs
+
+            let rate = (next * 1_000_000) as CFNumber
+            let status = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_AverageBitRate, value: rate)
+            guard status == noErr else {
+                debugLog("USB oversized-frame recovery: rate change failed (status=\(status))")
+                return nil
+            }
+            let limits = [(next + next / 2) * 1_000_000 / 8, 1] as CFArray
+            let limitStatus = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+            if limitStatus != noErr {
+                debugLog("USB oversized-frame recovery: peak limit rejected (status=\(limitStatus))")
+            }
+            current.targetMbps = next
+            current.lastSafetyAttemptNs = nowNs
+            handle = current
+            return next
+        }
+        if let reducedTarget {
+            debugLog("USB oversized-frame recovery: encoder target limited to \(reducedTarget)Mbps")
+        }
+        return reducedTarget
+    }
+
     /// Force the next encoded frame to be an IDR (sync) frame.
     /// Used when a fresh client connects so its decoder can start immediately
     /// instead of waiting up to one full GOP for the next scheduled keyframe.
@@ -191,15 +269,38 @@ class VideoEncoder {
         stateLock.withLock { $0.pendingForceKeyframe = true }
     }
 
+    /// True while an IDR was requested and no later `encode` has consumed it.
+    /// Does not clear the request — `encode` is the only consumer, so capture
+    /// can decide to submit a clean frame without losing the force flag.
+    var hasPendingKeyframe: Bool {
+        stateLock.withLock { $0.pendingForceKeyframe }
+    }
+
+    /// Removes the in-flight record for `serial` and returns the generation
+    /// captured at submit time plus any HDR lease the callback must free.
+    fileprivate func takeSubmittedFrame(serial: UInt64) -> (transportGeneration: UInt64, hdrLeaseID: UInt64)? {
+        guard let frame = submittedFrames.withLock({ $0.take(serial: serial) }) else { return nil }
+        return (frame.transportGeneration, frame.hdrLeaseID)
+    }
+
+    private func releaseSubmittedFrame(serial: UInt64) {
+        guard let frame = takeSubmittedFrame(serial: serial), frame.hdrLeaseID != 0 else { return }
+        HDRConverter.release(leaseID: frame.hdrLeaseID)
+    }
+
     /// Result of one submission attempt. `noSession` means the settings thread
     /// swapped the session out and the frame never reached VideoToolbox, so no
     /// output callback will run.
     private enum EncodeOutcome {
-        case submitted(OSStatus)
+        case submitted(OSStatus, serial: UInt64)
         case noSession
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime) {
+    func encode(
+        pixelBuffer: CVPixelBuffer,
+        presentationTimeStamp: CMTime,
+        transportGeneration: UInt64 = WirelessTransportPressure.currentGeneration
+    ) {
         // A pooled HDR buffer must not go back into the pool until VideoToolbox
         // is done reading it. The lease rides along as sourceFrameRefcon and is
         // released by the output callback; a skipped or failed encode has no
@@ -239,6 +340,12 @@ class VideoEncoder {
         // the closure stays Sendable: the lock, not the wrapper, is what orders
         // the submit against a concurrent teardown.
         let image = SendableImageBuffer(pixelBuffer)
+        let inserted = submittedFrames.withLock {
+            $0.insert(generation: transportGeneration, leaseID: leaseID)
+        }
+        if inserted.displacedLeaseID != 0 {
+            HDRConverter.release(leaseID: inserted.displacedLeaseID)
+        }
         let outcome = sessionLock.withLock { handle -> EncodeOutcome in
             guard let session = handle?.session else { return .noSession }
             // Measures the *submit* call, not the encode itself: the hardware
@@ -253,16 +360,16 @@ class VideoEncoder {
                 presentationTimeStamp: presentationTimeStamp,
                 duration: duration,
                 frameProperties: frameProperties,
-                sourceFrameRefcon: hdrLeaseRefcon(leaseID),
+                sourceFrameRefcon: submittedFrameRefcon(inserted.serial),
                 infoFlagsOut: nil
             )
-            return .submitted(status)
+            return .submitted(status, serial: inserted.serial)
         }
 
         switch outcome {
         case .noSession:
-            if let leaseID { HDRConverter.release(leaseID: leaseID) }
-        case let .submitted(status) where status != noErr:
+            releaseSubmittedFrame(serial: inserted.serial)
+        case let .submitted(status, serial) where status != noErr:
             // The forced IDR that was supposed to ride this frame is still owed:
             // a non-monotonic PTS, a session invalidated mid-flight or
             // kVTVideoEncoderMalfunctionErr all drop the request, and the client
@@ -275,7 +382,10 @@ class VideoEncoder {
                 state.encodeErrors &+= 1
                 return state.encodeErrors
             }
-            if let leaseID { HDRConverter.release(leaseID: leaseID) }
+            // VideoToolbox does not invoke the output callback when submission
+            // returns an error, so this path owns the lease. Taking the slot
+            // also keeps a late callback from releasing it a second time.
+            releaseSubmittedFrame(serial: serial)
             // Logged for USB too: a silently dropped encode is indistinguishable
             // from a stalled display on either transport.
             if errorCount <= 3 || errorCount.isMultiple(of: 60) {
@@ -503,9 +613,9 @@ class VideoEncoder {
         // input. Wi-Fi already uses a five-second periodic safety GOP. Adaptive
         // high-refresh USB now uses the same interval: at a 1-FPS clean-screen
         // keepalive, a one-second keyframe-duration limit would otherwise turn
-        // essentially every idle frame into an IDR. Legacy 30/60-Hz USB keeps
-        // its existing one-second cadence. SideScreen_exp_gop still overrides
-        // the frame-count interval explicitly.
+        // essentially every idle frame into an IDR. USB at 60 Hz spreads
+        // large keyframes across three seconds; 30 Hz still uses one second.
+        // SideScreen_exp_gop still overrides the frame-count interval.
         let expGop = UserDefaults.standard.object(forKey: "SideScreen_exp_gop") as? Int
         let adaptiveUSBEnabled = !isWireless && USBAdaptiveFramePacer.isEnabled(maxFPS: config.frameRate)
         let safetyGopSeconds = EncoderGOPPolicy.safetySeconds(
@@ -550,7 +660,7 @@ class VideoEncoder {
         let mode = config.gamingBoost ? "🎮 GAMING BOOST" : config.quality.uppercased()
         let codecName = codec == .hevc ? "H.265" : "H.264"
         debugLog("VideoToolbox encoder configured (" + codecName + ", quality=" + mode + ", " + String(config.frameRate) + "fps)")
-        return SessionHandle(session: session, hdrSignalled: hdrSignalled)
+        return SessionHandle(session: session, hdrSignalled: hdrSignalled, targetMbps: targetMbps)
     }
 
     private static func clampBitrateMbps(_ value: Int?) -> Int? {
@@ -575,15 +685,16 @@ private struct SendableImageBuffer: @unchecked Sendable {
     }
 }
 
-/// The HDR lease rides through `sourceFrameRefcon` as a plain integer so the
-/// per-frame path stays allocation-free. Lease IDs start at 1, so a null refcon
-/// always means "no lease" and the round trip is exact.
-private func hdrLeaseRefcon(_ leaseID: UInt64?) -> UnsafeMutableRawPointer? {
-    guard let leaseID, leaseID != 0 else { return nil }
-    return UnsafeMutableRawPointer(bitPattern: Int(bitPattern: UInt(truncatingIfNeeded: leaseID)))
+/// The submitted-frame serial rides through `sourceFrameRefcon` as a plain
+/// integer so the per-frame path stays allocation-free. The generation and
+/// HDR lease for that serial live in the encoder's fixed table. Serials start
+/// at 1, so a null refcon always means "no tracked frame".
+private func submittedFrameRefcon(_ serial: UInt64) -> UnsafeMutableRawPointer? {
+    guard serial != 0 else { return nil }
+    return UnsafeMutableRawPointer(bitPattern: Int(bitPattern: UInt(truncatingIfNeeded: serial)))
 }
 
-private func hdrLeaseID(from refcon: UnsafeMutableRawPointer) -> UInt64 {
+private func submittedFrameSerial(from refcon: UnsafeMutableRawPointer) -> UInt64 {
     UInt64(UInt(bitPattern: UnsafeRawPointer(refcon)))
 }
 
@@ -627,14 +738,21 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     guard let refcon = outputCallbackRefCon else { return }
     let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
 
-    // The HDR lease rides here: VideoToolbox is done with the pixel buffer, so
-    // the converter can hand it to the next frame. Released on every exit path
-    // because a leaked lease would cost the pool a buffer until it is reclaimed.
-    if let sourceFrameRefcon {
-        HDRConverter.release(leaseID: hdrLeaseID(from: sourceFrameRefcon))
+    // The HDR lease rides in the submitted-frame slot: VideoToolbox is done
+    // with the pixel buffer, so the converter can hand it to the next frame.
+    // Released on every exit path because a leaked lease would cost the pool
+    // a buffer until it is reclaimed. The generation captured at submit time
+    // is what the USB load controller must see — the generation that is
+    // current when this callback runs may already belong to the next session.
+    let submitted: (transportGeneration: UInt64, hdrLeaseID: UInt64)? = {
+        guard let sourceFrameRefcon else { return nil }
+        return encoder.takeSubmittedFrame(serial: submittedFrameSerial(from: sourceFrameRefcon))
+    }()
+    if let leaseID = submitted?.hdrLeaseID, leaseID != 0 {
+        HDRConverter.release(leaseID: leaseID)
     }
 
-    guard status == noErr,
+    guard status == noErr, let submitted,
           let sampleBuffer = sampleBuffer else {
         return
     }
@@ -651,6 +769,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     let encodeCompletedNs = DispatchTime.now().uptimeNanoseconds
     if encodeCompletedNs >= timestamp {
         USBAdaptiveLoadController.shared.observeEncodedFrameAge(
+            generation: submitted.transportGeneration,
             ageNs: encodeCompletedNs - timestamp,
             nowNs: encodeCompletedNs
         )
@@ -694,7 +813,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     )
 
     encoder.noteEncodedOutput()
-    encoder.onEncodedFrame?(frameData, timestamp, isKeyframe)
+    encoder.onEncodedFrame?(frameData, timestamp, isKeyframe, submitted.transportGeneration)
 }
 
 extension VideoEncoder {

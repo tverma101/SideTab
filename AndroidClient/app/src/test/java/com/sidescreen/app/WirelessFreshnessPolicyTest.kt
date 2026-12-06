@@ -132,4 +132,19 @@ class WirelessFreshnessPolicyTest {
             ),
         )
     }
+
+    /** An age past the comparable range is not a looser ceiling. It is stale. */
+    @Test
+    fun usbDropsAnAgeTheDecoderCannotInterpret() {
+        assertFalse(
+            WirelessFreshnessPolicy.shouldRenderOutput(
+                decodedLatencyNs = reasonable + 1,
+                hasValidLatency = false,
+                isFirstOutput = false,
+                wireless = false,
+                maxReasonableLatencyNs = reasonable,
+                maxRenderLatencyNs = usbRender,
+            ),
+        )
+    }
 }
