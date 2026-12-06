@@ -190,7 +190,12 @@ class StreamingServer {
         let sessionGeneration: UInt64
     }
     var onClientConnected: ((SessionEvent) -> Void)?
-    var onClientDisconnected: ((SessionEvent) -> Void)?
+    enum DisconnectReason: Equatable {
+        case socketClosed
+        case usbRemoved
+    }
+
+    var onClientDisconnected: ((SessionEvent, DisconnectReason) -> Void)?
     /// Fired when a live session is ended because the client went silent past
     /// `SessionLifetimePolicy.defaultDisconnectTimeout` — as opposed to a
     /// socket that actually reported a terminal state. Kept separate from
@@ -1257,10 +1262,21 @@ class StreamingServer {
         if cancelSocket { c.cancel() }
     }
 
+    /// Revalidate on the queue that owns the socket: a stale ADB result must
+    /// not disconnect a client that replaced the one being observed.
+    func disconnectClientForTransportLoss(expected: SessionEvent) {
+        networkQueue.async { [weak self] in
+            guard let self, self.transportMode == .usb, !self.isStopped,
+                  self.connection != nil, self.connectionReady,
+                  self.currentSessionEvent() == expected else { return }
+            self.markDisconnected(reason: .usbRemoved)
+        }
+    }
+
     /// A client is gone: stop treating the socket as sendable so the encode
     /// pipeline stops pushing frames into a corpse (the dropped-frame plateau
     /// after "Connection reset by peer"), and report the disconnect once.
-    private func markDisconnected() {
+    private func markDisconnected(reason: DisconnectReason = .socketClosed) {
         stopSessionWatchdog()
         let disconnectedConnection = connection
         sessionState.withLock { state in
@@ -1280,7 +1296,8 @@ class StreamingServer {
         disconnectedConnection?.cancel()
         let sessionGeneration = sessionState.withLock { $0.sessionGeneration }
         onClientDisconnected?(
-            SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration)
+            SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration),
+            reason
         )
     }
 
