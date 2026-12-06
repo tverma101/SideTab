@@ -50,6 +50,14 @@ class USBReconnectPolicyTest {
     }
 
     @Test
+    fun `a drop at zero still starts the outage window`() {
+        val policy = USBReconnectPolicy(windowMs = 10_000L)
+        assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = 0L))
+        assertEquals(1_000L, policy.remainingWindowMs(9_000L))
+        assertFalse(policy.recordAttempt(10_001L))
+    }
+
+    @Test
     fun `a session that streamed for hours can still resume on its first drop`() {
         val policy = USBReconnectPolicy(maxAttempts = 4, windowMs = 60_000L)
 

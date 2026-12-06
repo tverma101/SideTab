@@ -39,7 +39,6 @@ final class USBAdaptiveFramePacer {
     private struct State {
         var initialized = false
         var lastChangedNs: UInt64 = 0
-        var lastSentNs: UInt64 = 0
         var nextSendDeadlineNs: UInt64 = 0
         var lastTargetFPS = 0
         var forceNext = false
@@ -133,17 +132,20 @@ final class USBAdaptiveFramePacer {
         lock.lock()
         defer { lock.unlock() }
 
-        // Missing dirty metadata must fail open: never guess that a frame is
-        // redundant. Synthetic pixel experiments also bypass the pacer because
-        // their changes happen after ScreenCaptureKit produced dirty metadata.
-        if !adaptiveEnabled || mutatesCapturedPixels || frameHasChanges == nil {
+        // Synthetic pixel experiments bypass pacing because their changes happen
+        // after ScreenCaptureKit produced dirty metadata.
+        if !adaptiveEnabled || mutatesCapturedPixels {
             noteSent(nowNs: nowNs, changed: frameHasChanges != false, targetFPS: maxFPS)
             return Decision(skip: false, targetFPS: maxFPS, phase: .bypass)
         }
 
+        // Treat unknown dirty metadata as motion, not as a reason to bypass the
+        // load controller or to assume the desktop is idle.
+        let hasMotion = frameHasChanges != false
+
         if state.forceNext {
             state.forceNext = false
-            noteSent(nowNs: nowNs, changed: frameHasChanges == true, targetFPS: motionTargetFPS)
+            noteSent(nowNs: nowNs, changed: hasMotion, targetFPS: motionTargetFPS)
             return Decision(skip: false, targetFPS: motionTargetFPS, phase: .active)
         }
 
@@ -152,14 +154,14 @@ final class USBAdaptiveFramePacer {
         if !state.initialized {
             state.initialized = true
             state.lastChangedNs = nowNs
-            noteSent(nowNs: nowNs, changed: frameHasChanges == true, targetFPS: motionTargetFPS)
+            noteSent(nowNs: nowNs, changed: hasMotion, targetFPS: motionTargetFPS)
             return Decision(skip: false, targetFPS: motionTargetFPS, phase: .active)
         }
 
-        let wasIdleBeforeChange = frameHasChanges == true &&
+        let wasIdleBeforeChange = hasMotion &&
             Self.elapsed(from: state.lastChangedNs, to: nowNs) >= 150_000_000
 
-        if frameHasChanges == true {
+        if hasMotion {
             state.lastChangedNs = nowNs
             // Waking an idle desktop is latency-sensitive. A changed frame must
             // not wait behind the previous 1/30/60-FPS clean-frame deadline.
@@ -169,9 +171,6 @@ final class USBAdaptiveFramePacer {
             }
 
             let skip = shouldSkipForCadence(targetFPS: motionTargetFPS, maxFPS: maxFPS, nowNs: nowNs)
-            if !skip {
-                state.lastSentNs = nowNs
-            }
             return Decision(skip: skip, targetFPS: motionTargetFPS, phase: .active)
         }
 
@@ -198,9 +197,6 @@ final class USBAdaptiveFramePacer {
 
         let target = min(motionTargetFPS, cleanCeiling)
         let skip = shouldSkipForCadence(targetFPS: target, maxFPS: maxFPS, nowNs: nowNs)
-        if !skip {
-            state.lastSentNs = nowNs
-        }
         return Decision(skip: skip, targetFPS: target, phase: phase)
     }
 
@@ -242,7 +238,6 @@ final class USBAdaptiveFramePacer {
 
     private func noteSent(nowNs: UInt64, changed: Bool, targetFPS: Int) {
         state.initialized = true
-        state.lastSentNs = nowNs
         if changed || state.lastChangedNs == 0 {
             state.lastChangedNs = nowNs
         }

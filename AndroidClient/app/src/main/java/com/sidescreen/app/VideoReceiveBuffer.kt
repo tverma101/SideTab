@@ -18,6 +18,11 @@ internal class VideoReceiveBuffer {
         return reusable
     }
 
+    /** Release the retained frame buffer when entering host standby. */
+    fun clear() {
+        reusable = ByteArray(0)
+    }
+
     companion object {
         private const val MIN_RETAINED_BYTES = 64 * 1024
         private const val MAX_RETAINED_BYTES = 1024 * 1024

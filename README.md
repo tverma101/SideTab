@@ -143,6 +143,9 @@ staging, while the installer manages the single user-facing copy at
 also keeps its status item eligible to stay visible when a macOS 27
 menu-bar manager such as Hidden Bar collapses other icons.
 
+SideTab is the product name. The macOS bundle filename and Android package
+ID retain their original names so existing installations can be updated in place.
+
 For Android, the APK built from the current checkout is always
 `AndroidClient/app/build/outputs/apk/debug/app-debug.apk`. Run
 `./scripts/install_android.sh` to rebuild and install that exact output. The
@@ -151,13 +154,6 @@ wireless ADB transport, and can discover a paired wireless-debugging target:
 run `./scripts/connect_wireless_adb.sh` once after pairing, or set
 `SIDESCREEN_ADB_SERIAL=host:port` explicitly. Files under `backups/apk/` are
 recovery snapshots and should not be selected as installers.
-
-> **⚠️ macOS Gatekeeper**
-> If macOS says the app is "damaged", open Terminal and run:
-> ```bash
-> sudo xattr -cr /Applications/SideScreen.app
-> ```
-> Then open the app again. This is needed because the app is not notarized with an Apple Developer certificate.
 
 > **⚠️ ADB Required**
 > The Mac app needs `adb` to communicate with your Android device. If the app doesn't show "Running" after launch, you likely need to install ADB:
@@ -324,11 +320,9 @@ current drag rather than leaving a stuck mouse button on the Mac.
 <details>
 <summary><strong>"SideTab is damaged" on macOS</strong></summary>
 
-This happens because the app is not notarized by Apple. Run this command to fix it:
-```bash
-sudo xattr -cr /Applications/SideScreen.app
-```
-Then open the app again.
+If macOS rejects a downloaded copy, build and install SideTab from source
+using the instructions in [Building from Source](#installation).
+Do not run a copy whose source you do not trust.
 </details>
 
 <details>

@@ -384,6 +384,10 @@ class VideoEncoder {
         switch outcome {
         case .noSession:
             hdrSignalled = false
+            // A session swap must not consume a pending keyframe request.
+            if shouldForceKeyframe {
+                stateLock.withLock { state in state.pendingForceKeyframe = true }
+            }
             releaseSubmittedFrame(serial: inserted.serial)
         case let .submitted(status, serial, signalled) where status != noErr:
             hdrSignalled = signalled

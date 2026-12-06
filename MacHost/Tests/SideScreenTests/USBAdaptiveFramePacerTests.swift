@@ -124,15 +124,18 @@ final class USBAdaptiveFramePacerTests: XCTestCase {
         XCTAssertEqual(wake, .init(skip: false, targetFPS: 120, phase: .active))
     }
 
-    func testMissingDirtyMetadataFailsOpen() {
+    func testMissingDirtyMetadataRespectsMotionCeilingAndForcedRefresh() {
         let pacer = USBAdaptiveFramePacer()
-        let decision = pacer.decide(
-            frameHasChanges: nil,
-            mutatesCapturedPixels: false,
-            maxFPS: 120,
-            nowNs: 5_000 * ms
-        )
-        XCTAssertEqual(decision, .init(skip: false, targetFPS: 120, phase: .bypass))
+        func decide(at time: UInt64) -> USBAdaptiveFramePacer.Decision {
+            pacer.decide(frameHasChanges: nil, mutatesCapturedPixels: false,
+                         maxFPS: 120, motionTargetFPS: 60, nowNs: time * ms)
+        }
+        XCTAssertEqual(decide(at: 5_000), .init(skip: false, targetFPS: 60, phase: .active))
+        XCTAssertEqual(decide(at: 5_008), .init(skip: true, targetFPS: 60, phase: .active))
+        pacer.forceNextFrame()
+        XCTAssertEqual(decide(at: 5_009), .init(skip: false, targetFPS: 60, phase: .active))
+        XCTAssertEqual(decide(at: 5_010), .init(skip: true, targetFPS: 60, phase: .active))
+        XCTAssertEqual(decide(at: 5_026), .init(skip: false, targetFPS: 60, phase: .active))
     }
 
     func testSyntheticPixelMutationBypassesPacing() {

@@ -1069,6 +1069,7 @@ class StreamClient(
                     idle = nextIdle
                     waitingForSync = true
                     if (idle) {
+                        videoBuffer.clear()
                         touchMoveCoalescer.advanceBoundary()
                         stylusMotionCoalescer.advanceBoundary()
                         announceReady()
