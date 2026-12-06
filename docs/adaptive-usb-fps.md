@@ -6,7 +6,7 @@ Branch/PR experiment for high-refresh wired SideTab sessions.
 
 This work was written against an older `main` and merged onto the SideTab consolidation stack, which had independently changed three of the areas it touches. Where the two disagreed, the stack's behaviour was kept and this design was fitted around it:
 
-- **Clean frames.** The stack's `CaptureDirtyRectGate` (formerly `WirelessDirtyRectGate`) already drops every frame ScreenCaptureKit reports as unchanged, on *both* transports, and the frame sender has its own keepalive. So the static-content tiers below (60/30/1 FPS) and the 1 FPS deep-idle keepalive are not in effect. `USBAdaptiveFramePacer` runs *after* that gate on USB and only paces changed frames through the motion ladder. The wake-from-idle punch-through still works, because the pacer measures idle time from changed frames only.
+- **Clean frames.** The stack's `CaptureDirtyRectGate` (formerly `WirelessDirtyRectGate`) already drops every frame ScreenCaptureKit reports as unchanged, on *both* transports, and the frame sender has its own keepalive. So the static-content tiers below (60/30/1 FPS) and the 1 FPS deep-idle keepalive are not in effect. When adaptive pacing is enabled, `USBAdaptiveFramePacer` runs *after* that gate on USB and treats both changed frames and frames with unknown dirty metadata as motion. The motion ladder still applies; the first motion frame after idle and forced refreshes bypass cadence.
 - **Android refresh rate.** `PowerPolicy` owns the panel request, because it is newer and power-aware: 120 Hz only on external power, 60 Hz on battery, seamless 60 Hz on wireless, cleared when idle. `SideScreenApplication`, which asked for 120 Hz unconditionally, was removed so the two would not fight over the same surface. `DisplayRefreshPolicy.chooseLegacyPreferredRate` now snaps the power policy's window request to an advertised mode below API 34, and `preferMinimalPostProcessing` is set by `MainActivity`.
 - **Decoder.** The stack's hardened `VideoDecoder` and cached `CodecCapabilities` inventory were kept. This branch's 120-FPS provisioning (USB only; wireless stays 60), the operating-rate-without-low-latency configure attempt, and the performance-point ranking were ported onto them.
 
@@ -25,7 +25,6 @@ ScreenCaptureKit dirty-rect metadata is used before VideoToolbox:
 - 600 ms clean: cap at 30 FPS
 - 2 s clean: cap at 1 FPS keepalive
 - first changed frame after idle: always send immediately
-- missing/unrecognized dirty metadata: fail open at the configured maximum
 - synthetic pattern/dither passes: bypass the dirty gate
 - forced keyframe/recovery request: bypass the gate
 
