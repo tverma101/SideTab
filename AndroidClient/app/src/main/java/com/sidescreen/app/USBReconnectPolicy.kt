@@ -24,6 +24,12 @@ internal class USBReconnectPolicy(
     /** True when this outage has consumed the whole resume budget. */
     fun spent(): Boolean = attempts >= maxAttempts
 
+    fun spent(nowMs: Long): Boolean =
+        spent() || (windowStartedAtMs != 0L && nowMs - windowStartedAtMs > windowMs)
+
+    fun remainingWindowMs(nowMs: Long): Long =
+        if (windowStartedAtMs == 0L) windowMs else (windowMs - (nowMs - windowStartedAtMs)).coerceAtLeast(0L)
+
     /**
      * Eligibility is decided by the Activity: only a previously live,
      * foreground, interactive USB session qualifies. The policy owns only the
@@ -51,7 +57,7 @@ internal class USBReconnectPolicy(
         }
         armed = true
         onSessionDropped(nowMs)
-        return attempts < maxAttempts && nowMs - windowStartedAtMs <= windowMs
+        return !spent(nowMs)
     }
 
     /**
@@ -62,13 +68,27 @@ internal class USBReconnectPolicy(
     fun recordAttempt(nowMs: Long): Boolean {
         if (!armed) return false
         onSessionDropped(nowMs)
-        if (attempts >= maxAttempts || nowMs - windowStartedAtMs > windowMs) return false
+        if (spent(nowMs)) return false
         attempts++
         return true
     }
 
     /** Attempts consumed so far in this outage. */
     val attemptCount: Int get() = attempts
+
+    /**
+     * Wait before the next attempt. While the Mac app is down, the tablet-side
+     * `adb reverse` listener still accepts the TCP connect and the host side
+     * then closes it at once, so every attempt fails within milliseconds. At a
+     * flat 2.5 s grace the whole budget was spent ~10 s into the outage, and a
+     * Mac app relaunch or reinstall left the tablet disconnected until the
+     * user tapped Connect. Doubling the wait up to [MAX_DELAY_MS] spreads the
+     * attempts across the whole window instead.
+     */
+    fun nextDelayMs(): Long {
+        val shift = attempts.coerceAtMost(MAX_DELAY_SHIFT)
+        return (BASE_DELAY_MS shl shift).coerceAtMost(MAX_DELAY_MS)
+    }
 
     /**
      * A live reconnect (or any fresh user-initiated connect) proves the path
@@ -91,7 +111,10 @@ internal class USBReconnectPolicy(
     }
 
     private companion object {
-        const val DEFAULT_MAX_ATTEMPTS = 4
+        const val DEFAULT_MAX_ATTEMPTS = 8
         const val DEFAULT_WINDOW_MS = 60_000L
+        const val BASE_DELAY_MS = 2_500L
+        const val MAX_DELAY_MS = 10_000L
+        const val MAX_DELAY_SHIFT = 2
     }
 }

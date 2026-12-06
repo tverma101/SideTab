@@ -68,14 +68,6 @@ private const val LEGACY_E3_PORT = 54326
  */
 private const val CODEC_NEGOTIATION_GRACE_MS = 1_500L
 
-/**
- * Grace before a bounded wired resume. One known host-side cause of a dropped
- * wired session is the Mac repairing its own crashed ADB server / torn-down
- * `adb reverse` bridge, which takes about two seconds; dialing sooner can just
- * reproduce the same failure.
- */
-private const val USB_RESUME_GRACE_MS = 2_500L
-
 class MainActivity : AppCompatActivity() {
     private lateinit var wirelessController: WirelessTabController
     private val pairedHostStorage by lazy { PairedHostStorage(this) }
@@ -2264,16 +2256,18 @@ class MainActivity : AppCompatActivity() {
         if (!usbReconnectPolicy.shouldAttemptResume(eligible, now)) {
             // Only a genuinely eligible drop that ran out of budget earns a
             // prompt; a user Disconnect, background, or screen-off stays silent.
-            if (eligible && usbReconnectPolicy.spent()) {
-                usbReconnectPolicy.onSessionEnded()
-                session.everConnected = false
-                showError(getString(R.string.usb_fail_mac_server_not_running))
-            }
+            if (eligible && usbReconnectPolicy.spent(now)) finishUsbResume(session)
             return
         }
 
         usbReconnectJob?.cancel()
         scheduleUsbResumeAttempt(droppedGeneration, dropBelongsToCurrentSession)
+    }
+
+    private fun finishUsbResume(session: UsbSession) {
+        usbReconnectPolicy.onSessionEnded()
+        session.everConnected = false
+        showError(getString(R.string.usb_fail_mac_server_not_running))
     }
 
     /**
@@ -2288,8 +2282,9 @@ class MainActivity : AppCompatActivity() {
         val session = lastUsbSession?.takeIf { it.everConnected } ?: return
         usbReconnectJob =
             lifecycleScope.launch {
-                // Let the Mac finish repairing adb reverse before dialing again.
-                delay(USB_RESUME_GRACE_MS)
+                val graceMs = usbReconnectPolicy.nextDelayMs()
+                val remainingMs = usbReconnectPolicy.remainingWindowMs(SystemClock.elapsedRealtime())
+                delay(minOf(graceMs, remainingMs))
                 val stillEligible =
                     dropBelongsToCurrentSession &&
                         activeConnectionGeneration == expectedGeneration &&
@@ -2298,13 +2293,17 @@ class MainActivity : AppCompatActivity() {
                         prefs.connectionMode == ConnectionMode.USB &&
                         streamClient == null
                 // Screen-off, background, and a user Disconnect make this
-                // ineligible. Recording first spent one of the four attempts
+                // ineligible. Recording first spent one attempt
                 // and then returned without connecting or prompting.
                 if (!stillEligible) return@launch
-                if (!usbReconnectPolicy.recordAttempt(SystemClock.elapsedRealtime())) return@launch
+                val now = SystemClock.elapsedRealtime()
+                if (graceMs > remainingMs || !usbReconnectPolicy.recordAttempt(now)) {
+                    finishUsbResume(session)
+                    return@launch
+                }
                 mainDiag(
                     "USB session resume attempt ${usbReconnectPolicy.attemptCount} " +
-                        "(grace ${USB_RESUME_GRACE_MS}ms)",
+                        "(grace ${graceMs}ms)",
                 )
                 updateStatus("Connection lost — reconnecting to the Mac…")
                 connectUsb(session)
