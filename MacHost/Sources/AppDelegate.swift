@@ -59,6 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var statusRefreshTimer: Timer?
     private var lastBackgroundStatusRefreshNs: UInt64 = 0
+    private var usbPresenceSession: StreamingServer.SessionEvent?
     private var usbPresencePolicy = USBPhysicalPresencePolicy()
     private var usbPresenceProbeInFlight = false
     private var lastUSBPresenceProbe: ContinuousClock.Instant?
@@ -296,6 +297,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let snapshot = server.currentSessionSnapshot()
         guard snapshot.live else { return }
         let event = StreamingServer.SessionEvent(serverID: snapshot.serverID, sessionGeneration: snapshot.generation)
+        guard event == usbPresenceSession else { return }
         let port = settings.port
         let controlPort = ControlPortResolver.effective(videoPort: port)
         let needsBinding = usbPresencePolicy.boundSerial == nil
@@ -317,6 +319,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let server, self.streamingServer === server,
                       self.settings.connectionMode == .usb, self.settings.port == port,
                       ControlPortResolver.effective(videoPort: port) == controlPort,
+                      self.usbPresenceSession == event,
                       server.currentSessionEvent() == event else { return }
                 if self.usbPresencePolicy.observe(physicalSerials: serials, verifiedSerial: verified) {
                     debugLog("Physical USB absence confirmed; retiring the wired client")
@@ -993,6 +996,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // capability negotiation completes.
                     self.nativeBrightness?.pushCurrent()
                     self.runtime.clientConnected = true
+                    self.usbPresenceSession = sessionMode == .usb ? event : nil
                     self.usbPresencePolicy = USBPhysicalPresencePolicy()
                     self.lastUSBPresenceProbe = nil
                     if sessionMode == .usb, let server {
@@ -1021,6 +1025,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     self.releaseActiveInput()
+                    self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
@@ -1251,6 +1256,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if virtualDisplayManager === attempt.virtualDisplayManager { virtualDisplayManager = nil }
 
         guard clearingSettings else { return }
+        usbPresenceSession = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()
         lastUSBPresenceProbe = nil
         releaseActiveInput()
