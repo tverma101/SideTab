@@ -75,7 +75,7 @@ comparison.
 
 ## Reverted to the known Sep 9 APK — 2026-09-11
 
-The tablet was reverted over USB with `adb -s R52X30G5TNB install -r` to
+The tablet was reverted over USB with `adb -s <usb-serial> install -r` to
 `backups/apk/20260909T195154Z/source-debug__app-debug.apk`, whose SHA-256 is
 `5d5298eccd5d09592eb83e495e8a5d5b03cd7db8659bf56ee353dc0d74b47ec6`. The
 `-r` install preserved the package data directory; no uninstall, data clear, or
@@ -132,8 +132,7 @@ path.
 - Focused `StatusDetectorTests`: 3 passed, 0 failures.
 - Full Mac Swift suite: 69 passed, 0 failures.
 - ADB shell syntax checks and `git diff --check`: passed.
-- With both transports online, the live listing selected only
-  `R52X30G5TNB` as the physical USB serial.
+- With both transports online, the live listing selected the physical USB transport.
 - The rebuilt, signed host was installed at
   `/Users/redacted/Applications/SideScreen.app` and launched. The live USB
   session used ports `54321` and `54322`; the Mac pipeline reported roughly

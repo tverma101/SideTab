@@ -29,4 +29,14 @@ class VideoReceiveBufferTest {
         assertSame(retained, buffer.acquire(16_000))
         assertNotSame(retained, VideoReceiveBuffer().acquire(16_000))
     }
+
+    @Test
+    fun clearReleasesRetainedStorageForStandby() {
+        val buffer = VideoReceiveBuffer()
+        val before = buffer.acquire(512 * 1024)
+        buffer.clear()
+        val after = buffer.acquire(16_000)
+        assertNotSame(before, after)
+        assertEquals(64 * 1024, after.size)
+    }
 }

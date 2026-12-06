@@ -2001,11 +2001,24 @@ class ScreenCapture {
 // MARK: - StreamOutput
 
 class StreamOutput: NSObject, SCStreamOutput {
-    private let handlerLock = OSAllocatedUnfairLock<((CMSampleBuffer) -> Void)?>(initialState: nil)
+    // Keep the closure out of the lock's generic state. Repeated lock reads
+    // must copy a reference, not repeatedly reabstract the callback.
+    private final class FrameHandler {
+        let receive: (CMSampleBuffer) -> Void
+
+        init(_ receive: @escaping (CMSampleBuffer) -> Void) {
+            self.receive = receive
+        }
+    }
+
+    private let handlerLock = OSAllocatedUnfairLock<FrameHandler?>(uncheckedState: nil)
 
     var onFrameReceived: ((CMSampleBuffer) -> Void)? {
-        get { handlerLock.withLock { $0 } }
-        set { handlerLock.withLock { $0 = newValue } }
+        get { handlerLock.withLockUnchecked { $0 }?.receive }
+        set {
+            let handler = newValue.map(FrameHandler.init)
+            handlerLock.withLockUnchecked { $0 = handler }
+        }
     }
 
     /// ScreenCaptureKit hands out invalid sample buffers while a stream tears
@@ -2014,8 +2027,12 @@ class StreamOutput: NSObject, SCStreamOutput {
         type == .screen && sampleBuffer.isValid
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    func deliverFrame(_ sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard Self.shouldDeliver(type: type, sampleBuffer: sampleBuffer) else { return }
-        handlerLock.withLock { $0 }?(sampleBuffer)
+        onFrameReceived?(sampleBuffer)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        deliverFrame(sampleBuffer, of: type)
     }
 }

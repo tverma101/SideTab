@@ -37,8 +37,9 @@ only.
 
 - `(cd AndroidClient && ./gradlew testDebugUnitTest assembleDebug --no-daemon)`
   passes with 37 tests and 0 failures.
-- The updated APK is installed on `R52X30G5TNB` / `SM_X800`; the live UI shows
-  `RECONNECT` and `SCAN QR INSTEAD` while retaining the saved host.
+- The updated APK is installed on a Samsung Galaxy Tab S8+ (SM-X800); the
+  live UI shows `RECONNECT` and `SCAN QR INSTEAD` while retaining the saved
+  host.
 - The Mac app is in Wireless mode and listens locally on `54321` and `54322`;
   local TCP connects to `192.0.2.10` succeed.
 - A fresh wireless reconnect tried all three Android socket routes. Each timed
