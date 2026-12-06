@@ -56,4 +56,17 @@ class AuthHandshakeTest {
         val r = AuthHandshake.parseResponse(byteArrayOf(0x58, 0x58, 0x58, 0x58, 0x00))
         assertNull(r)
     }
+
+    @Test
+    fun sanitizeDeviceNameRespectsUtf8ByteLimitWithoutSplittingCodePoints() {
+        assertEquals("Android", AuthHandshake.sanitizeDeviceName(null))
+        assertEquals("Android", AuthHandshake.sanitizeDeviceName("   "))
+
+        // Each emoji is 4 UTF-8 bytes; 20 emojis = 80 bytes -> must truncate cleanly to <= 64 bytes (16 emojis).
+        val emojiName = "\uD83D\uDCF1".repeat(20)
+        val sanitized = AuthHandshake.sanitizeDeviceName(emojiName)
+        assertEquals(64, sanitized.toByteArray(Charsets.UTF_8).size)
+        // Must encode cleanly without throwing IllegalArgumentException.
+        AuthHandshake.encodeRequest(ByteArray(32), sanitized)
+    }
 }

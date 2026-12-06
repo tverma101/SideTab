@@ -23,7 +23,16 @@ object PairingURL {
                 return null
             }
         if (uri.scheme != "sidescreen") return null
-        val host = uri.host ?: return null
+        val rawHost = uri.host?.trim() ?: return null
+        val host =
+            if (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length > 2) {
+                rawHost.substring(1, rawHost.length - 1)
+            } else {
+                rawHost
+            }
+        if (host.isEmpty() || host.length > 255 || host.any { it.isWhitespace() || it.code < 0x20 }) {
+            return null
+        }
         val port = uri.port.takeIf { it in 1..65535 } ?: return null
         val tokenB64 = uri.getQueryParameter("t") ?: return null
         val token =

@@ -660,18 +660,17 @@ class CflRenderer {
                            Y + 1.8556 * Cb);
             } else {
                 // BT.709 limited range (studio swing — the Mac's default
-                // capture): expand to full swing, then convert. Reading
-                // limited as full lifts the blacks (the "washed colors" bug).
-                // `yExpanded` ALREADY carries the whole 255/219 = 1.16438 luma
-                // gain, so the matrix must use it unscaled: multiplying again
-                // gives 1.35578, renders mid grey at 0.596 instead of 0.511 and
-                // hard-clips everything above Y≈180 to white.
+                // capture): expand luma and chroma to full swing, then apply
+                // the full-range BT.709 matrix. Because yExpanded/cb/cr are
+                // already expanded to [0,1] / [-0.5,0.5], using studio-swing
+                // BT.601 coefficients here previously double-scaled chroma and
+                // shifted hues.
                 float yExpanded = (Y - 16.0 / 255.0) * (255.0 / 219.0);
                 float cb = (C.x - 16.0 / 255.0) * (255.0 / 224.0) - 0.5;
                 float cr = (C.y - 16.0 / 255.0) * (255.0 / 224.0) - 0.5;
-                rgb = vec3(yExpanded + 1.59603 * cr,
-                           yExpanded - 0.39176 * cb - 0.81297 * cr,
-                           yExpanded + 2.01723 * cb);
+                rgb = vec3(yExpanded + 1.5748 * cr,
+                           yExpanded - 0.1873 * cb - 0.4681 * cr,
+                           yExpanded + 1.8556 * cb);
             }
             fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
         }

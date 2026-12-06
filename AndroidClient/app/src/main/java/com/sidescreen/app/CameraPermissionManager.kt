@@ -23,8 +23,7 @@ class CameraPermissionManager(private val activity: Activity) {
             !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA) &&
             hasBeenRequestedAtLeastOnce(activity)
 
-    fun request(requestCode: Int) {
-        ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), requestCode)
+    fun markRequested() {
         markRequested(activity)
     }
 

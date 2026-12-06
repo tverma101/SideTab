@@ -50,15 +50,15 @@ class WirelessFreshnessPolicyTest {
      * guaranteed a render. It is now the case that guarantees a drop.
      */
     @Test
-    fun wirelessOutputOlderThanTheDecoderCeilingIsDroppedNotRendered() {
+    fun wirelessOutputOlderThanTheDecoderCeilingIsDroppedWhenNewerQueued() {
         assertFalse(
             WirelessFreshnessPolicy.shouldRenderOutput(
                 decodedLatencyNs = reasonable + 1,
                 hasValidLatency = false,
                 isFirstOutput = false,
                 wireless = true,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
             ),
         )
     }
@@ -71,22 +71,46 @@ class WirelessFreshnessPolicyTest {
                 hasValidLatency = true,
                 isFirstOutput = false,
                 wireless = true,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
             ),
         )
     }
 
     @Test
-    fun wirelessOutputJustOverBudgetIsDropped() {
+    fun wirelessOutputJustOverBudgetIsDroppedWhenNewerQueued() {
         assertFalse(
             WirelessFreshnessPolicy.shouldRenderOutput(
                 decodedLatencyNs = WirelessFreshnessPolicy.MAX_DECODED_FRAME_AGE_NS + 1,
                 hasValidLatency = true,
                 isFirstOutput = false,
                 wireless = true,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
+            ),
+        )
+    }
+
+    @Test
+    fun newestFrameOfStillDesktopStillRendersEvenOverBudget() {
+        assertTrue(
+            WirelessFreshnessPolicy.shouldRenderOutput(
+                decodedLatencyNs = WirelessFreshnessPolicy.MAX_DECODED_FRAME_AGE_NS * 3,
+                hasValidLatency = true,
+                isFirstOutput = false,
+                wireless = true,
+                maxRenderLatencyNs = usbRender,
+                newerFrameQueued = false,
+            ),
+        )
+        assertTrue(
+            WirelessFreshnessPolicy.shouldRenderOutput(
+                decodedLatencyNs = usbRender + 10_000_000L,
+                hasValidLatency = true,
+                isFirstOutput = false,
+                wireless = false,
+                maxRenderLatencyNs = usbRender,
+                newerFrameQueued = false,
             ),
         )
     }
@@ -101,8 +125,8 @@ class WirelessFreshnessPolicyTest {
                     hasValidLatency = false,
                     isFirstOutput = true,
                     wireless = wireless,
-                    maxReasonableLatencyNs = reasonable,
                     maxRenderLatencyNs = usbRender,
+                    newerFrameQueued = true,
                 ),
             )
         }
@@ -117,8 +141,8 @@ class WirelessFreshnessPolicyTest {
                 hasValidLatency = true,
                 isFirstOutput = false,
                 wireless = false,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
             ),
         )
         assertFalse(
@@ -127,8 +151,8 @@ class WirelessFreshnessPolicyTest {
                 hasValidLatency = true,
                 isFirstOutput = false,
                 wireless = false,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
             ),
         )
     }
@@ -142,8 +166,8 @@ class WirelessFreshnessPolicyTest {
                 hasValidLatency = false,
                 isFirstOutput = false,
                 wireless = false,
-                maxReasonableLatencyNs = reasonable,
                 maxRenderLatencyNs = usbRender,
+                newerFrameQueued = true,
             ),
         )
     }

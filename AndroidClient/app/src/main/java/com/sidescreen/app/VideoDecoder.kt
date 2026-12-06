@@ -49,9 +49,11 @@ class VideoDecoder(
 
     private var droppedFrames = 0L
     private var staleOutputDrops = 0L
-    private var lastStatsTime = System.currentTimeMillis()
+    private var lastStatsTime = SystemClock.elapsedRealtime()
     private var inputFrameCount = 0L
     private var outputFrameCount = 0L
+    private val latestQueuedPtsUs = AtomicLong(0L)
+    private val codecAccessLock = Any()
 
     // A MediaCodec input buffer can be returned just after the socket thread
     // checks the queue. Treating that normal hand-off race as frame loss is
@@ -297,10 +299,15 @@ class VideoDecoder(
     private fun setupDecoder() {
         val generation = decoderGeneration + 1L
         decoderGeneration = generation
-        // A rebuild starts a fresh one-shot failure report and a fresh watchdog;
-        // neither may carry over from the codec this one replaces.
+        // A rebuild starts a fresh one-shot failure report, fresh watchdog,
+        // and clean frame counters; nothing may carry over from the prior codec.
         failureSink.reset()
         feedPressure.reset()
+        queuedInputCount = 0L
+        outputFrameCount = 0L
+        stallReported = false
+        imageUnavailableSignalled = false
+        latestQueuedPtsUs.set(0L)
         val thread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY)
         decoderThread = thread
         try {
@@ -458,7 +465,9 @@ class VideoDecoder(
             }
         }
 
-            codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            if (targetSurface != null) {
+                codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            }
             needsKeyframe = true
             // isRunning first so no input-buffer callback is dropped, then
             // start(), and only publish the decoder once the codec is actually
@@ -620,7 +629,7 @@ class VideoDecoder(
             return
         }
 
-        queueFrame(codec, index, frameData, frameSize, frameTimestamp, isKeyframe)
+        queueFrame(codec, generation, index, frameData, frameSize, frameTimestamp, isKeyframe)
     }
 
     /**
@@ -659,90 +668,99 @@ class VideoDecoder(
 
     private fun queueFrame(
         codec: MediaCodec,
+        generation: Long,
         index: Int,
         frameData: ByteArray,
         frameSize: Int,
         frameTimestamp: Long,
         isKeyframe: Boolean,
     ) {
-        try {
-            val inputBuffer = codec.getInputBuffer(index)
-            if (inputBuffer == null) {
-                // The index is still client-owned: the framework dequeues it
-                // natively before onInputBufferAvailable fires, so a null
-                // ByteBuffer means the buffer is unreachable to us, not that it
-                // went back to the pool. Give the slot back the same way an
-                // oversize frame does. This is a dropped frame plus a keyframe
-                // request, not a pipeline failure: a null buffer says the
-                // surface is unreachable, not that the codec is wedged.
-                diagLog("Input buffer $index came back null")
-                returnInputSlot(codec, index, frameTimestamp)
-                needsKeyframe = true
-                requestKeyframe("input buffer unavailable", force = true)
-                return
-            }
-            // A frame larger than the configured input buffer would throw
-            // BufferOverflowException on the copy below, whose recovery path
-            // requests another keyframe that overflows too. Report the real
-            // cause instead of looping on it.
-            val capacity = inputBuffer.capacity()
-            feedPressure.onFeedAttempt(watchdogNowMs())
-            if (DecoderRecoveryPolicy.inputFrameAction(frameSize, capacity) ==
-                DecoderRecoveryPolicy.InputFrameAction.REJECT
-            ) {
-                diagLog(
-                    "Frame exceeds the codec input buffer: frame=$frameSize " +
-                        "capacity=$capacity ${currentWidth}x$currentHeight",
-                )
-                // getInputBuffer() took ownership of this index: the framework
-                // marks it client-owned and only queueInputBuffer gives it back.
-                // Simply returning here would burn one of the codec's handful of
-                // input slots per rejected frame until nothing can be fed at
-                // all — a permanent black screen that no keyframe request can
-                // clear. Hand the slot back as an empty access unit first.
-                needsKeyframe = true
-                requestKeyframe("frame exceeds input buffer", force = true)
-                signalFailure(
-                    DecoderRecoveryPolicy.rejectOversizeInput(
-                        frameSize = frameSize,
-                        capacity = capacity,
-                        width = currentWidth,
-                        height = currentHeight,
-                        returnSlot = { returnInputSlot(codec, index, frameTimestamp) },
-                    ),
-                )
-                return
-            }
-            inputBuffer.clear()
-            inputBuffer.put(frameData, 0, frameSize)
-            codec.queueInputBuffer(index, 0, frameSize, frameTimestamp / 1000, 0)
-            queuedInputCount++
-            if (queuedInputCount == STALL_DETECT_INPUT_FRAMES && outputFrameCount == 0L && !stallReported) {
-                stallReported = true
-                diagLog("Decoder stalled: $queuedInputCount frames queued, none out")
-                onDecoderStalled?.invoke()
-            }
-            if (isKeyframe) {
-                needsKeyframe = false
-            }
-            // Pressure the codec actually absorbed. The same accounting is
-            // evaluated from the input-wait timeout path, so a codec that stops
-            // accepting input is still caught once it has no slots left to queue
-            // into.
-            feedPressure.onFrameFed(watchdogNowMs())
-            evaluateNoOutputWatchdog()
-        } catch (e: Exception) {
-            needsKeyframe = true
-            requestKeyframe("queue input failed")
-            Log.e(TAG, "decode direct feed error", e)
-            // IllegalStateException (and its CodecException subclass) is how the
-            // framework reports a codec that is no longer Executing or has a
-            // sticky error. That is unrecoverable for this instance; a dropped
-            // frame would otherwise repeat until the stream is black forever.
-            if (e is IllegalStateException) {
-                signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.message))
+        var triggerStall = false
+        var oversizeCapacity = -1
+        var nullInputBuffer = false
+        var failedException: Exception? = null
+
+        synchronized(codecAccessLock) {
+            if (!isRunning || decoderGeneration != generation || decoder !== codec) return
+            try {
+                val inputBuffer = codec.getInputBuffer(index)
+                if (inputBuffer == null) {
+                    diagLog("Input buffer $index came back null")
+                    returnInputSlot(codec, index, frameTimestamp)
+                    nullInputBuffer = true
+                    return@synchronized
+                }
+                val capacity = inputBuffer.capacity()
+                feedPressure.onFeedAttempt(watchdogNowMs())
+                if (DecoderRecoveryPolicy.inputFrameAction(frameSize, capacity) ==
+                    DecoderRecoveryPolicy.InputFrameAction.REJECT
+                ) {
+                    diagLog(
+                        "Frame exceeds the codec input buffer: frame=$frameSize " +
+                            "capacity=$capacity ${currentWidth}x$currentHeight",
+                    )
+                    returnInputSlot(codec, index, frameTimestamp)
+                    oversizeCapacity = capacity
+                    return@synchronized
+                }
+                inputBuffer.clear()
+                inputBuffer.put(frameData, 0, frameSize)
+                val ptsUs = frameTimestamp / 1000L
+                val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                latestQueuedPtsUs.set(ptsUs)
+                codec.queueInputBuffer(index, 0, frameSize, ptsUs, flags)
+                queuedInputCount++
+                if (queuedInputCount == STALL_DETECT_INPUT_FRAMES && outputFrameCount == 0L && !stallReported) {
+                    stallReported = true
+                    triggerStall = true
+                }
+                if (isKeyframe) {
+                    needsKeyframe = false
+                }
+                feedPressure.onFrameFed(watchdogNowMs())
+            } catch (e: Exception) {
+                failedException = e
             }
         }
+
+        if (nullInputBuffer) {
+            needsKeyframe = true
+            requestKeyframe("input buffer unavailable", force = true)
+            return
+        }
+        if (oversizeCapacity >= 0) {
+            needsKeyframe = true
+            requestKeyframe("frame exceeds input buffer", force = true)
+            signalFailure(
+                DecoderRecoveryPolicy.rejectOversizeInput(
+                    frameSize = frameSize,
+                    capacity = oversizeCapacity,
+                    width = currentWidth,
+                    height = currentHeight,
+                    returnSlot = {},
+                ),
+            )
+            return
+        }
+        val err = failedException
+        if (err != null) {
+            // A concurrent release() or updateResolution() retires this generation;
+            // do not let its expected IllegalStateException kill the replacement.
+            if (!isRunning || decoderGeneration != generation || decoder !== codec) return
+            needsKeyframe = true
+            requestKeyframe("queue input failed")
+            Log.e(TAG, "decode direct feed error", err)
+            if (err is IllegalStateException) {
+                signalFailure(DecoderRecoveryPolicy.codecErrorReason(err.message))
+            }
+            return
+        }
+
+        if (triggerStall) {
+            diagLog("Decoder stalled: $queuedInputCount frames queued, none out")
+            onDecoderStalled?.invoke()
+        }
+        evaluateNoOutputWatchdog()
     }
 
     /**
@@ -898,26 +916,16 @@ class VideoDecoder(
             val nowNs = System.nanoTime()
             val latencyNs = nowNs - info.presentationTimeUs * 1000L
             val hasValidLatency = latencyNs in 0..MAX_REASONABLE_LATENCY_NS
-            // Over budget always means drop on wireless, including when the
-            // latency is too large to interpret at all. The decision lives in
-            // WirelessFreshnessPolicy so it is covered by tests; inlining it
-            // here is what let a `!hasValidLatency` escape hatch ship, which
-            // rendered exactly the frames the policy exists to drop.
+            val newerFrameQueued = latestQueuedPtsUs.get() > info.presentationTimeUs
             val shouldRender =
                 WirelessFreshnessPolicy.shouldRenderOutput(
                     decodedLatencyNs = latencyNs,
                     hasValidLatency = hasValidLatency,
                     isFirstOutput = isFirstOutput,
                     wireless = wireless,
-                    maxReasonableLatencyNs = MAX_REASONABLE_LATENCY_NS,
                     maxRenderLatencyNs = MAX_RENDER_LATENCY_NS,
+                    newerFrameQueued = newerFrameQueued,
                 )
-
-            // A buffer the freshness gate will not paint is still a decoded
-            // output. Rearming only the rendered path lets a wireless session
-            // whose frames are all past the age budget look wedged, burn the
-            // rebuild budget, and disconnect a codec that is producing frames.
-            feedPressure.onOutputDecoded(watchdogNowMs())
 
             if (!shouldRender) {
                 droppedFrames++
@@ -929,6 +937,7 @@ class VideoDecoder(
                     )
                 }
                 codec.releaseOutputBuffer(index, false)
+                feedPressure.onOutputDecoded(watchdogNowMs())
                 updateStats()
                 return
             }
@@ -946,11 +955,13 @@ class VideoDecoder(
                         null
                     }
                 if (sink != null && img != null) {
+                    feedPressure.onOutputDecoded(watchdogNowMs())
                     sink(img) {
                         try {
                             codec.releaseOutputBuffer(index, false)
                         } catch (_: Exception) {
                         }
+                        onFrameRendered?.invoke()
                         updateStats()
                     }
                     return
@@ -1002,6 +1013,7 @@ class VideoDecoder(
             }
 
             codec.releaseOutputBuffer(index, true)
+            feedPressure.onOutputDecoded(watchdogNowMs())
             onFrameRendered?.invoke()
             updateStats()
         } catch (e: Exception) {
@@ -1010,11 +1022,16 @@ class VideoDecoder(
                 codec.releaseOutputBuffer(index, false)
             } catch (_: Exception) {
             }
+            // An abandoned surface or faulted codec throws IllegalStateException
+            // on render. Report it so recovery rebuilds instead of staying black.
+            if (e is IllegalStateException && generation == decoderGeneration && isRunning && decoder === codec) {
+                signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.message))
+            }
         }
     }
 
     private fun updateStats() {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStatsTime
         if (elapsed >= 1000) {
             droppedFrames = 0
@@ -1041,15 +1058,19 @@ class VideoDecoder(
         codecStarted = false
         decoderGeneration += 1L
         availableInputBuffers.clear()
-        val activeCodec = decoder
-        val pendingCodec = initializingCodec
-        decoder = null
-        initializingCodec = null
-        runCatching { activeCodec?.stop() }
-        runCatching { activeCodec?.release() }
-        if (pendingCodec !== activeCodec) {
-            runCatching { pendingCodec?.stop() }
-            runCatching { pendingCodec?.release() }
+        val activeCodec: MediaCodec?
+        val pendingCodec: MediaCodec?
+        synchronized(codecAccessLock) {
+            activeCodec = decoder
+            pendingCodec = initializingCodec
+            decoder = null
+            initializingCodec = null
+            runCatching { activeCodec?.stop() }
+            runCatching { activeCodec?.release() }
+            if (pendingCodec !== activeCodec) {
+                runCatching { pendingCodec?.stop() }
+                runCatching { pendingCodec?.release() }
+            }
         }
         decoderThread?.quitSafely()
         decoderThread = null

@@ -152,7 +152,7 @@ class SocketWriteWatchdogTest {
 
         try {
             client.connect(java.net.InetSocketAddress("127.0.0.1", listener.localPort), 2_000)
-            repeat(200) { index ->
+            repeat(200) {
                 val token = watchdog.arm(client)
                 try {
                     client.getOutputStream().write(ByteArray(256))
@@ -266,6 +266,34 @@ class SocketWriteWatchdogTest {
 
             assertFalse("an expired deadline closed a re-armed, live socket", fired.get())
             assertFalse(socket.isClosed)
+        } finally {
+            watchdog.shutdown()
+            runCatching { socket.close() }
+        }
+    }
+
+    @Test
+    fun reopenAllowsWatchdogToMonitorAgainAfterShutdown() {
+        val socket = Socket()
+        val fired = AtomicBoolean(false)
+        val watchdog =
+            SocketWriteWatchdog(
+                budgetMs = 100,
+                pollIntervalMs = 20,
+            ) { _, _ ->
+                fired.set(true)
+                false
+            }
+        try {
+            watchdog.shutdown()
+            assertEquals(0L, watchdog.arm(socket))
+
+            watchdog.reopen()
+            val token = watchdog.arm(socket)
+            assertTrue(token > 0L)
+            Thread.sleep(250)
+            assertTrue("reopened watchdog must detect blocked writes", fired.get())
+            watchdog.disarm(token)
         } finally {
             watchdog.shutdown()
             runCatching { socket.close() }

@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -140,15 +142,15 @@ class StreamClient(
         get() = controlChannelHolder.value
 
     /** Frame bytes are borrowed only for the duration of this synchronous callback. */
-    var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
-    var onConnectionStatus: ((Boolean) -> Unit)? = null
-    var onHostVideoStandbyChanged: ((Boolean) -> Unit)? = null
-    internal var onWirelessRetrying: (() -> Unit)? = null
-    var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
-    var onStats: ((Double, Double) -> Unit)? = null
-    var onCodecSelected: ((Boolean) -> Unit)? = null
-    var onBrightness: ((Int) -> Unit)? = null
-    var onLatencyMeasured: ((Double) -> Unit)? = null
+    @Volatile var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
+    @Volatile var onConnectionStatus: ((Boolean) -> Unit)? = null
+    @Volatile var onHostVideoStandbyChanged: ((Boolean) -> Unit)? = null
+    @Volatile internal var onWirelessRetrying: ((attempt: Int, maxAttempts: Int) -> Unit)? = null
+    @Volatile var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
+    @Volatile var onStats: ((Double, Double) -> Unit)? = null
+    @Volatile var onCodecSelected: ((Boolean) -> Unit)? = null
+    @Volatile var onBrightness: ((Int) -> Unit)? = null
+    @Volatile var onLatencyMeasured: ((Double) -> Unit)? = null
 
     @Volatile
     var streamCodecIsHevc = true
@@ -172,7 +174,7 @@ class StreamClient(
     private var diagFrameCount = 0L
     private var frameCallbackAccumNs = 0L
     private var frameCallbackSamples = 0
-    private var lastStatsTime = System.currentTimeMillis()
+    private var lastStatsTime = SystemClock.elapsedRealtime()
     private var hostCaptureSeen = false
     private var hostCaptureSampleCount = 0L
     private var hostCaptureAgeSumNs = 0L
@@ -339,7 +341,10 @@ class StreamClient(
             var connectionEstablished = false
             try {
                 val s = Socket()
-                pendingSocket = s
+                if (!registerPendingSocket(s)) {
+                    runCatching { s.close() }
+                    return@withContext
+                }
                 s.tcpNoDelay = true
                 s.keepAlive = true
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
@@ -355,6 +360,8 @@ class StreamClient(
                 onConnectionStatus?.invoke(true)
                 connectControlChannel()
                 receiveData(generation)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!connectionAttemptCancelled) {
                     Log.e(TAG, "❌ Connection error", e)
@@ -453,7 +460,6 @@ class StreamClient(
                     if (connectionAttemptCancelled) break
 
                     val wasReconnect = everConnected
-                    everConnected = true
                     diagLog(
                         if (wasReconnect) {
                             "Wireless retry transport opened to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
@@ -467,6 +473,7 @@ class StreamClient(
                     try {
                         receiveData(generation) {
                             reachedReadyState = true
+                            everConnected = true
                             onConnectionStatus?.invoke(true)
                         }
                     } finally {
@@ -514,7 +521,7 @@ class StreamClient(
                     Log.e(TAG, "Wireless reconnect exhausted after $reconnectAttempt attempts")
                     break
                 }
-                if (reconnectAttempt == 1) onWirelessRetrying?.invoke()
+                onWirelessRetrying?.invoke(reconnectAttempt, MAX_WIRELESS_RECONNECT_ATTEMPTS)
                 val delayMs = reconnectDelayMs(reconnectAttempt)
                 Log.w(
                     TAG,
@@ -637,6 +644,12 @@ class StreamClient(
             closePending(connectingSocket)
             throw WirelessConnectError.NetworkUnreachable
         }
+        if (read == 0) {
+            // Clean immediate EOF before any response bytes: host restarted or
+            // evicted a contending socket. Retryable, not a broken pairing token.
+            closePending(connectingSocket)
+            throw WirelessConnectError.NetworkUnreachable
+        }
         if (read != responseBuf.size) {
             closePending(connectingSocket)
             throw WirelessConnectError.ProtocolError
@@ -715,7 +728,10 @@ class StreamClient(
             try {
                 val socket = route.second()
                 candidate = socket
-                pendingSocket = candidate
+                if (!registerPendingSocket(candidate)) {
+                    runCatching { candidate.close() }
+                    throw WirelessConnectError.NetworkUnreachable
+                }
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
                 runCatching {
@@ -812,7 +828,7 @@ class StreamClient(
         }
         bytesReceived = 0L
         framesReceived = 0L
-        lastStatsTime = System.currentTimeMillis()
+        lastStatsTime = SystemClock.elapsedRealtime()
 
         // Covered by the same bounded-write contract as steady-state traffic: a
         // host that has accepted the TCP connection but stopped reading would
@@ -906,8 +922,20 @@ class StreamClient(
             isConnected && transportGeneration == generation
         }
 
+    private fun registerPendingSocket(candidate: Socket): Boolean =
+        synchronized(transportLock) {
+            if (connectionAttemptCancelled) {
+                false
+            } else {
+                pendingSocket = candidate
+                true
+            }
+        }
+
     private fun clearPendingSocket(expected: Socket) {
-        if (pendingSocket === expected) pendingSocket = null
+        synchronized(transportLock) {
+            if (pendingSocket === expected) pendingSocket = null
+        }
     }
 
     private fun closePending(expected: Socket) {
@@ -1493,7 +1521,7 @@ class StreamClient(
         bytesReceived += bytes
         framesReceived++
 
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStatsTime
         if (elapsed >= 1000) {
             val mbps = (bytesReceived * 8.0) / (elapsed / 1000.0) / 1_000_000
@@ -1631,11 +1659,13 @@ class StreamClient(
             return
         }
 
+        val staleIntervalNs =
+            if (isWirelessSession) WIRELESS_KEYFRAME_STALE_INTERVAL_NS else KEYFRAME_STALE_INTERVAL_NS
         // A long frame-silent interval is expected when the Mac dirty-rect gate
         // suppresses an unchanged desktop. TCP preserved the encoded reference
         // chain; the first frame after that quiet period must not be mistaken for
         // a lost-keyframe condition and trigger an unnecessary large IDR burst.
-        if (isLongVideoGap(previousFrameReceivedNs, receiveTimestamp)) {
+        if (isLongVideoGap(previousFrameReceivedNs, receiveTimestamp, staleIntervalNs)) {
             lastKeyframeReceivedNs = receiveTimestamp
             return
         }
@@ -1644,7 +1674,7 @@ class StreamClient(
         if (lastKeyframeNs <= 0L) return
 
         val keyframeAgeNs = receiveTimestamp - lastKeyframeNs
-        if (keyframeAgeNs > KEYFRAME_STALE_INTERVAL_NS) {
+        if (keyframeAgeNs > staleIntervalNs) {
             requestKeyframe(reason = "last keyframe ${keyframeAgeNs / 1_000_000L}ms ago")
         }
     }
@@ -1796,9 +1826,11 @@ class StreamClient(
         private const val VIDEO_PROBE_INTERVAL_NS = 3_000_000_000L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val VIDEO_START_TIMEOUT_MS = 20_000L
-        // Five-second wireless GOP on the Mac plus one second of scheduling/
-        // decode slack. Decoder reset/error paths request keyframes directly.
+        // Five-second USB safety GOP plus one second of scheduling/decode slack.
+        // Wireless uses a 30-second fallback GOP on MacHost, so give it 35s
+        // before asking for an unsolicited keyframe refresh.
         private const val KEYFRAME_STALE_INTERVAL_NS = 6_000_000_000L
+        internal const val WIRELESS_KEYFRAME_STALE_INTERVAL_NS = 35_000_000_000L
         private const val COALESCED_INPUT_BURST = 2
         private const val TOUCH_ACTION_MOVE = 1
 
@@ -1899,10 +1931,11 @@ class StreamClient(
         internal fun isLongVideoGap(
             previousFrameNs: Long,
             currentFrameNs: Long,
+            staleIntervalNs: Long = KEYFRAME_STALE_INTERVAL_NS,
         ): Boolean =
             previousFrameNs > 0L &&
                 currentFrameNs >= previousFrameNs &&
-                currentFrameNs - previousFrameNs > KEYFRAME_STALE_INTERVAL_NS
+                currentFrameNs - previousFrameNs > staleIntervalNs
 
         internal fun isSyncFrame(
             data: ByteArray,

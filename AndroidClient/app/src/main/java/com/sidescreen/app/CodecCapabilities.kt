@@ -81,15 +81,29 @@ object CodecCapabilities {
                     null
                 } ?: return@mapNotNull null
             val videoCaps = caps.videoCapabilities ?: return@mapNotNull null
+            // ALL_CODECS includes DRM `.secure` and tunneled decoders that
+            // cannot render clear video onto a standard SurfaceView/TextureView.
+            val requiresSecure =
+                runCatching {
+                    caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
+                }.getOrDefault(false)
+            val requiresTunneled =
+                runCatching {
+                    caps.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback)
+                }.getOrDefault(false)
             val name = info.name
             val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
             val isHardware = if (modern) info.isHardwareAccelerated else !isSoftwareDecoder(name)
+            val brokenHevc = isBrokenHevc(name, mime)
+            if (!isEligibleDecoder(isHardware, brokenHevc, requiresSecure, requiresTunneled)) {
+                return@mapNotNull null
+            }
             DecoderEntry(
                 name = name,
                 mime = mime,
                 videoCaps = videoCaps,
                 isHardware = isHardware,
-                isUsableForOutput = isHardware && !isBrokenHevc(name, mime),
+                isUsableForOutput = isHardware && !brokenHevc,
                 isVendor = modern && info.isVendor,
                 isAlias = modern && info.isAlias,
                 lowLatency =
@@ -114,6 +128,17 @@ object CodecCapabilities {
     ): Boolean =
         mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) &&
             BROKEN_HEVC_HW_PREFIXES.any { name.startsWith(it, ignoreCase = true) }
+
+    internal fun isEligibleDecoder(
+        isHardware: Boolean,
+        isBrokenHevc: Boolean,
+        requiresSecure: Boolean,
+        requiresTunneled: Boolean,
+    ): Boolean {
+        if (requiresSecure || requiresTunneled) return false
+        if (isHardware && isBrokenHevc) return false
+        return true
+    }
 
     /**
      * Resolve every cached answer ahead of time. Call from a background
@@ -228,6 +253,7 @@ object CodecCapabilities {
 
         for (entry in inventory.entries) {
             if (!entry.mime.equals(mime, ignoreCase = true)) continue
+            if (entry.isHardware && !entry.isUsableForOutput) continue
             val caps = entry.videoCaps
             if (!runCatching { caps.isSizeSupported(width, height) }.getOrDefault(false)) continue
 

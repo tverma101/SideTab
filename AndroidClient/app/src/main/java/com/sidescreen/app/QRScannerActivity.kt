@@ -38,6 +38,7 @@ class QRScannerActivity : AppCompatActivity() {
             Thread(runnable, "SideScreenQrAnalyzer").apply { isDaemon = true }
         }
     private val alreadyDelivered = AtomicBoolean(false)
+    private var cameraProvider: ProcessCameraProvider? = null
 
     // Touched only from main-executor callbacks, so it needs no synchronization.
     private var lastRejectedQr: String? = null
@@ -56,6 +57,7 @@ class QRScannerActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return@addListener
             try {
                 val provider = providerFuture.get()
+                cameraProvider = provider
                 val preview =
                     Preview.Builder().build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
@@ -67,8 +69,14 @@ class QRScannerActivity : AppCompatActivity() {
                 // Camera/ML analysis is not UI work. Keep it off the main thread so
                 // pairing cannot compete with lifecycle and rendering callbacks.
                 analyzer.setAnalyzer(analyzerExecutor, this::analyze)
+                val selector =
+                    when {
+                        provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                        provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                        else -> throw IllegalStateException("No camera available")
+                    }
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analyzer)
+                provider.bindToLifecycle(this, selector, preview, analyzer)
             } catch (e: Exception) {
                 Log.e(TAG, "Camera bind failed", e)
                 Toast.makeText(this, "QR scanning unavailable on this device — use USB mode", Toast.LENGTH_LONG).show()
@@ -120,6 +128,8 @@ class QRScannerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { cameraProvider?.unbindAll() }
+        cameraProvider = null
         analyzerExecutor.shutdownNow()
         if (scannerDelegate.isInitialized()) {
             runCatching { scanner.close() }

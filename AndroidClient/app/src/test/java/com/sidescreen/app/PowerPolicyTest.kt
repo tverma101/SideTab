@@ -131,7 +131,51 @@ class PowerPolicyTest {
         assertEquals(WirelessFreshnessPolicy.TARGET_FRAME_RATE.toFloat(), decision.requestedRefreshRateHz, 0f)
         assertTrue(decision.keepScreenOn)
         assertTrue(decision.seamlessOnly)
+        assertTrue(decision.wifiLowLatency)
         assertEquals("wireless", decision.reason)
+    }
+
+    @Test
+    fun wifiLowLatencyLockIsHeldOnlyForForegroundInteractiveWirelessStreams() {
+        val usb =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    wireless = false,
+                ),
+            )
+        val backgroundWireless =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = false,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    wireless = true,
+                ),
+            )
+        val idleWireless =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = false,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    wireless = true,
+                ),
+            )
+        assertFalse(usb.wifiLowLatency)
+        assertFalse(backgroundWireless.wifiLowLatency)
+        assertFalse(idleWireless.wifiLowLatency)
     }
 
     @Test
