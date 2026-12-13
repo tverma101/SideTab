@@ -161,6 +161,15 @@ class ControlChannel(
      * cannot be forgotten by a future message type. Callers must hold
      * [sendLock], so at most one control write is ever in flight.
      */
+    /**
+     * Lazy diag for hot paths (the per-pong RTT line): the supplier only
+     * runs in debug builds, so release builds skip the `String.format`
+     * entirely instead of building a line [DiagLog] then discards.
+     */
+    private fun diagLog(msg: () -> String) {
+        if (BuildConfig.DEBUG) DiagLog.log("CC", msg())
+    }
+
     private fun writeControlLocked(
         transport: ActiveTransport,
         bytes: ByteArray,
@@ -477,8 +486,7 @@ class ControlChannel(
                         // Host clock read at send time: the only sample of the
                         // Mac's uptime clock on a path this app controls.
                         val offsetNs = clockOffsetEstimator.offer(clientTs, hostSendTs, arrival)
-                        DiagLog.log(
-                            "CC",
+                        diagLog {
                             String.format(
                                 Locale.US,
                                 "PONG rtt=%.2fms appDelay=%.3fms transit=%.2fms mode=tcp hostSkewMs=%s",
@@ -486,8 +494,8 @@ class ControlChannel(
                                 appDelay,
                                 rtt - appDelay,
                                 if (offsetNs == null) "n/a" else "%.0f".format(offsetNs / 1e6),
-                            ),
-                        )
+                            )
+                        }
                         onLatencyMeasured?.invoke(rtt)
                     }
 

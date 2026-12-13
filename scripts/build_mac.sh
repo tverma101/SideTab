@@ -5,6 +5,29 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Flags: default (no flags) builds the universal arm64+x86_64 binary, DMG
+# and dist/current symlink. --native is the fast local-dev path: it builds
+# only the host architecture into SideScreen.app and skips lipo + DMG.
+NATIVE_BUILD=false
+for arg in "$@"; do
+  case "$arg" in
+    --native)
+      NATIVE_BUILD=true
+      ;;
+    --help|-h)
+      echo "Usage: $0 [--native]"
+      echo "  (default)  universal arm64+x86_64 build + DMG + dist/current"
+      echo "  --native   single host-arch build into SideScreen.app (no lipo, no DMG)"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      echo "Usage: $0 [--native]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 # Read version
 VERSION=$(cat "$ROOT_DIR/VERSION" | tr -d '[:space:]')
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -45,22 +68,42 @@ ARM64_SCRATCH=".build/SideScreen-arm64"
 X86_64_SCRATCH=".build/SideScreen-x86_64"
 mkdir -p .build
 
-# Build fresh (Universal Binary: arm64 + x86_64)
-echo "Building macOS Host (arm64)..."
-swift build -c release --arch arm64 --scratch-path "$ARM64_SCRATCH"
+if [ "$NATIVE_BUILD" = true ]; then
+  # Fast path: single host architecture, no second-arch build and no lipo.
+  HOST_ARCH="$(uname -m)"
+  case "$HOST_ARCH" in
+    arm64)  NATIVE_SCRATCH="$ARM64_SCRATCH" ;;
+    x86_64) NATIVE_SCRATCH="$X86_64_SCRATCH" ;;
+    *)
+      echo "Error: --native requires an arm64 or x86_64 host, got '$HOST_ARCH'" >&2
+      exit 1
+      ;;
+  esac
+  echo "Building macOS Host (native: $HOST_ARCH)..."
+  swift build -c release --arch "$HOST_ARCH" --scratch-path "$NATIVE_SCRATCH"
+  NATIVE_BIN_DIR=$(swift build -c release --arch "$HOST_ARCH" --scratch-path "$NATIVE_SCRATCH" --show-bin-path)
+  mkdir -p ".build/release-native"
+  cp "$NATIVE_BIN_DIR/SideScreen" .build/release-native/SideScreen
+  PACKAGED_BIN=.build/release-native/SideScreen
+else
+  # Build fresh (Universal Binary: arm64 + x86_64)
+  echo "Building macOS Host (arm64)..."
+  swift build -c release --arch arm64 --scratch-path "$ARM64_SCRATCH"
 
-echo "Building macOS Host (x86_64)..."
-swift build -c release --arch x86_64 --scratch-path "$X86_64_SCRATCH"
+  echo "Building macOS Host (x86_64)..."
+  swift build -c release --arch x86_64 --scratch-path "$X86_64_SCRATCH"
 
-ARM64_BIN_DIR=$(swift build -c release --arch arm64 --scratch-path "$ARM64_SCRATCH" --show-bin-path)
-X86_64_BIN_DIR=$(swift build -c release --arch x86_64 --scratch-path "$X86_64_SCRATCH" --show-bin-path)
+  ARM64_BIN_DIR=$(swift build -c release --arch arm64 --scratch-path "$ARM64_SCRATCH" --show-bin-path)
+  X86_64_BIN_DIR=$(swift build -c release --arch x86_64 --scratch-path "$X86_64_SCRATCH" --show-bin-path)
 
-echo "Creating Universal Binary..."
-mkdir -p ".build/release-universal"
-lipo -create \
-  "$ARM64_BIN_DIR/SideScreen" \
-  "$X86_64_BIN_DIR/SideScreen" \
-  -output .build/release-universal/SideScreen
+  echo "Creating Universal Binary..."
+  mkdir -p ".build/release-universal"
+  lipo -create \
+    "$ARM64_BIN_DIR/SideScreen" \
+    "$X86_64_BIN_DIR/SideScreen" \
+    -output .build/release-universal/SideScreen
+  PACKAGED_BIN=.build/release-universal/SideScreen
+fi
 
 # Create .app bundle
 APP_NAME="SideScreen"
@@ -71,8 +114,8 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
-# Copy universal binary
-cp .build/release-universal/SideScreen "$APP_DIR/Contents/MacOS/"
+# Copy packaged binary (universal by default, native-arch with --native)
+cp "$PACKAGED_BIN" "$APP_DIR/Contents/MacOS/"
 
 # No LaunchAgent plist needed for SMAppService.mainApp
 
@@ -97,6 +140,12 @@ echo "Build successful!"
 echo ""
 echo "App: $ROOT_DIR/$APP_NAME.app"
 echo "To run: open $APP_NAME.app"
+
+if [ "$NATIVE_BUILD" = true ]; then
+  echo ""
+  echo "Native build: skipped DMG and dist/current (local dev only)."
+  exit 0
+fi
 
 # Create DMG with Applications symlink
 echo ""

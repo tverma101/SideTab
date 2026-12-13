@@ -15,6 +15,16 @@ import java.util.concurrent.atomic.AtomicLong
 
 private fun diagLog(msg: String) = DiagLog.log("VD", msg)
 
+/**
+ * Lazy overload for hot paths: the message supplier only runs in debug
+ * builds, so per-frame interpolation and `String.format` costs disappear
+ * entirely from release builds instead of being built and then discarded
+ * by [DiagLog]'s own debug gate.
+ */
+private fun diagLog(msg: () -> String) {
+    if (BuildConfig.DEBUG) DiagLog.log("VD", msg())
+}
+
 // Keep these optional codec hints as string keys so the app remains compatible
 // with minSdk 26 without linking to newer MediaFormat fields.
 private const val CODEC_KEY_LOW_LATENCY = "low-latency"
@@ -392,17 +402,24 @@ class VideoDecoder(
             codec.setCallback(callback, decoderHandler)
 
         val maxInputSize = maxInputSizeBytes(currentWidth, currentHeight)
-        val targetSurface: Surface? = if (bufferOutput) null else surface
+        // Surface output whenever CfL buffer mode is off: frames go straight
+        // from the hardware decoder to the display surface with zero CPU YUV
+        // copies on the default path. Buffer mode (CfL only) configures with
+        // no surface so decoded Images stay plane-accessible.
+        val targetSurface: Surface? = if (usesSurfaceOutput(bufferOutput)) surface else null
 
         var configured = false
 
-        // Attempt 1: Full low-latency config
+        // Attempt 1: Full low-latency config. KEY_FRAME_RATE sits beside
+        // KEY_OPERATING_RATE so vendor hardware decoders that clock DVFS off
+        // the frame-rate hint stay responsive at the session rate without
+        // over-clocking; a codec that rejects either hint lands in the
+        // fallback ladder below.
         try {
             val format = videoFormat(maxInputSize)
-            format.setInteger(CODEC_KEY_LOW_LATENCY, 1)
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, decoderTargetRate.toInt())
-            format.setInteger(CODEC_KEY_MAX_B_FRAMES, 0)
+            lowLatencyFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
+                format.setInteger(key, value)
+            }
             codec.configure(format, targetSurface, null, 0)
             configured = true
             diagLog(
@@ -415,14 +432,15 @@ class VideoDecoder(
             codec.setCallback(callback, decoderHandler)
         }
 
-        // Attempt 2: some decoders reject KEY_LOW_LATENCY but still accept an
-        // operating-rate hint. Keep the rate provisioning before dropping it.
+        // Attempt 2: some decoders reject KEY_LOW_LATENCY (and possibly the
+        // frame-rate DVFS hint) but still accept an operating-rate hint.
+        // Keep the rate provisioning before dropping it.
         if (!configured) {
             try {
                 val rateFormat = videoFormat(maxInputSize)
-                rateFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                rateFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, decoderTargetRate.toInt())
-                rateFormat.setInteger(CODEC_KEY_MAX_B_FRAMES, 0)
+                operatingRateFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
+                    rateFormat.setInteger(key, value)
+                }
                 codec.configure(rateFormat, targetSurface, null, 0)
                 configured = true
                 diagLog("Configured without low-latency key @ ${decoderTargetRate.toInt()}fps")
@@ -433,12 +451,13 @@ class VideoDecoder(
             }
         }
 
-        // Attempt 3: Without KEY_LOW_LATENCY or an operating rate
+        // Attempt 3: Without KEY_LOW_LATENCY or any rate hint
         if (!configured) {
             try {
                 val basicFormat = videoFormat(maxInputSize)
-                basicFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                basicFormat.setInteger(CODEC_KEY_MAX_B_FRAMES, 0)
+                basicFormatKeys().forEach { (key, value) ->
+                    basicFormat.setInteger(key, value)
+                }
                 codec.configure(basicFormat, targetSurface, null, 0)
                 configured = true
                 diagLog("Configured with basic format")
@@ -555,20 +574,20 @@ class VideoDecoder(
 
         inputFrameCount++
         if (inputFrameCount == 1L) {
-            val header =
-                frameData
-                    .take(minOf(16, frameSize))
-                    .joinToString(" ") { String.format("%02x", it) }
-            diagLog(
+            diagLog {
+                val header =
+                    frameData
+                        .take(minOf(16, frameSize))
+                        .joinToString(" ") { String.format("%02x", it) }
                 "First frame: size=$frameSize, header=[$header], " +
-                    "keyframe=$isKeyframe, surface=$surface, valid=${surface.isValid}",
-            )
+                    "keyframe=$isKeyframe, surface=$surface, valid=${surface.isValid}"
+            }
         }
         if (inputFrameCount % 60L == 0L) {
-            diagLog(
+            diagLog {
                 "Decode stats: input=$inputFrameCount, output=$outputFrameCount, " +
-                    "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}",
-            )
+                    "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}"
+            }
         }
         val generation = decoderGeneration
         val codec =
@@ -612,10 +631,10 @@ class VideoDecoder(
             inputBufferWaitTimeouts++
             needsKeyframe = true
             if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
-                diagLog(
+                diagLog {
                     "Dropping frame (no input buffer after ${inputWaitMs}ms, " +
-                        "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)",
-                )
+                        "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)"
+                }
             }
             requestKeyframe("no input buffer", force = true)
             // A missing input buffer is the only signal a codec that has
@@ -691,14 +710,16 @@ class VideoDecoder(
                     return@synchronized
                 }
                 val capacity = inputBuffer.capacity()
-                feedPressure.onFeedAttempt(watchdogNowMs())
+                // One monotonic read serves both watchdog stamps for this frame.
+                val fedAtMs = watchdogNowMs()
+                feedPressure.onFeedAttempt(fedAtMs)
                 if (DecoderRecoveryPolicy.inputFrameAction(frameSize, capacity) ==
                     DecoderRecoveryPolicy.InputFrameAction.REJECT
                 ) {
-                    diagLog(
+                    diagLog {
                         "Frame exceeds the codec input buffer: frame=$frameSize " +
-                            "capacity=$capacity ${currentWidth}x$currentHeight",
-                    )
+                            "capacity=$capacity ${currentWidth}x$currentHeight"
+                    }
                     returnInputSlot(codec, index, frameTimestamp)
                     oversizeCapacity = capacity
                     return@synchronized
@@ -717,7 +738,7 @@ class VideoDecoder(
                 if (isKeyframe) {
                     needsKeyframe = false
                 }
-                feedPressure.onFrameFed(watchdogNowMs())
+                feedPressure.onFrameFed(fedAtMs)
             } catch (e: Exception) {
                 failedException = e
             }
@@ -845,10 +866,10 @@ class VideoDecoder(
                 alreadyReported = false,
             )
         ) {
-            diagLog(
+            diagLog {
                 "No output: fed=$fed attempts=$attempts timeouts=$timeouts " +
-                    "idle=${msSinceOutput}ms",
-            )
+                    "idle=${msSinceOutput}ms"
+            }
             if (feedPressure.lastOutputAtMs.get() == lastOutput) {
                 signalFailure(DecoderRecoveryPolicy.noOutputReason(fed, msSinceOutput))
             }
@@ -863,7 +884,7 @@ class VideoDecoder(
     ) {
         droppedFrames++
         if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
-            diagLog("Dropping frame ($reason, keyframe=$isKeyframe, dropped=$droppedFrames)")
+            diagLog { "Dropping frame ($reason, keyframe=$isKeyframe, dropped=$droppedFrames)" }
         }
         if (waitForKeyframe) {
             needsKeyframe = true
@@ -915,7 +936,7 @@ class VideoDecoder(
             // preventing Wi-Fi jitter from becoming visible input lag.
             val nowNs = System.nanoTime()
             val latencyNs = nowNs - info.presentationTimeUs * 1000L
-            val hasValidLatency = latencyNs in 0..MAX_REASONABLE_LATENCY_NS
+            val hasValidLatency = latencyNs >= 0L && latencyNs <= MAX_REASONABLE_LATENCY_NS
             val newerFrameQueued = latestQueuedPtsUs.get() > info.presentationTimeUs
             val shouldRender =
                 WirelessFreshnessPolicy.shouldRenderOutput(
@@ -931,10 +952,10 @@ class VideoDecoder(
                 droppedFrames++
                 staleOutputDrops++
                 if (staleOutputDrops <= 3L || staleOutputDrops % 60L == 0L) {
-                    diagLog(
+                    diagLog {
                         "Dropping stale output frame: latency=${"%.1f".format(latencyNs / 1_000_000.0)}ms, " +
-                            "wireless=$wireless, staleDrops=$staleOutputDrops",
-                    )
+                            "wireless=$wireless, staleDrops=$staleOutputDrops"
+                    }
                 }
                 codec.releaseOutputBuffer(index, false)
                 feedPressure.onOutputDecoded(watchdogNowMs())
@@ -986,23 +1007,25 @@ class VideoDecoder(
             }
 
             if (outputFrameCount % 60L == 0L) {
-                val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
-                val maxMs = latencyMaxNs / 1_000_000.0
-                val inputWaitAvgMs =
-                    if (inputBufferWaitCount > 0) {
-                        inputBufferWaitSumNs / inputBufferWaitCount / 1_000_000.0
-                    } else {
-                        0.0
-                    }
-                val inputWaitMaxMs = inputBufferWaitMaxNs / 1_000_000.0
-                val inBufs = availableInputBuffers.size
-                diagLog(
+                // Formatting lives inside the lazy supplier: release builds
+                // skip the averages and String.format calls entirely, while
+                // the accumulator resets below run unconditionally.
+                diagLog {
+                    val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
+                    val maxMs = latencyMaxNs / 1_000_000.0
+                    val inputWaitAvgMs =
+                        if (inputBufferWaitCount > 0) {
+                            inputBufferWaitSumNs / inputBufferWaitCount / 1_000_000.0
+                        } else {
+                            0.0
+                        }
+                    val inputWaitMaxMs = inputBufferWaitMaxNs / 1_000_000.0
                     "Output #$outputFrameCount: decoder latency avg=${"%.1f".format(avgMs)}ms " +
                         "max=${"%.1f".format(maxMs)}ms over $latencySamples samples, " +
-                        "input bufs avail=$inBufs, dropped=$droppedFrames, " +
+                        "input bufs avail=${availableInputBuffers.size}, dropped=$droppedFrames, " +
                         "inputWait avg=${"%.2f".format(inputWaitAvgMs)}ms " +
-                        "max=${"%.2f".format(inputWaitMaxMs)}ms timeouts=$inputBufferWaitTimeouts",
-                )
+                        "max=${"%.2f".format(inputWaitMaxMs)}ms timeouts=$inputBufferWaitTimeouts"
+                }
                 latencySumNs = 0
                 latencySamples = 0
                 latencyMaxNs = 0
@@ -1116,5 +1139,38 @@ class VideoDecoder(
          */
         internal fun resolveColorRange(raw: Int?): Int =
             if (raw == MediaFormat.COLOR_RANGE_FULL) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED
+
+        /**
+         * Attempt-1 configure keys: full low-latency set plus both rate
+         * hints. `KEY_FRAME_RATE` is the DVFS hint some vendor decoders
+         * clock against; it is present ONLY here so the fallback ladder
+         * stays clean when a codec rejects it.
+         */
+        internal fun lowLatencyFormatKeys(targetRate: Int): Map<String, Int> =
+            linkedMapOf(
+                CODEC_KEY_LOW_LATENCY to 1,
+                MediaFormat.KEY_PRIORITY to 0,
+                MediaFormat.KEY_FRAME_RATE to targetRate,
+                MediaFormat.KEY_OPERATING_RATE to targetRate,
+                CODEC_KEY_MAX_B_FRAMES to 0,
+            )
+
+        /** Attempt-2 keys: operating-rate provisioning, no low-latency or frame-rate hint. */
+        internal fun operatingRateFormatKeys(targetRate: Int): Map<String, Int> =
+            linkedMapOf(
+                MediaFormat.KEY_PRIORITY to 0,
+                MediaFormat.KEY_OPERATING_RATE to targetRate,
+                CODEC_KEY_MAX_B_FRAMES to 0,
+            )
+
+        /** Attempt-3 keys: no rate hints at all. */
+        internal fun basicFormatKeys(): Map<String, Int> =
+            linkedMapOf(
+                MediaFormat.KEY_PRIORITY to 0,
+                CODEC_KEY_MAX_B_FRAMES to 0,
+            )
+
+        /** Surface output is the default whenever CfL buffer mode is off. */
+        internal fun usesSurfaceOutput(bufferOutput: Boolean): Boolean = !bufferOutput
     }
 }
