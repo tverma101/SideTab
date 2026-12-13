@@ -160,6 +160,7 @@ class StreamClient(
     private var hostCaptureAgeSamples = 0L
 
     private val keyframeRequestLock = Any()
+    @Volatile
     private var lastKeyframeRequestNs = 0L
     private var lastKeyframeReceivedNs = 0L
 
@@ -194,7 +195,9 @@ class StreamClient(
      * a pong queued behind video data, a clean-frame gap on an idle desktop, or
      * a decoder stall all produce one. Retirement needs corroboration.
      */
+    @Volatile
     private var unansweredVideoProbes = 0
+    @Volatile
     private var firstUnansweredProbeNs = 0L
 
     /** Activity backgrounding pauses timeout enforcement without retiring TCP. */
@@ -1477,18 +1480,31 @@ class StreamClient(
      * [videoProbeLock] twice per frame.
      */
     private fun clearProbeStateIfNeeded() {
+        val observedProbe = videoProbeOutstanding
+        val observedUnanswered = unansweredVideoProbes
+        val observedFirstUnansweredNs = firstUnansweredProbeNs
         if (
             !shouldClearProbeState(
-                hasOutstandingProbe = videoProbeOutstanding != null,
-                unansweredProbes = unansweredVideoProbes,
-                firstUnansweredProbeNs = firstUnansweredProbeNs,
+                hasOutstandingProbe = observedProbe != null,
+                unansweredProbes = observedUnanswered,
+                firstUnansweredProbeNs = observedFirstUnansweredNs,
             )
         ) {
             return
         }
         synchronized(videoProbeLock) {
-            videoProbeOutstanding = null
-            resetUnansweredProbesLocked()
+            // Re-check against the unlocked observation so a newly armed probe
+            // or newly recorded miss that raced ahead of this lock acquisition
+            // is not silently discarded.
+            if (observedProbe != null && videoProbeOutstanding === observedProbe) {
+                videoProbeOutstanding = null
+            }
+            if (
+                unansweredVideoProbes == observedUnanswered &&
+                firstUnansweredProbeNs == observedFirstUnansweredNs
+            ) {
+                resetUnansweredProbesLocked()
+            }
         }
     }
 

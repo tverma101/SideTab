@@ -401,78 +401,98 @@ class VideoDecoder(
             }
             codec.setCallback(callback, decoderHandler)
 
-        val maxInputSize = maxInputSizeBytes(currentWidth, currentHeight)
-        // Surface output whenever CfL buffer mode is off: frames go straight
-        // from the hardware decoder to the display surface with zero CPU YUV
-        // copies on the default path. Buffer mode (CfL only) configures with
-        // no surface so decoded Images stay plane-accessible.
-        val targetSurface: Surface? = if (usesSurfaceOutput(bufferOutput)) surface else null
+            val maxInputSize = maxInputSizeBytes(currentWidth, currentHeight)
+            // Surface output whenever CfL buffer mode is off: frames go straight
+            // from the hardware decoder to the display surface with zero CPU YUV
+            // copies on the default path. Buffer mode (CfL only) configures with
+            // no surface so decoded Images stay plane-accessible.
+            val targetSurface: Surface? = if (usesSurfaceOutput(bufferOutput)) surface else null
 
-        var configured = false
+            var configured = false
 
-        // Attempt 1: Full low-latency config. KEY_FRAME_RATE sits beside
-        // KEY_OPERATING_RATE so vendor hardware decoders that clock DVFS off
-        // the frame-rate hint stay responsive at the session rate without
-        // over-clocking; a codec that rejects either hint lands in the
-        // fallback ladder below.
-        try {
-            val format = videoFormat(maxInputSize)
-            lowLatencyFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
-                format.setInteger(key, value)
-            }
-            codec.configure(format, targetSurface, null, 0)
-            configured = true
-            diagLog(
-                "Configured with full low-latency @ ${decoderTargetRate.toInt()}fps" +
-                    if (bufferOutput) " (buffer output)" else "",
-            )
-        } catch (e: Exception) {
-            diagLog("Full low-latency config failed: ${e.message}")
-            codec.reset()
-            codec.setCallback(callback, decoderHandler)
-        }
-
-        // Attempt 2: some decoders reject KEY_LOW_LATENCY (and possibly the
-        // frame-rate DVFS hint) but still accept an operating-rate hint.
-        // Keep the rate provisioning before dropping it.
-        if (!configured) {
+            // Attempt 1: Full low-latency config with KEY_FRAME_RATE beside
+            // KEY_OPERATING_RATE so vendor hardware decoders that clock DVFS off
+            // the frame-rate hint stay responsive at the session rate without
+            // over-clocking.
             try {
-                val rateFormat = videoFormat(maxInputSize)
-                operatingRateFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
-                    rateFormat.setInteger(key, value)
+                val format = videoFormat(maxInputSize)
+                lowLatencyFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
+                    format.setInteger(key, value)
                 }
-                codec.configure(rateFormat, targetSurface, null, 0)
+                codec.configure(format, targetSurface, null, 0)
                 configured = true
-                diagLog("Configured without low-latency key @ ${decoderTargetRate.toInt()}fps")
+                diagLog(
+                    "Configured with full low-latency @ ${decoderTargetRate.toInt()}fps" +
+                        if (bufferOutput) " (buffer output)" else "",
+                )
             } catch (e: Exception) {
-                diagLog("Operating-rate config failed: ${e.message}")
+                diagLog("Full low-latency config failed: ${e.message}")
                 codec.reset()
                 codec.setCallback(callback, decoderHandler)
             }
-        }
 
-        // Attempt 3: Without KEY_LOW_LATENCY or any rate hint
-        if (!configured) {
-            try {
-                val basicFormat = videoFormat(maxInputSize)
-                basicFormatKeys().forEach { (key, value) ->
-                    basicFormat.setInteger(key, value)
+            // Attempt 1b: Strict vendor decoders may reject KEY_FRAME_RATE as an
+            // encoder hint while still supporting low-latency + operating-rate.
+            // Retry low-latency without KEY_FRAME_RATE before dropping low-latency.
+            if (!configured) {
+                try {
+                    val format = videoFormat(maxInputSize)
+                    lowLatencyWithoutFrameRateFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
+                        format.setInteger(key, value)
+                    }
+                    codec.configure(format, targetSurface, null, 0)
+                    configured = true
+                    diagLog(
+                        "Configured with low-latency (no frame-rate hint) @ ${decoderTargetRate.toInt()}fps" +
+                            if (bufferOutput) " (buffer output)" else "",
+                    )
+                } catch (e: Exception) {
+                    diagLog("Low-latency config without frame-rate failed: ${e.message}")
+                    codec.reset()
+                    codec.setCallback(callback, decoderHandler)
                 }
-                codec.configure(basicFormat, targetSurface, null, 0)
-                configured = true
-                diagLog("Configured with basic format")
-            } catch (e: Exception) {
-                diagLog("Basic config failed: ${e.message}")
-                codec.reset()
-                codec.setCallback(callback, decoderHandler)
             }
-        }
 
-        // Attempt 4: Minimal config (resolution + input size)
-        if (!configured) {
-            try {
-                codec.configure(videoFormat(maxInputSize), targetSurface, null, 0)
-                diagLog("Configured with minimal format")
+            // Attempt 2: some decoders reject KEY_LOW_LATENCY but still accept
+            // an operating-rate hint. Keep the rate provisioning before dropping it.
+            if (!configured) {
+                try {
+                    val rateFormat = videoFormat(maxInputSize)
+                    operatingRateFormatKeys(decoderTargetRate.toInt()).forEach { (key, value) ->
+                        rateFormat.setInteger(key, value)
+                    }
+                    codec.configure(rateFormat, targetSurface, null, 0)
+                    configured = true
+                    diagLog("Configured without low-latency key @ ${decoderTargetRate.toInt()}fps")
+                } catch (e: Exception) {
+                    diagLog("Operating-rate config failed: ${e.message}")
+                    codec.reset()
+                    codec.setCallback(callback, decoderHandler)
+                }
+            }
+
+            // Attempt 3: Without KEY_LOW_LATENCY or any rate hint
+            if (!configured) {
+                try {
+                    val basicFormat = videoFormat(maxInputSize)
+                    basicFormatKeys().forEach { (key, value) ->
+                        basicFormat.setInteger(key, value)
+                    }
+                    codec.configure(basicFormat, targetSurface, null, 0)
+                    configured = true
+                    diagLog("Configured with basic format")
+                } catch (e: Exception) {
+                    diagLog("Basic config failed: ${e.message}")
+                    codec.reset()
+                    codec.setCallback(callback, decoderHandler)
+                }
+            }
+
+            // Attempt 4: Minimal config (resolution + input size)
+            if (!configured) {
+                try {
+                    codec.configure(videoFormat(maxInputSize), targetSurface, null, 0)
+                    diagLog("Configured with minimal format")
             } catch (e: Exception) {
                 diagLog("All configure attempts failed: ${e.message}")
                 Log.e(TAG, "All configure attempts failed", e)
@@ -1151,6 +1171,18 @@ class VideoDecoder(
                 CODEC_KEY_LOW_LATENCY to 1,
                 MediaFormat.KEY_PRIORITY to 0,
                 MediaFormat.KEY_FRAME_RATE to targetRate,
+                MediaFormat.KEY_OPERATING_RATE to targetRate,
+                CODEC_KEY_MAX_B_FRAMES to 0,
+            )
+
+        /**
+         * Attempt-1b keys: full low-latency set without `KEY_FRAME_RATE` so a
+         * vendor decoder that rejects `KEY_FRAME_RATE` does not lose low-latency.
+         */
+        internal fun lowLatencyWithoutFrameRateFormatKeys(targetRate: Int): Map<String, Int> =
+            linkedMapOf(
+                CODEC_KEY_LOW_LATENCY to 1,
+                MediaFormat.KEY_PRIORITY to 0,
                 MediaFormat.KEY_OPERATING_RATE to targetRate,
                 CODEC_KEY_MAX_B_FRAMES to 0,
             )

@@ -70,7 +70,13 @@ mkdir -p .build
 
 if [ "$NATIVE_BUILD" = true ]; then
   # Fast path: single host architecture, no second-arch build and no lipo.
-  HOST_ARCH="$(uname -m)"
+  # Check hw.optional.arm64 so a Rosetta-translated shell on Apple Silicon
+  # still produces an arm64 native binary.
+  if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+    HOST_ARCH="arm64"
+  else
+    HOST_ARCH="$(uname -m)"
+  fi
   case "$HOST_ARCH" in
     arm64)  NATIVE_SCRATCH="$ARM64_SCRATCH" ;;
     x86_64) NATIVE_SCRATCH="$X86_64_SCRATCH" ;;

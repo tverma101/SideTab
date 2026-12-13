@@ -157,11 +157,6 @@ class ControlChannel(
         }
 
     /**
-     * Single write path for every control byte, so the bounded-write contract
-     * cannot be forgotten by a future message type. Callers must hold
-     * [sendLock], so at most one control write is ever in flight.
-     */
-    /**
      * Lazy diag for hot paths (the per-pong RTT line): the supplier only
      * runs in debug builds, so release builds skip the `String.format`
      * entirely instead of building a line [DiagLog] then discards.
@@ -170,6 +165,11 @@ class ControlChannel(
         if (BuildConfig.DEBUG) DiagLog.log("CC", msg())
     }
 
+    /**
+     * Single write path for every control byte, so the bounded-write contract
+     * cannot be forgotten by a future message type. Callers must hold
+     * [sendLock], so at most one control write is ever in flight.
+     */
     private fun writeControlLocked(
         transport: ActiveTransport,
         bytes: ByteArray,

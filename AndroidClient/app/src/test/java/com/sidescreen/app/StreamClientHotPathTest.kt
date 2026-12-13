@@ -41,5 +41,12 @@ class StreamClientHotPathTest {
                 firstUnansweredProbeNs = 123L,
             ),
         )
+        assertTrue(
+            StreamClient.shouldClearProbeState(
+                hasOutstandingProbe = false,
+                unansweredProbes = 0,
+                firstUnansweredProbeNs = -500L,
+            ),
+        )
     }
 }

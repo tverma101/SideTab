@@ -3,7 +3,6 @@ package com.sidescreen.app
 import android.media.MediaFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -46,28 +45,50 @@ class VideoDecoderFormatTest {
     fun attemptOneCarriesFrameRateAndOperatingRateHintsAtTheSessionRate() {
         // Attempt 1 is the DVFS hint: KEY_FRAME_RATE beside KEY_OPERATING_RATE
         // at the session target rate, plus the low-latency key.
-        val keys = VideoDecoder.lowLatencyFormatKeys(120)
-        assertEquals(120, keys[MediaFormat.KEY_FRAME_RATE])
-        assertEquals(120, keys[MediaFormat.KEY_OPERATING_RATE])
-        assertEquals(1, keys["low-latency"])
-        assertEquals(0, keys[MediaFormat.KEY_PRIORITY])
-        assertEquals(0, keys["max-bframes"])
+        assertEquals(
+            mapOf(
+                "low-latency" to 1,
+                MediaFormat.KEY_PRIORITY to 0,
+                MediaFormat.KEY_FRAME_RATE to 120,
+                MediaFormat.KEY_OPERATING_RATE to 120,
+                "max-bframes" to 0,
+            ),
+            VideoDecoder.lowLatencyFormatKeys(120),
+        )
+    }
+
+    @Test
+    fun attemptOneBPreservesLowLatencyWhenFrameRateHintIsRejected() {
+        assertEquals(
+            mapOf(
+                "low-latency" to 1,
+                MediaFormat.KEY_PRIORITY to 0,
+                MediaFormat.KEY_OPERATING_RATE to 120,
+                "max-bframes" to 0,
+            ),
+            VideoDecoder.lowLatencyWithoutFrameRateFormatKeys(120),
+        )
     }
 
     @Test
     fun fallbackAttemptsDropTheFrameRateHint() {
-        // A codec that rejects attempt 1 lands here; the frame-rate DVFS
-        // hint (and low-latency) must be gone so the retry can succeed,
-        // while attempt 2 keeps operating-rate provisioning.
-        val attempt2 = VideoDecoder.operatingRateFormatKeys(120)
-        assertNull(attempt2[MediaFormat.KEY_FRAME_RATE])
-        assertNull(attempt2["low-latency"])
-        assertEquals(120, attempt2[MediaFormat.KEY_OPERATING_RATE])
-
-        val attempt3 = VideoDecoder.basicFormatKeys()
-        assertNull(attempt3[MediaFormat.KEY_FRAME_RATE])
-        assertNull(attempt3[MediaFormat.KEY_OPERATING_RATE])
-        assertNull(attempt3["low-latency"])
+        // A codec that rejects low-latency lands here; attempt 2 keeps
+        // operating-rate provisioning and attempt 3 drops rate hints.
+        assertEquals(
+            mapOf(
+                MediaFormat.KEY_PRIORITY to 0,
+                MediaFormat.KEY_OPERATING_RATE to 120,
+                "max-bframes" to 0,
+            ),
+            VideoDecoder.operatingRateFormatKeys(120),
+        )
+        assertEquals(
+            mapOf(
+                MediaFormat.KEY_PRIORITY to 0,
+                "max-bframes" to 0,
+            ),
+            VideoDecoder.basicFormatKeys(),
+        )
     }
 
     @Test

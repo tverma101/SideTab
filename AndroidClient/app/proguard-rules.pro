@@ -17,12 +17,8 @@
 # MainActivity (launcher) and QRScannerActivity are declared in
 # AndroidManifest.xml and created reflectively by Android; their no-arg
 # constructors must survive shrinking/obfuscation.
--keep class com.sidescreen.app.MainActivity {
-    <init>(...);
-}
--keep class com.sidescreen.app.QRScannerActivity {
-    <init>(...);
-}
+-keep class com.sidescreen.app.MainActivity { *; }
+-keep class com.sidescreen.app.QRScannerActivity { *; }
 
 # --- Parcelable -------------------------------------------------------------
 # No app class implements Parcelable today; keep the standard Creator
