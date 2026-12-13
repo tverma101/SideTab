@@ -418,11 +418,103 @@ class ScreenCapture {
         }
 
         /// Forced-keyframe path: a keyframe request must restore full-rate
-        /// sampling immediately. Returns true when a restore is now owed.
-        mutating func forceRestore() -> Bool {
+        /// sampling immediately and reset the idle clock so the next clean
+        /// frame does not immediately step back down.
+        mutating func forceRestore(nowNs: UInt64) -> Bool {
+            initialized = true
+            lastChangedNs = nowNs
             guard isSteppedDown else { return false }
             isSteppedDown = false
             return true
+        }
+    }
+
+    /// Pure, unit-testable state machine coordinating `SCStream.updateConfiguration`
+    /// step-down and restore. Enforces generation ownership, single-flight
+    /// execution, failure backoff (preventing tight retry storms), and base-rate
+    /// comparison (never "step down" to a faster interval than the base rate).
+    struct StaticScreenSamplingCoordinator: Equatable {
+        static let initialFailureBackoffNs: UInt64 = 2_000_000_000
+        static let maxFailureBackoffNs: UInt64 = 30_000_000_000
+
+        private(set) var generation: UInt64 = 0
+        private(set) var policy = StaticScreenSamplingPolicy()
+        private(set) var appliedSteppedDown = false
+        private(set) var inFlight = false
+        private(set) var consecutiveFailures = 0
+        private(set) var retryAfterNs: UInt64 = 0
+
+        mutating func reset(generation: UInt64) {
+            self.generation = generation
+            self.policy = StaticScreenSamplingPolicy()
+            self.appliedSteppedDown = false
+            self.inFlight = false
+            self.consecutiveFailures = 0
+            self.retryAfterNs = 0
+        }
+
+        mutating func observe(frameHasChanges: Bool?, keyframeOwed: Bool, nowNs: UInt64) -> Bool {
+            _ = policy.observe(frameHasChanges: frameHasChanges, keyframeOwed: keyframeOwed, nowNs: nowNs)
+            return needsSync(nowNs: nowNs)
+        }
+
+        mutating func forceRestore(nowNs: UInt64) -> Bool {
+            _ = policy.forceRestore(nowNs: nowNs)
+            // Always allow an immediate restore attempt even if an earlier
+            // step-down failed with backoff.
+            if !policy.isSteppedDown && appliedSteppedDown {
+                retryAfterNs = 0
+                return !inFlight
+            }
+            return false
+        }
+
+        func needsSync(nowNs: UInt64) -> Bool {
+            guard !inFlight, policy.isSteppedDown != appliedSteppedDown else { return false }
+            return nowNs >= retryAfterNs
+        }
+
+        /// Claim a single-flight update for `generation` if desired != applied
+        /// and the target interval is actually slower when stepping down.
+        mutating func beginSync(
+            generation: UInt64,
+            baseMinimumFrameInterval: CMTime,
+            nowNs: UInt64
+        ) -> Bool? {
+            guard generation == self.generation, needsSync(nowNs: nowNs) else { return nil }
+            let desired = policy.isSteppedDown
+            if desired && CMTimeCompare(StaticScreenSamplingPolicy.idleMinimumFrameInterval, baseMinimumFrameInterval) <= 0 {
+                return nil
+            }
+            inFlight = true
+            return desired
+        }
+
+        /// Record completion of an update for `generation`. Stale-generation
+        /// completions are completely ignored so they cannot clear or clobber
+        /// the current generation's `inFlight` or `appliedSteppedDown`.
+        /// Returns true if a follow-up sync should run immediately (only on
+        /// success when desired flipped while this update was in flight).
+        mutating func finishSync(
+            generation: UInt64,
+            appliedSteppedDown applied: Bool,
+            succeeded: Bool,
+            nowNs: UInt64
+        ) -> Bool {
+            guard generation == self.generation else { return false }
+            inFlight = false
+            if succeeded {
+                appliedSteppedDown = applied
+                consecutiveFailures = 0
+                retryAfterNs = 0
+                return policy.isSteppedDown != appliedSteppedDown
+            } else {
+                consecutiveFailures += 1
+                let shift = min(consecutiveFailures - 1, 4)
+                let backoff = min(Self.initialFailureBackoffNs << shift, Self.maxFailureBackoffNs)
+                retryAfterNs = nowNs &+ backoff
+                return false
+            }
         }
     }
 
@@ -448,13 +540,8 @@ class ScreenCapture {
         var missingImageBufferCallbacks: UInt64 = 0
         var misSizedHdrFrames: UInt64 = 0
         var encodeSubmissions: UInt64 = 0
-        /// Static-screen step-down state. `samplingAppliedSteppedDown` is the
-        /// interval the live stream was last successfully configured with;
-        /// the policy's `isSteppedDown` is the desired state. A single-flight
-        /// `updateConfiguration` syncs applied toward desired.
-        var samplingPolicy = StaticScreenSamplingPolicy()
-        var samplingUpdateInFlight = false
-        var samplingAppliedSteppedDown = false
+        /// Static-screen step-down state owned by the active capture generation.
+        var samplingCoordinator = StaticScreenSamplingCoordinator()
     }
 
     private struct CaptureCadenceSnapshot {
@@ -533,13 +620,12 @@ class ScreenCapture {
         let skipsIdenticalFrames: Bool
         let usbAdaptiveMaxFPS: Int
         let usbAdaptiveEnabled: Bool
-        /// Session-derived IOSurface queue depth (see `queueDepth(connectionMode:fps:)`).
-        let queueDepth: Int
         /// Experiment knobs sampled once at session start. The frame path
         /// never touches `UserDefaults`.
         let ditherKnobs: DitherPass.Knobs
         let frameSkipperKeepaliveNs: UInt64
         let patternKind: String
+        let patternFilePath: String
         let hdrSourceFullRange: Bool
     }
     private var pipelineFlags = FramePipelineFlags(
@@ -551,10 +637,10 @@ class ScreenCapture {
         skipsIdenticalFrames: false,
         usbAdaptiveMaxFPS: 60,
         usbAdaptiveEnabled: false,
-        queueDepth: 4,
         ditherKnobs: DitherPass.Knobs(ampMax: 1, kQ16: 88, budgetUs: 4000),
         frameSkipperKeepaliveNs: 1_500_000_000,
         patternKind: "",
+        patternFilePath: "",
         hdrSourceFullRange: false
     )
 
@@ -885,16 +971,16 @@ class ScreenCapture {
     // MARK: - Stream setup
 
     /// IOSurface queue depth derived from the session instead of a fixed 4.
-    /// Each depth level pins a full-frame IOSurface (~7.4 MB at
-    /// 2800×1752), so USB at ≤60 FPS runs with 2 and frees ~15 MB of unified
-    /// memory; wireless keeps 4 because large VT frames can still be in
-    /// flight when the next capture lands.
+    /// Worst-case retention holds 2 in-flight encodes + 1 `lastPixelBuffer`
+    /// replay cache = 3 surfaces, so USB ≤60 FPS uses 3 (saving ~7.4 MB of
+    /// pinned unified memory without starving ScreenCaptureKit), while high-FPS
+    /// USB (>60 FPS) and wireless keep 4 for extra capture-to-VT slack.
     static func queueDepth(connectionMode: ConnectionMode, fps: Int) -> Int {
         switch connectionMode {
         case .wireless:
             return 4
         case .usb:
-            return fps > 60 ? 3 : 2
+            return fps > 60 ? 4 : 3
         }
     }
 
@@ -989,8 +1075,9 @@ class ScreenCapture {
             config.colorSpaceName = "kCGColorSpaceSRGB" as CFString
         }
         config.showsCursor = true
-        // Session-derived IOSurface depth: 2 frees ~15 MB of pinned memory
-        // at USB ≤60 FPS while wireless keeps slack for large VT frames.
+        // Session-derived IOSurface depth: 3 frees ~7.4 MB of pinned memory at
+        // USB ≤60 FPS without starving 2-in-flight encode + cached replay;
+        // >60 FPS USB and wireless keep 4 for extra capture-to-VT slack.
         config.queueDepth = Self.queueDepth(connectionMode: connectionMode, fps: fps)
         config.capturesAudio = false
         config.backgroundColor = .clear
@@ -1023,56 +1110,57 @@ class ScreenCapture {
 
     // MARK: - Static-screen sampling step-down
 
-    /// Feeds one complete frame into the sampling policy (under `stateLock`,
-    /// already held by the caller's coalesced snapshot in practice — this
-    /// helper takes the lock itself so the keyframe path can share it) and
-    /// kicks the single-flight sync when the desired interval changed.
+    /// Feeds one complete frame into the sampling coordinator (under
+    /// `stateLock`) and kicks the single-flight sync when desired != applied
+    /// and any failure backoff has elapsed.
     private func observeStaticSampling(frameHasChanges: Bool?, keyframeOwed: Bool, generation: UInt64) {
-        let changed = stateLock.withLock { state -> Bool in
-            let action = state.samplingPolicy.observe(
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let shouldSync = stateLock.withLock { state -> Bool in
+            state.samplingCoordinator.observe(
                 frameHasChanges: frameHasChanges,
                 keyframeOwed: keyframeOwed,
-                nowNs: DispatchTime.now().uptimeNanoseconds
+                nowNs: nowNs
             )
-            return action != .none
         }
-        if changed {
+        if shouldSync {
             syncStaticSampling(generation: generation)
         }
     }
 
     /// Restores full-rate sampling for a forced keyframe. No-op unless the
-    /// policy is currently stepped down.
+    /// stream is currently stepped down.
     private func restoreStaticSamplingForKeyframe() {
-        let owed = stateLock.withLock { $0.samplingPolicy.forceRestore() }
-        if owed {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let shouldSync = stateLock.withLock { $0.samplingCoordinator.forceRestore(nowNs: nowNs) }
+        if shouldSync {
             syncStaticSampling(generation: streamGeneration)
         }
     }
 
-    /// Single-flight `SCStream.updateConfiguration` sync: applies the
-    /// policy's desired interval when it differs from the applied one.
-    /// Generation-fenced and fail-safe — a throw keeps streaming at
-    /// whatever interval the stream already has.
+    /// Single-flight `SCStream.updateConfiguration` sync: snapshots the live
+    /// stream under `sessionLock` FIRST, then claims `inFlight` under
+    /// `stateLock` for that exact generation, wraps the XPC call in a bounded
+    /// timeout, and ignores stale-generation completions completely.
     private func syncStaticSampling(generation: UInt64) {
-        let launchSteppedDown: Bool? = stateLock.withLock { state -> Bool? in
-            guard !state.samplingUpdateInFlight else { return nil }
-            let desired = state.samplingPolicy.isSteppedDown
-            guard desired != state.samplingAppliedSteppedDown else { return nil }
-            state.samplingUpdateInFlight = true
-            return desired
-        }
-        guard let launchSteppedDown else { return }
-        // Snapshot read under sessionLock alone (never nested with stateLock).
+        // Snapshot stream + base under sessionLock FIRST (never nested with
+        // stateLock) so a stale generation never claims `inFlight`.
         let target: (stream: SCStream, base: SamplingConfiguration)? = sessionLock.withLock { state in
             guard state.isStreaming, !state.idlePaused, state.generation == generation,
                   let stream = state.stream, let base = state.samplingConfiguration else { return nil }
             return (stream, base)
         }
-        guard let target else {
-            stateLock.withLock { $0.samplingUpdateInFlight = false }
-            return
+        guard let target else { return }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let launchSteppedDown: Bool? = stateLock.withLock { state in
+            state.samplingCoordinator.beginSync(
+                generation: generation,
+                baseMinimumFrameInterval: target.base.minimumFrameInterval,
+                nowNs: nowNs
+            )
         }
+        guard let launchSteppedDown else { return }
+
         let interval = launchSteppedDown
             ? StaticScreenSamplingPolicy.idleMinimumFrameInterval
             : target.base.minimumFrameInterval
@@ -1081,25 +1169,35 @@ class ScreenCapture {
         let steppedDown = launchSteppedDown
         Task { [weak self] in
             guard let self else { return }
+            let succeeded: Bool
             do {
-                try await stream.updateConfiguration(config)
-                self.stateLock.withLock { state in
-                    state.samplingUpdateInFlight = false
-                    state.samplingAppliedSteppedDown = steppedDown
+                try await Self.withBoundedTimeout(seconds: 5, description: "SCStream static sampling update") {
+                    try await stream.updateConfiguration(config)
                 }
+                succeeded = true
                 debugLog(steppedDown
                     ? "Static screen: sampling stepped down to \(StaticScreenSamplingPolicy.idleSamplingFPS) FPS"
                     : "Static screen: full-rate sampling restored")
             } catch {
-                // Fail-safe: keep streaming at the current interval. Applied
-                // state is left untouched so a later sync can retry.
+                succeeded = false
+                // Fail-safe: keep streaming at the current interval; backoff
+                // prevents tight retry loops if SCK keeps rejecting updates.
                 debugLog("Static-screen sampling update failed — keeping current interval: \(error.localizedDescription)")
-                self.stateLock.withLock { $0.samplingUpdateInFlight = false }
             }
-            // A flip that landed while this update was in flight (motion
-            // during step-down, or a fresh idle spell during restore) must
-            // be applied next instead of being lost.
-            self.syncStaticSampling(generation: generation)
+            let finishedNs = DispatchTime.now().uptimeNanoseconds
+            let followUp = self.stateLock.withLock { state in
+                state.samplingCoordinator.finishSync(
+                    generation: generation,
+                    appliedSteppedDown: steppedDown,
+                    succeeded: succeeded,
+                    nowNs: finishedNs
+                )
+            }
+            // Only recurse immediately on success when desired flipped while
+            // this update was in flight; failures wait on exponential backoff.
+            if followUp {
+                self.syncStaticSampling(generation: generation)
+            }
         }
     }
 
@@ -1119,9 +1217,7 @@ class ScreenCapture {
         encodeQueue = queue
         stateLock.withLock { state in
             state.lastPixelBuffer = nil
-            state.samplingPolicy = StaticScreenSamplingPolicy()
-            state.samplingUpdateInFlight = false
-            state.samplingAppliedSteppedDown = false
+            state.samplingCoordinator.reset(generation: generation)
         }
         let sessionFlags = pipelineFlags
         let sessionCodec = codec
@@ -1277,13 +1373,13 @@ class ScreenCapture {
 
             // Skip-first ordering: every gate that can drop this frame runs
             // BEFORE any pixel mutation, so a skipped frame never pays for
-            // pattern/dither/HDR work. FrameSkipper hashes the pristine
-            // capture here; pattern and dither are deterministic per
-            // session, so pristine-identical implies mutated-identical.
-            // Liveness was already updated above, so an early return cannot
-            // false-trigger the stall monitor.
+            // dither/HDR work. Bypass FrameSkipper when pattern mode is active
+            // (a moving desktop underneath a static pattern would otherwise
+            // hash as changing even though the pattern output is static). Note:
+            // under heavy load when DitherPass hits its wall-clock time budget,
+            // pristine-identical frames skip cleanly instead of re-dithering.
             var skipperDecisionHash: UInt64?
-            if sessionFlags.skipsIdenticalFrames {
+            if sessionFlags.skipsIdenticalFrames && !sessionFlags.patternActive {
                 let decision = FrameSkipper.decide(
                     imageBuffer,
                     keepaliveNs: sessionFlags.frameSkipperKeepaliveNs
@@ -1308,9 +1404,13 @@ class ScreenCapture {
 
             // EXP-FORK: inject synthetic test patterns (SideScreen_exp_pattern)
             // so experiments measure known pixels, not the user's desktop.
-            // The kind is session-cached; the pattern itself is pre-rendered.
+            // Both kind and file path are session-cached; the pattern is pre-rendered.
             if sessionFlags.patternActive {
-                PatternInjector.fill(imageBuffer, kind: sessionFlags.patternKind)
+                PatternInjector.fill(
+                    imageBuffer,
+                    kind: sessionFlags.patternKind,
+                    filePath: sessionFlags.patternFilePath
+                )
             }
             // EXP-FORK: dither (SideScreen_exp_dither) — slope-adaptive
             // blue noise on the 8-bit Y plane, AFTER pattern injection
@@ -1420,6 +1520,7 @@ class ScreenCapture {
         // Every experiment knob is sampled exactly once here, at session
         // start. The frame path below never reads UserDefaults again.
         let patternKind = PatternInjector.cachedKind
+        let patternFilePath = patternKind == "file" ? PatternInjector.cachedFilePath : ""
         let patternActive = !patternKind.isEmpty
         PatternInjector.resetSessionLogging()
         if !patternActive {
@@ -1439,10 +1540,10 @@ class ScreenCapture {
             skipsIdenticalFrames: FrameSkipper.enabled,
             usbAdaptiveMaxFPS: usbMaxFPS,
             usbAdaptiveEnabled: usbAdaptiveEnabled,
-            queueDepth: Self.queueDepth(connectionMode: connectionMode, fps: effFrameRate),
             ditherKnobs: DitherPass.Knobs.fromDefaults,
             frameSkipperKeepaliveNs: FrameSkipper.keepaliveNs,
             patternKind: patternKind,
+            patternFilePath: patternFilePath,
             hdrSourceFullRange: VideoColorProfile.isFullRange(VideoColorProfile.configuredCapturePixelFormat())
         )
         currentBitrateCapMbps = bitrateCapMbps
@@ -1642,11 +1743,13 @@ class ScreenCapture {
             guard state.isStreaming || reason != .noClient else { return nil }
             let wasPaused = state.idlePaused
             guard state.pauseReasons.insert(reason).inserted else { return nil }
-            // Release the pinned cached IOSurface (~7.4 MB) on EVERY pause
-            // reason, including .noClient: an idle/disconnected session
-            // must not hold unified memory pinned for a frame nobody will
-            // replay. Resume replays via a fresh keyframe instead.
-            stateLock.withLock { $0.lastPixelBuffer = nil }
+            // Keep the cached replay frame across `.noClient` pauses so a
+            // reconnecting tablet gets an immediate IDR instead of waiting
+            // 2.6–13 s for SCStream rebuild; release it on host sleep/lock so
+            // pre-sleep pixels are never replayed after wake.
+            if reason != .noClient {
+                stateLock.withLock { $0.lastPixelBuffer = nil }
+            }
             guard state.isStreaming, !wasPaused else { return nil }
             state.generation &+= 1
             state.restartPendingReason = nil
@@ -1656,9 +1759,10 @@ class ScreenCapture {
         }
         guard let pause else { return }
         let gen = pause.generation
-        // Release the 10-bit HDR pool (~59–90 MB) and dither scratch with
-        // the pause; both rebuild lazily on the next session.
-        HDRConverter.releasePool()
+        // Release dither scratch on pause. Keep the HDR pool across transient
+        // pauses (it is released on stopStreaming after the encoder is nil'd)
+        // so flaky reconnects do not churn a retired+new 2x pool spike while
+        // the VT session is still live.
         DitherPass.releaseBuffers()
         stopFrameMonitor()
         // A pause invalidates every liveness signal: the paused stream is
@@ -2007,9 +2111,9 @@ class ScreenCapture {
         let identity = FallbackStreamBox()
         // Constant per-session values hoisted out of the per-frame handler:
         // the IOSurface attributes dictionary and the pacer flags snapshot.
-        let pixelBufferAttrs: [String: Any] = [
+        let pixelBufferAttrsCF: CFDictionary = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
-        ]
+        ] as CFDictionary
         let fallbackFlags = pipelineFlags
 
         guard let displayStream = CGDisplayStream(
@@ -2020,64 +2124,64 @@ class ScreenCapture {
             properties: streamProps as CFDictionary,
             queue: queue,
             handler: { [weak self] status, _, frameSurface, _ in
-              autoreleasepool {
-                guard let self = self else { return }
-                if status == .stopped {
-                    // Releasing a CGDisplayStream before this callback is
-                    // documented as unsafe; the stop path waits for it. Only
-                    // the stream this handler belongs to may be dropped — a
-                    // replacement can already be published.
-                    if let stopped = identity.load() {
-                        self.releaseFallbackDisplayStream(stopped)
+                autoreleasepool {
+                    guard let self = self else { return }
+                    if status == .stopped {
+                        // Releasing a CGDisplayStream before this callback is
+                        // documented as unsafe; the stop path waits for it. Only
+                        // the stream this handler belongs to may be dropped — a
+                        // replacement can already be published.
+                        if let stopped = identity.load() {
+                            self.releaseFallbackDisplayStream(stopped)
+                        }
+                        return
                     }
-                    return
-                }
-                // .frameBlank means the display blanked but the IOSurface is
-                // still delivered — encoding it ships a black frame.
-                guard status == .frameComplete, let surface = frameSurface else { return }
-                // stopStreaming bumps the generation and clears acceptingFrames
-                // before CGDisplayStream.stop() finishes. Frames already queued
-                // on this callback must not encode into the session being torn
-                // down, or into the encoder a newer generation just installed.
-                guard self.isCurrentGeneration(gen),
-                      self.stateLock.withLock({ $0.acceptingFrames }) else { return }
-
-                // Same pacing as the SCStream path: the fallback has no
-                // dirty-rect metadata (nil = motion), so the USB pacer
-                // bounds fallback encodes to the adaptive motion ladder.
-                if !fallbackFlags.wireless, fallbackFlags.usbAdaptiveEnabled,
-                   USBAdaptiveFramePacer.shared.shouldSkip(
-                       frameHasChanges: nil,
-                       mutatesCapturedPixels: fallbackFlags.mutatesCapturedPixels,
-                       maxFPS: fallbackFlags.usbAdaptiveMaxFPS,
-                       adaptiveEnabled: true
-                   ) {
-                    return
-                }
-
-                guard fallbackBackpressure.admit() else { return }
-                var enqueued = false
-                defer { if !enqueued { fallbackBackpressure.release() } }
-
-                var unmanagedPB: Unmanaged<CVPixelBuffer>?
-                let cvReturn = CVPixelBufferCreateWithIOSurface(
-                    kCFAllocatorDefault,
-                    surface,
-                    pixelBufferAttrs as CFDictionary,
-                    &unmanagedPB
-                )
-
-                guard cvReturn == kCVReturnSuccess, let pb = unmanagedPB?.takeRetainedValue() else { return }
-                let pts = CMClockGetTime(CMClockGetHostTimeClock())
-                let frameBox = PixelBufferBox(buffer: pb)
-                self.stateLock.withLock { $0.lastPixelBuffer = frameBox.buffer }
-                guard let targetQueue = self.encodeQueue else { return }
-                targetQueue.async { [weak self] in
-                    defer { fallbackBackpressure.release() }
-                    guard let self else { return }
-                    let transportGeneration = WirelessTransportPressure.currentGeneration
+                    // .frameBlank means the display blanked but the IOSurface is
+                    // still delivered — encoding it ships a black frame.
+                    guard status == .frameComplete, let surface = frameSurface else { return }
+                    // stopStreaming bumps the generation and clears acceptingFrames
+                    // before CGDisplayStream.stop() finishes. Frames already queued
+                    // on this callback must not encode into the session being torn
+                    // down, or into the encoder a newer generation just installed.
                     guard self.isCurrentGeneration(gen),
-                          self.stateLock.withLock({ $0.acceptingFrames }),
+                          self.stateLock.withLock({ $0.acceptingFrames }) else { return }
+
+                    // Same pacing as the SCStream path: the fallback has no
+                    // dirty-rect metadata (nil = motion), so the USB pacer
+                    // bounds fallback encodes to the adaptive motion ladder.
+                    if !fallbackFlags.wireless, fallbackFlags.usbAdaptiveEnabled,
+                       USBAdaptiveFramePacer.shared.shouldSkip(
+                           frameHasChanges: nil,
+                           mutatesCapturedPixels: fallbackFlags.mutatesCapturedPixels,
+                           maxFPS: fallbackFlags.usbAdaptiveMaxFPS,
+                           adaptiveEnabled: true
+                       ) {
+                        return
+                    }
+
+                    guard fallbackBackpressure.admit() else { return }
+                    var enqueued = false
+                    defer { if !enqueued { fallbackBackpressure.release() } }
+
+                    var unmanagedPB: Unmanaged<CVPixelBuffer>?
+                    let cvReturn = CVPixelBufferCreateWithIOSurface(
+                        kCFAllocatorDefault,
+                        surface,
+                        pixelBufferAttrsCF,
+                        &unmanagedPB
+                    )
+
+                    guard cvReturn == kCVReturnSuccess, let pb = unmanagedPB?.takeRetainedValue() else { return }
+                    let pts = CMClockGetTime(CMClockGetHostTimeClock())
+                    let frameBox = PixelBufferBox(buffer: pb)
+                    self.stateLock.withLock { $0.lastPixelBuffer = frameBox.buffer }
+                    guard let targetQueue = self.encodeQueue else { return }
+                    targetQueue.async { [weak self] in
+                        defer { fallbackBackpressure.release() }
+                        guard let self else { return }
+                        let transportGeneration = WirelessTransportPressure.currentGeneration
+                        guard self.isCurrentGeneration(gen),
+                              self.stateLock.withLock({ $0.acceptingFrames }),
                           let encoder = self.encoder else { return }
                     encoder.encode(pixelBuffer: frameBox.buffer, presentationTimeStamp: pts, transportGeneration: transportGeneration)
                 }
@@ -2315,6 +2419,7 @@ class ScreenCapture {
             self.stateLock.withLock { $0.lastPixelBuffer = nil }
             HDRConverter.releasePool()
             DitherPass.releaseBuffers()
+            PatternInjector.releaseCachedPattern()
             debugLog("Capture resources released after stop")
         }
     }

@@ -156,7 +156,7 @@ enum HDRConverter {
     /// A stale pool size still reports true because convert() resizes the pool
     /// on demand; a pool whose allocation failed reports false.
     static func isTenBitPQActive(width: Int, height: Int) -> Bool {
-        guard enabled else { return false }
+        guard setupEnabled.withLock({ $0 }), enabled else { return false }
         switch poolLock.withLock({ $0.geometry }) {
         case .unbuilt:
             return true

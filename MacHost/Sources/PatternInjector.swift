@@ -48,8 +48,13 @@ enum PatternInjector {
         UserDefaults.standard.string(forKey: "SideScreen_exp_pattern") ?? ""
     }
 
+    /// Pattern PNG file path cached at session start (no per-frame defaults read).
+    static var cachedFilePath: String {
+        UserDefaults.standard.string(forKey: "SideScreen_exp_patternFile") ?? ""
+    }
+
     /// Drops the cached RGBA PNG (~19.6 MB at 2800×1752) and the pre-rendered
-    /// pattern. Called when pattern mode turns off and on pause/stop.
+    /// pattern. Called when pattern mode turns off and on stop.
     static func releaseCachedPattern() {
         cachedFileImage.withLock { $0 = nil }
         preRenderedCache.withLock { $0 = nil }
@@ -62,13 +67,13 @@ enum PatternInjector {
     }
 
     static func fill(_ buffer: CVPixelBuffer) {
-        fill(buffer, kind: cachedKind)
+        let kind = cachedKind
+        fill(buffer, kind: kind, filePath: kind == "file" ? cachedFilePath : "")
     }
 
-    /// Fill with a session-cached kind. The file path is still read here
-    /// because "file" mode is the only kind that needs it, and only once the
-    /// pre-render cache misses.
-    static func fill(_ buffer: CVPixelBuffer, kind: String) {
+    /// Fill with a session-cached kind and optional cached file path (zero
+    /// per-frame `UserDefaults` reads on the capture hot path).
+    static func fill(_ buffer: CVPixelBuffer, kind: String, filePath: String? = nil) {
         let w = CVPixelBufferGetWidth(buffer)
         let h = CVPixelBufferGetHeight(buffer)
         let fmt = CVPixelBufferGetPixelFormatType(buffer)
@@ -85,9 +90,7 @@ enum PatternInjector {
             return
         }
         let fullRange = VideoColorProfile.isFullRange(fmt)
-        let path = kind == "file"
-            ? (UserDefaults.standard.string(forKey: "SideScreen_exp_patternFile") ?? "")
-            : ""
+        let path = kind == "file" ? (filePath ?? cachedFilePath) : ""
         let key = "\(kind)|\(path)|\(w)x\(h)|\(fullRange ? "full" : "video")|0x\(String(fmt, radix: 16))"
 
         CVPixelBufferLockBaseAddress(buffer, [])

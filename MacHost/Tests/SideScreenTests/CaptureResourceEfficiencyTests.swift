@@ -17,21 +17,21 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
     // MARK: - Session-derived queueDepth
 
     func testQueueDepthDerivesFromTransportAndFPS() {
-        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 30), 2)
-        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 60), 2,
-                       "USB <= 60 FPS frees ~15 MB of pinned IOSurface memory")
-        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 61), 3)
-        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 120), 3)
-        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 240), 3)
+        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 30), 3)
+        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 60), 3,
+                       "USB <= 60 FPS uses 3 (2 in-flight + 1 cached replay) without starving SCK")
+        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 61), 4)
+        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 120), 4)
+        XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .usb, fps: 240), 4)
         XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .wireless, fps: 30), 4)
         XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .wireless, fps: 60), 4)
         XCTAssertEqual(ScreenCapture.queueDepth(connectionMode: .wireless, fps: 120), 4,
                        "wireless keeps slack for large VT frames")
     }
 
-    // MARK: - lastPixelBuffer release on .noClient pause
+    // MARK: - lastPixelBuffer retention on .noClient vs release on host sleep
 
-    func testNoClientPauseReleasesCachedPixelBuffer() async throws {
+    func testNoClientPauseRetainsReplayBufferWhileHostSleepReleasesIt() async throws {
         let capture = try await ScreenCapture()
         capture.markSessionLiveForTests()
         defer { capture.stopStreaming() }
@@ -46,9 +46,13 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         XCTAssertTrue(capture.hasCachedPixelBufferForTests)
 
         capture.pauseForIdle()
-        XCTAssertFalse(capture.hasCachedPixelBufferForTests,
-                       ".noClient pause must release the pinned replay IOSurface")
+        XCTAssertTrue(capture.hasCachedPixelBufferForTests,
+                      ".noClient pause must keep the replay IOSurface for instant reconnect IDR")
         capture.resumeFromIdle()
+
+        capture.pauseForScreenLock()
+        XCTAssertFalse(capture.hasCachedPixelBufferForTests,
+                       "host sleep/lock must release the cached IOSurface")
     }
 
     // MARK: - Static-screen sampling policy
@@ -91,14 +95,67 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(policy.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 4_500 * ms), .stepDown)
     }
 
-    func testPolicyForceRestoreOnlyFiresWhenSteppedDown() {
+    func testPolicyForceRestoreOnlyFiresWhenSteppedDownAndResetsIdleClock() {
         var policy = ScreenCapture.StaticScreenSamplingPolicy()
-        XCTAssertFalse(policy.forceRestore())
+        XCTAssertFalse(policy.forceRestore(nowNs: 0))
         _ = policy.observe(frameHasChanges: true, keyframeOwed: false, nowNs: 0)
         _ = policy.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 3_000 * ms)
-        XCTAssertTrue(policy.forceRestore())
+        XCTAssertTrue(policy.forceRestore(nowNs: 3_100 * ms))
         XCTAssertFalse(policy.isSteppedDown)
-        XCTAssertFalse(policy.forceRestore())
+        XCTAssertFalse(policy.forceRestore(nowNs: 3_200 * ms))
+        // Clean frame immediately after forceRestore must NOT re-step-down.
+        XCTAssertEqual(policy.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 3_300 * ms), .none)
+        XCTAssertEqual(policy.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 5_700 * ms), .stepDown)
+    }
+
+    func testCoordinatorIgnoresStaleGenerationAndBacksOffOnFailure() {
+        var coord = ScreenCapture.StaticScreenSamplingCoordinator()
+        let base60 = CMTime(value: 1, timescale: 120)
+        coord.reset(generation: 1)
+        XCTAssertFalse(coord.observe(frameHasChanges: true, keyframeOwed: false, nowNs: 0))
+        XCTAssertTrue(coord.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 3_000 * ms))
+        XCTAssertEqual(coord.beginSync(generation: 1, baseMinimumFrameInterval: base60, nowNs: 3_000 * ms), true)
+        XCTAssertTrue(coord.inFlight)
+        // Wrong generation cannot claim or finish.
+        XCTAssertNil(coord.beginSync(generation: 2, baseMinimumFrameInterval: base60, nowNs: 3_010 * ms))
+
+        // Reset to generation 2 while gen 1 update is in flight, then step down gen 2.
+        coord.reset(generation: 2)
+        _ = coord.observe(frameHasChanges: true, keyframeOwed: false, nowNs: 4_000 * ms)
+        _ = coord.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 7_000 * ms)
+        XCTAssertEqual(coord.beginSync(generation: 2, baseMinimumFrameInterval: base60, nowNs: 7_000 * ms), true)
+        XCTAssertFalse(coord.finishSync(generation: 2, appliedSteppedDown: true, succeeded: true, nowNs: 7_010 * ms))
+        XCTAssertTrue(coord.appliedSteppedDown)
+
+        // Late gen-1 restore completion must NOT clobber gen-2 appliedSteppedDown.
+        XCTAssertFalse(coord.finishSync(generation: 1, appliedSteppedDown: false, succeeded: true, nowNs: 7_020 * ms))
+        XCTAssertTrue(coord.appliedSteppedDown)
+
+        // Motion while gen-2 restore fails backs off instead of tight-looping.
+        XCTAssertTrue(coord.observe(frameHasChanges: true, keyframeOwed: false, nowNs: 7_100 * ms))
+        XCTAssertEqual(coord.beginSync(generation: 2, baseMinimumFrameInterval: base60, nowNs: 7_100 * ms), false)
+        XCTAssertFalse(coord.finishSync(generation: 2, appliedSteppedDown: false, succeeded: false, nowNs: 7_110 * ms))
+        XCTAssertFalse(coord.needsSync(nowNs: 7_200 * ms), "failure backoff must suppress tight retries")
+        XCTAssertTrue(coord.needsSync(nowNs: 9_110 * ms), "retry permitted after 2 s backoff")
+
+        // Force restore clears backoff immediately.
+        XCTAssertEqual(coord.beginSync(generation: 2, baseMinimumFrameInterval: base60, nowNs: 9_110 * ms), false)
+        XCTAssertFalse(coord.finishSync(generation: 2, appliedSteppedDown: false, succeeded: false, nowNs: 9_120 * ms))
+        XCTAssertTrue(coord.forceRestore(nowNs: 9_130 * ms))
+        XCTAssertEqual(coord.beginSync(generation: 2, baseMinimumFrameInterval: base60, nowNs: 9_130 * ms), false)
+        // Motion->idle flip while in-flight triggers an immediate follow-up on success.
+        XCTAssertFalse(coord.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 12_000 * ms))
+        XCTAssertTrue(coord.finishSync(generation: 2, appliedSteppedDown: false, succeeded: true, nowNs: 12_010 * ms))
+    }
+
+    func testCoordinatorDoesNotStepUpWhenBaseRateIsBelowIdleFPS() {
+        var coord = ScreenCapture.StaticScreenSamplingCoordinator()
+        coord.reset(generation: 1)
+        let base10 = CMTime(value: 1, timescale: 10)
+        _ = coord.observe(frameHasChanges: true, keyframeOwed: false, nowNs: 0)
+        _ = coord.observe(frameHasChanges: false, keyframeOwed: false, nowNs: 3_000 * ms)
+        XCTAssertNil(coord.beginSync(generation: 1, baseMinimumFrameInterval: base10, nowNs: 3_000 * ms),
+                     "10 FPS stream must not step up to 15 FPS")
     }
 
     func testPolicyUnknownDirtyMetadataCountsAsMotion() {
@@ -214,8 +271,13 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(snapshot.freeCount, baseline.freeCount)
         XCTAssertNil(HDRConverter.leaseID(for: converted.buffer))
 
-        // Pool release drops every free buffer and forgets live leases.
+        // Pool release drops every free buffer and moves live leases to retired
+        // without invalidating isTenBitPQActive/setupEnabled consistency.
+        let leasedBeforeRelease = try XCTUnwrap(HDRConverter.convertWithLease(source))
+        XCTAssertTrue(HDRConverter.isTenBitPQActive(width: 32, height: 16))
         HDRConverter.releasePool()
+        XCTAssertFalse(HDRConverter.isTenBitPQActive(width: 32, height: 16))
+        XCTAssertNil(HDRConverter.leaseID(for: leasedBeforeRelease.buffer))
         snapshot = HDRConverter.poolSnapshotForTest()
         XCTAssertEqual(snapshot.freeCount, 0)
         XCTAssertEqual(snapshot.leaseCount, 0)
@@ -303,21 +365,33 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         XCTAssertNotEqual(FrameSkipper.hash(base), FrameSkipper.hash(chroma))
     }
 
-    func testFrameSkipperCountersAreThreadSafe() throws {
+    func testFrameSkipperCountersAreThreadSafeWithSkipPathAndSmallDims() throws {
         FrameSkipper.resetForTest()
         let buffer = try make420VideoBuffer(width: 64, height: 32, yValue: 100, cb: 128, cr: 128)
+        let first = FrameSkipper.decide(buffer, keepaliveNs: 1_500_000_000)
+        XCTAssertFalse(first.skip)
+        FrameSkipper.noteSent(hash: first.hash)
+
         let total = 1000
-        DispatchQueue.concurrentPerform(iterations: total) { _ in
-            _ = FrameSkipper.decide(buffer, keepaliveNs: 1_500_000_000)
+        DispatchQueue.concurrentPerform(iterations: total) { i in
+            let decision = FrameSkipper.decide(buffer, keepaliveNs: 1_500_000_000)
+            if !decision.skip || i % 97 == 0 {
+                FrameSkipper.noteSent(hash: decision.hash)
+            }
         }
         let stats = FrameSkipper.statsForTest()
-        XCTAssertEqual(stats.calls, total, "every concurrent decide must be counted exactly once")
+        XCTAssertEqual(stats.calls, total + 1, "every concurrent decide must be counted exactly once")
+        XCTAssertGreaterThan(stats.skips, 0, "skip path must actually be exercised concurrently")
         XCTAssertLessThanOrEqual(stats.skips, total)
+
+        // Small/non-multiple-of-8 dimensions stay in bounds.
+        let tiny = try make420VideoBuffer(width: 6, height: 6, yValue: 42, cb: 120, cr: 130)
+        _ = FrameSkipper.hash(tiny)
     }
 
     // MARK: - PatternInjector: pre-render reuse and cache release
 
-    func testPatternPreRenderProducesIdenticalFrames() throws {
+    func testPatternPreRenderProducesIdenticalYAndCbCrAndInvalidatesOnResize() throws {
         PatternInjector.releaseCachedPattern()
         PatternInjector.resetSessionLogging()
         defer {
@@ -326,12 +400,16 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         }
         let a = try make420VideoBuffer(width: 64, height: 32, yValue: 0, cb: 0, cr: 0)
         let b = try make420VideoBuffer(width: 64, height: 32, yValue: 0, cb: 0, cr: 0)
-        PatternInjector.fill(a, kind: "gradient")
-        PatternInjector.fill(b, kind: "gradient")  // served from the pre-render
+        PatternInjector.fill(a, kind: "color")
+        PatternInjector.fill(b, kind: "color")  // served from the pre-render
         XCTAssertEqual(try yPlaneBytes(a), try yPlaneBytes(b))
-        // Gradient sanity: it ramps top to bottom (row 0 dark, last row bright).
-        let rows = try yPlaneBytes(a)
-        XCTAssertLessThan(rows[0], rows[rows.count - 64])
+        XCTAssertEqual(try cbCrPlaneBytes(a), try cbCrPlaneBytes(b))
+
+        // Resized buffer must invalidate the pre-render cache and fill both planes.
+        let bigger = try make420VideoBuffer(width: 96, height: 48, yValue: 0, cb: 0, cr: 0)
+        PatternInjector.fill(bigger, kind: "gradient")
+        let rows = try yPlaneBytes(bigger)
+        XCTAssertLessThan(rows[0], rows[rows.count - 96])
     }
 
     func testPatternFillAfterCacheReleaseStillRenders() throws {
@@ -468,6 +546,21 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         bytes.reserveCapacity(w * h)
         for row in 0..<h {
             for x in 0..<w { bytes.append(y[row * rowBytes + x]) }
+        }
+        return bytes
+    }
+
+    private func cbCrPlaneBytes(_ buffer: CVPixelBuffer) throws -> [UInt8] {
+        CVPixelBufferLockBaseAddress(buffer, [.readOnly])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, [.readOnly]) }
+        let c = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!.assumingMemoryBound(to: UInt8.self)
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer) / 2
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(w * h)
+        for row in 0..<h {
+            for x in 0..<w { bytes.append(c[row * rowBytes + x]) }
         }
         return bytes
     }
