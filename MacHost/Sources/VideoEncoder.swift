@@ -160,6 +160,13 @@ class VideoEncoder {
         initialState: EncoderState(config: SessionConfig(bitrateMbps: 20, quality: "medium", gamingBoost: false, frameRate: 60))
     )
     private let sessionLock = OSAllocatedUnfairLock<SessionHandle?>(initialState: nil)
+    /// Epoch of the currently published compression session, or 0 when none is
+    /// live. Stored in its own leaf lock (NEVER held across VideoToolbox C
+    /// calls) so `encodingOutputCallback` can fence stale frames safely even
+    /// when `VTCompressionSessionEncodeFrame` invokes the output callback
+    /// synchronously or blocks waiting on a callback thread while `encode()`
+    /// holds `sessionLock`.
+    private let activeSessionEpoch = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     /// Fixed table of frames VideoToolbox has accepted but not called back.
     /// The sourceFrameRefcon stays a single integer (no per-frame allocation);
@@ -271,7 +278,11 @@ class VideoEncoder {
         self.maxBitrateMbps = maxBitrateMbps.map { max(Self.bitrateFloorMbps, $0) }
         self.wireless = wireless
         self.hdrEnabled = HDRConverter.enabled
-        sessionLock.withLock { $0 = makeConfiguredSession(for: initialConfig) }
+        let initialSession = makeConfiguredSession(for: initialConfig)
+        sessionLock.withLock {
+            $0 = initialSession
+            activeSessionEpoch.withLock { $0 = initialSession?.epoch ?? 0 }
+        }
     }
 
     /// Applies a settings change at the cheapest level that takes effect:
@@ -378,6 +389,7 @@ class VideoEncoder {
             let outgoing = sessionLock.withLock { current -> SessionHandle? in
                 let outgoing = current
                 current = created
+                activeSessionEpoch.withLock { $0 = created.epoch }
                 return outgoing
             }
             if let previous = outgoing {
@@ -409,6 +421,7 @@ class VideoEncoder {
             let outgoing = sessionLock.withLock { current -> SessionHandle? in
                 let outgoing = current
                 current = nil
+                activeSessionEpoch.withLock { $0 = 0 }
                 return outgoing
             }
             if let outgoing {
@@ -441,6 +454,7 @@ class VideoEncoder {
             let published = sessionLock.withLock { current -> Bool in
                 guard current == nil else { return false }
                 current = created
+                activeSessionEpoch.withLock { $0 = created.epoch }
                 return true
             }
             if published {
@@ -521,11 +535,13 @@ class VideoEncoder {
     }
 
     /// True only while `epoch` still matches the currently published
-    /// compression session. Used by the output callback before Annex-B
-    /// conversion and again right before delivery so a stale P-frame from an
-    /// invalidated session can never land after a replacement session's IDR.
+    /// compression session. Reads the leaf `activeSessionEpoch` lock (never
+    /// `sessionLock`), because `encode()` holds `sessionLock` across
+    /// `VTCompressionSessionEncodeFrame` and VideoToolbox can invoke
+    /// `encodingOutputCallback` synchronously or block submission waiting on
+    /// an active callback thread.
     func isCurrentSessionEpoch(_ epoch: UInt64) -> Bool {
-        epoch != 0 && sessionLock.withLock { $0?.epoch == epoch }
+        epoch != 0 && activeSessionEpoch.withLock { $0 == epoch }
     }
 
     /// Delivers a finished encoded frame only when `sessionEpoch` still
@@ -764,6 +780,7 @@ class VideoEncoder {
         let outgoing = sessionLock.withLock { current -> SessionHandle? in
             let outgoing = current
             current = nil
+            activeSessionEpoch.withLock { $0 = 0 }
             return outgoing
         }
         if let session = outgoing?.session {
@@ -792,7 +809,10 @@ class VideoEncoder {
     /// An in-place rate update keeps the epoch; a rebuild increments it, so
     /// tests can prove which path `updateSettings` took. Internal for
     /// `@testable` access; nothing in the app depends on it.
-    var liveSessionEpoch: UInt64? { sessionLock.withLock { $0?.epoch } }
+    var liveSessionEpoch: UInt64? {
+        let epoch = activeSessionEpoch.withLock { $0 }
+        return epoch == 0 ? nil : epoch
+    }
 
     /// Resolved rate control of the published session, for the same test
     /// observability as `liveSessionEpoch`.
@@ -1134,9 +1154,10 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         HDRConverter.release(leaseID: leaseID)
     }
 
-    // Fence stale callbacks from an invalidated or suspended session before
-    // recording async errors or doing Annex-B byte work.
-    if let submitted, !encoder.isCurrentSessionEpoch(submitted.sessionEpoch) {
+    // Fence stale callbacks from an invalidated/suspended session (including
+    // already-drained slots) before counting async errors or doing Annex-B
+    // byte work. Uses the leaf `activeSessionEpoch` lock — never `sessionLock`.
+    guard let submitted, encoder.isCurrentSessionEpoch(submitted.sessionEpoch) else {
         return
     }
 
@@ -1144,8 +1165,7 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         encoder.noteAsyncEncodeError(status: status)
         return
     }
-    guard let submitted,
-          let sampleBuffer = sampleBuffer else {
+    guard let sampleBuffer = sampleBuffer else {
         return
     }
 
