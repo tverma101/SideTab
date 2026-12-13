@@ -747,4 +747,90 @@ final class EncoderAndServerPerfTests: XCTestCase {
         XCTAssertFalse(server.displaySuspendsInputForTesting)
         XCTAssertEqual(server.inputGenerationForTesting, genBefore &+ 2)
     }
+
+    private static func hasHardwareHEVCEncoder(width: Int, height: Int) -> Bool {
+        var session: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+            ] as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard createStatus == noErr, let session else { return false }
+        VTCompressionSessionInvalidate(session)
+        return true
+    }
+
+    func testHEVCMultiFrameEncodeAndCallbackEpochCheckNeverDeadlock() throws {
+        // Real-time HEVC with MaxFrameDelayCount=0 can invoke the output
+        // callback synchronously inside VTCompressionSessionEncodeFrame (or
+        // block submission waiting on an in-flight callback). Regression test
+        // proving the epoch fence uses its leaf lock and never re-enters
+        // sessionLock.
+        let width = 1280, height = 720
+        try XCTSkipUnless(Self.hasHardwareHEVCEncoder(width: width, height: height), "no hardware HEVC encoder")
+        let encoder = VideoEncoder(
+            width: width,
+            height: height,
+            codec: .hevc,
+            bitrateMbps: 100,
+            quality: "ultralow",
+            frameRate: 60
+        )
+        guard let initialEpoch = encoder.liveSessionEpoch else {
+            throw XCTSkip("HEVC encoder session did not start")
+        }
+        guard let pixelBuffer = makePixelBuffer(width: width, height: height) else {
+            throw XCTSkip("could not create a pixel buffer")
+        }
+
+        let targetFrames = 10
+        let allDelivered = expectation(description: "all HEVC frames delivered without deadlock")
+        let deliveredCount = OSAllocatedUnfairLock(initialState: 0)
+        encoder.onEncodedFrame = { data, _, _, _ in
+            XCTAssertFalse(data.isEmpty)
+            // Must not deadlock even if invoked synchronously while encode()
+            // holds sessionLock.
+            XCTAssertTrue(encoder.isCurrentSessionEpoch(initialEpoch))
+            XCTAssertEqual(encoder.liveSessionEpoch, initialEpoch)
+            let count = deliveredCount.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            if count == targetFrames {
+                allDelivered.fulfill()
+            }
+        }
+        defer { encoder.onEncodedFrame = nil }
+
+        let baseUs = Int64(DispatchTime.now().uptimeNanoseconds / 1000)
+        for i in 0..<targetFrames {
+            encoder.encode(
+                pixelBuffer: pixelBuffer,
+                presentationTimeStamp: CMTime(value: CMTimeValue(baseUs + Int64(i) * 16_667), timescale: 1_000_000)
+            )
+        }
+        wait(for: [allDelivered], timeout: 5)
+
+        // Verify suspend -> resume -> encode still succeeds cleanly after HEVC burst.
+        encoder.suspend()
+        XCTAssertNil(encoder.liveSessionEpoch)
+        XCTAssertFalse(encoder.isCurrentSessionEpoch(initialEpoch))
+        encoder.resume()
+        guard let resumedEpoch = encoder.liveSessionEpoch else {
+            XCTFail("expected live HEVC session after resume")
+            return
+        }
+        XCTAssertNotEqual(resumedEpoch, initialEpoch)
+        try encodeOneFrame(encoder, width: width, height: height)
+    }
 }
