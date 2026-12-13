@@ -65,6 +65,9 @@ enum HDRConverter {
         var geometry: PoolGeometry = .unbuilt
         var free: [PoolBuffer] = []
         var leases: [UInt64: Lease] = [:]
+        /// Reverse index so `leaseID(for:)` is O(1) instead of a linear scan
+        /// over live leases — VideoEncoder looks every frame up by buffer.
+        var leaseIDByBufferID: [ObjectIdentifier: UInt64] = [:]
         var nextLeaseID: UInt64 = 1
         /// Buffers dropped by a geometry change while VideoToolbox may still be
         /// reading them. They are released after the drain window, not at once.
@@ -107,6 +110,10 @@ enum HDRConverter {
 
     private static let lutLock = OSAllocatedUnfairLock<LookupTables?>(initialState: nil)
     private static let poolLock = OSAllocatedUnfairLock(initialState: PoolState())
+    /// `enabled` as sampled by the most recent `ensureSetup`. `convert`
+    /// consults this instead of reading `UserDefaults` per frame; a toggle
+    /// takes effect at the next session setup, like every other knob here.
+    private static let setupEnabled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     // MARK: - Transfer function
 
@@ -149,7 +156,7 @@ enum HDRConverter {
     /// A stale pool size still reports true because convert() resizes the pool
     /// on demand; a pool whose allocation failed reports false.
     static func isTenBitPQActive(width: Int, height: Int) -> Bool {
-        guard enabled else { return false }
+        guard setupEnabled.withLock({ $0 }), enabled else { return false }
         switch poolLock.withLock({ $0.geometry }) {
         case .unbuilt:
             return true
@@ -169,6 +176,10 @@ enum HDRConverter {
     /// built once; the pool is NOT size-independent, so it is rebuilt whenever
     /// the requested geometry differs from the current pool's geometry.
     static func ensureSetup(width: Int, height: Int) {
+        // LUTs and the enabled flag are built/sampled once here, at session
+        // setup. `convert` must not re-read defaults or rebuild tables per
+        // frame.
+        setupEnabled.withLock { $0 = enabled }
         buildLUTsIfNeeded()
         let geometry: PoolGeometry? = poolLock.withLock { state -> PoolGeometry? in
             pruneRetired(&state)
@@ -224,6 +235,7 @@ enum HDRConverter {
             state.retired.append((buffer: lease.buffer, retiredNs: now))
         }
         state.leases.removeAll()
+        state.leaseIDByBufferID.removeAll()
         state.free.removeAll()
 
         var built: [PoolBuffer] = []
@@ -263,6 +275,7 @@ enum HDRConverter {
             let expired = state.leases.filter { now &- $0.value.startedNs > leaseDrainNs }
             for (id, lease) in expired {
                 state.leases.removeValue(forKey: id)
+                state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
                 state.free.append(lease.buffer)
             }
             if !expired.isEmpty {
@@ -279,6 +292,7 @@ enum HDRConverter {
             let id = state.nextLeaseID
             state.nextLeaseID &+= 1
             state.leases[id] = Lease(buffer: buffer, startedNs: now)
+            state.leaseIDByBufferID[ObjectIdentifier(buffer.value)] = id
             return (id, buffer)
         }) else { return nil }
         return (leaseID: leased.0, buffer: leased.1.value)
@@ -290,9 +304,7 @@ enum HDRConverter {
     /// `sourceFrameRefcon` without an allocation.
     static func leaseID(for buffer: CVPixelBuffer) -> UInt64? {
         let identity = ObjectIdentifier(buffer)
-        return poolLock.withLock { state in
-            state.leases.first { ObjectIdentifier($0.value.buffer.value) == identity }?.key
-        }
+        return poolLock.withLock { $0.leaseIDByBufferID[identity] }
     }
 
     /// Returns a leased buffer to the free list. Unknown IDs (already reclaimed,
@@ -301,8 +313,34 @@ enum HDRConverter {
     static func release(leaseID: UInt64) {
         poolLock.withLock { state in
             guard let lease = state.leases.removeValue(forKey: leaseID) else { return }
+            state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
             state.free.append(lease.buffer)
         }
+    }
+
+    /// Drops the whole 10-bit pool (~59–90 MB at production sizes) on
+    /// pause/stop. Free buffers are released at once; leased buffers move to
+    /// the retired list so a still-encoding VideoToolbox session is never
+    /// freed underfoot — they drop after the drain window like a geometry
+    /// rebuild. The next `ensureSetup`/`convert` rebuilds the pool.
+    static func releasePool() {
+        poolLock.withLock { state in
+            let now = DispatchTime.now().uptimeNanoseconds
+            for lease in state.leases.values {
+                state.retired.append((buffer: lease.buffer, retiredNs: now))
+            }
+            state.leases.removeAll()
+            state.leaseIDByBufferID.removeAll()
+            state.free.removeAll()
+            state.geometry = .unbuilt
+            pruneRetired(&state)
+        }
+        setupEnabled.withLock { $0 = false }
+    }
+
+    /// Pool occupancy for tests.
+    static func poolSnapshotForTest() -> (geometry: PoolGeometry, freeCount: Int, leaseCount: Int) {
+        poolLock.withLock { ($0.geometry, $0.free.count, $0.leases.count) }
     }
 
     // MARK: - Conversion
@@ -312,8 +350,14 @@ enum HDRConverter {
     /// buffer is still owned by VideoToolbox — the caller must then skip the
     /// frame rather than encode 8-bit data under a PQ VUI.
     static func convert(_ src: CVPixelBuffer) -> CVPixelBuffer? {
-        guard enabled else { return nil }
-        buildLUTsIfNeeded()
+        convertWithLease(src)?.buffer
+    }
+
+    /// Like `convert`, but returns the lease ID directly so the capture
+    /// path never has to look the buffer up again. LUTs were built by
+    /// `ensureSetup`; this never reads defaults or rebuilds tables.
+    static func convertWithLease(_ src: CVPixelBuffer) -> (buffer: CVPixelBuffer, leaseID: UInt64)? {
+        guard setupEnabled.withLock({ $0 }) else { return nil }
 
         guard VideoColorProfile.isSupportedEightBit420(CVPixelBufferGetPixelFormatType(src)) else {
             debugLog("HDRConverter: source is not 8-bit 4:2:0 (0x\(String(CVPixelBufferGetPixelFormatType(src), radix: 16))) — no conversion")
@@ -331,7 +375,7 @@ enum HDRConverter {
             return nil
         }
         // The lease is handed to the encoder by VideoEncoder.encode(pixelBuffer:).
-        return dst
+        return (buffer: dst, leaseID: lease.leaseID)
     }
 
     /// Geometry/plane-layout contract check plus the two LUT passes. Both the

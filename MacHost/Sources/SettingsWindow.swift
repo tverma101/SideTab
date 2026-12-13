@@ -62,9 +62,18 @@ struct VisualEffectBlur: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = state
+        // Inequality guards: SwiftUI re-runs `updateNSView` on every
+        // transaction of an open window, and reassigning an unchanged
+        // material/blendingMode/state invalidates the backdrop for nothing.
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != blendingMode {
+            nsView.blendingMode = blendingMode
+        }
+        if nsView.state != state {
+            nsView.state = state
+        }
     }
 }
 
@@ -1384,14 +1393,47 @@ class DisplaySettings: ObservableObject {
 // MARK: - Window Controller
 
 class SettingsWindowController: NSWindowController, NSWindowDelegate {
-    convenience init(settings: DisplaySettings,
-                     runtime: DisplayRuntimeState,
-                     performance: DisplayPerformanceState) {
+    /// Fired after `present()` shows the window (AppDelegate re-arms its
+    /// status-refresh timer here).
+    var onWindowPresented: (() -> Void)?
+    /// Fired when the hosting view is detached on close/order-out
+    /// (AppDelegate stops its status-refresh timer here if stopped).
+    var onWindowHidden: (() -> Void)?
+
+    private let displaySettings: DisplaySettings
+    private let displayRuntime: DisplayRuntimeState
+    private let displayPerformance: DisplayPerformanceState
+    /// The SwiftUI hosting view, built lazily in `present()` and released on
+    /// close. A menu-bar app that builds it at launch keeps the entire
+    /// settings graph (timers, QR view, subscriptions) alive for as long as
+    /// the process runs, even though the window is almost always hidden.
+    private var hostingView: NSHostingView<SettingsView>?
+    private var pendingDetachWorkItem: DispatchWorkItem?
+
+    /// True between the lazy attach in `present()` and the detach on
+    /// close/order-out. The controller (and its deferred window) stays alive
+    /// either way, so `window?.isVisible` and `present()` keep working.
+    var isHostingViewAttached: Bool {
+        hostingView != nil
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    init(settings: DisplaySettings,
+         runtime: DisplayRuntimeState,
+         performance: DisplayPerformanceState) {
+        displaySettings = settings
+        displayRuntime = runtime
+        displayPerformance = performance
+        // Deferred creation: no window-server connection and no hosting view
+        // until the first `present()`.
         let window = ConstrainedWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 780),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
 
         window.title = "SideTab"
@@ -1399,25 +1441,66 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.backgroundColor = .windowBackgroundColor
         window.isMovableByWindowBackground = true
         window.center()
-        window.contentView = NSHostingView(rootView: SettingsView(
-            settings: settings,
-            runtime: runtime,
-            performance: performance
-        ))
         window.isReleasedWhenClosed = false
         // A menu-bar app's window must come to the user, not take the user to
         // it: without this, activating the app from the status menu switched
         // to whichever Space (or display) the window was last left on.
         window.collectionBehavior = [.moveToActiveSpace]
 
-        self.init(window: window)
+        super.init(window: window)
         window.delegate = self
+    }
+
+    /// Build and attach the hosting view on first use; re-attach after a
+    /// detach. Rebuilding (rather than caching the view across closes) is
+    /// deliberate: reopening then re-runs every `onAppear` refresh — QR,
+    /// paired list, daemon toggle state — against current values.
+    func attachHostingViewIfNeeded() {
+        pendingDetachWorkItem?.cancel()
+        pendingDetachWorkItem = nil
+        guard let window, hostingView == nil else { return }
+        let view = NSHostingView(rootView: SettingsView(
+            settings: displaySettings,
+            runtime: displayRuntime,
+            performance: displayPerformance
+        ))
+        hostingView = view
+        window.contentView = view
+    }
+
+    /// Release the hosting view and clear the window's content. Idempotent:
+    /// only the first detach fires `onWindowHidden`.
+    func detachHostingViewIfNeeded() {
+        pendingDetachWorkItem?.cancel()
+        pendingDetachWorkItem = nil
+        guard hostingView != nil || window?.contentView is NSHostingView<SettingsView> else { return }
+        window?.contentView = nil
+        hostingView = nil
+        onWindowHidden?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Defer SwiftUI dismantle until after AppKit finishes its close
+        // sequence, avoiding synchronous contentView mutation mid-close.
+        // Only detach on actual close — temporary order-outs (Cmd-H hide,
+        // miniaturize/deminiaturize, display changes) keep the view so the
+        // window never restores blank.
+        pendingDetachWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDetachWorkItem = nil
+            guard self.window?.isVisible != true else { return }
+            self.detachHostingViewIfNeeded()
+        }
+        pendingDetachWorkItem = work
+        DispatchQueue.main.async(execute: work)
     }
 
     /// Show the settings window on the active Space and, when it is not
     /// already on screen, centred on the display under the pointer, which is
     /// the menu bar the user just clicked.
     func present() {
+        attachHostingViewIfNeeded()
         guard let window else { return }
         if !window.isVisible,
            let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) {
@@ -1430,6 +1513,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
             window.setFrameOrigin(origin)
         }
         showWindow(nil)
+        onWindowPresented?()
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -1511,6 +1595,12 @@ struct WirelessSection: View {
     /// the underlying lastConnected timestamp hasn't changed (e.g. while a
     /// device is disconnected and we still want "5 minutes ago" to count up).
     @State private var nowTick: Date = Date()
+    /// 5 s refresh timer, owned by the view lifecycle: started in `onAppear`,
+    /// invalidated in `onDisappear`. The previous `Timer.publish(...).autoconnect()`
+    /// publisher kept firing (and waking the main run loop) while the window
+    /// was hidden; with the hosting view detached on close, `onDisappear`
+    /// also runs at that point, so a hidden window owns no timer at all.
+    @State private var refreshTimer: Timer?
 
     static let qrSize: CGFloat = 180
 
@@ -1644,23 +1734,15 @@ struct WirelessSection: View {
             refreshQR()
             refreshPaired()
             nowTick = Date()
+            startRefreshTimer()
+        }
+        .onDisappear {
+            stopRefreshTimer()
         }
         // One-parameter onChange(of:perform:) works on macOS 13+. The
         // two-parameter form requires macOS 14 and would block Ventura.
         // Deprecation is a compile-time warning only on Xcode 15+ SDKs.
         .onChange(of: settings.port) { _ in refreshQR() }
-        // Default mode, not .common: in the common modes this also fires while
-        // the window is being dragged or a menu is being tracked — the two
-        // moments a main-thread stall is most visible. Skip all work when the
-        // Settings window is hidden (`isReleasedWhenClosed == false`).
-        .onReceive(Timer.publish(every: 5, tolerance: 1, on: .main, in: .default).autoconnect()) { now in
-            guard NSApp.windows.contains(where: { $0.isVisible && $0.title == "SideTab" }) else { return }
-            nowTick = now
-            // Refresh the address list while the window remains open so a
-            // Wi-Fi roam updates both the preferred host and its fallbacks.
-            refreshQR()
-            refreshPaired()
-        }
         .alert("Reset Token?", isPresented: $showResetConfirm) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) { resetToken() }
@@ -1671,8 +1753,37 @@ struct WirelessSection: View {
         }
     }
 
+    /// 5 s lifecycle timer for QR/paired refresh. Default run-loop mode (not
+    /// `.common`) so it does not fire while the window is dragged or a menu
+    /// is tracked — the two moments a main-thread stall is most visible —
+    /// and it keeps the hidden-window guard as a second line of defence for
+    /// the miniaturized case (where `onDisappear` does not run).
+    private func startRefreshTimer() {
+        guard refreshTimer == nil else { return }
+        let timer = Timer(timeInterval: 5, repeats: true) { _ in
+            DispatchQueue.main.async { [self] in
+                guard NSApp.windows.contains(where: { $0.isVisible && $0.title == "SideTab" }) else { return }
+                nowTick = Date()
+                // Refresh the address list while the window remains open so a
+                // Wi-Fi roam updates both the preferred host and its fallbacks.
+                refreshQR()
+                refreshPaired()
+            }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .default)
+        refreshTimer = timer
+    }
+
+    private func stopRefreshTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
     /// Rebuilds the QR off the main thread and publishes only when the payload
-    /// actually changed.
+    /// actually changed. The payload string is compared BEFORE rasterizing:
+    /// a tick that resolves the same hosts/token skips the CoreImage render
+    /// entirely instead of rasterizing an identical QR every five seconds.
     private func refreshQR() {
         let port = settings.port
         let name = macName ?? "Mac"
@@ -1685,6 +1796,10 @@ struct WirelessSection: View {
         let liveToken = (NSApp.delegate as? AppDelegate)?.streamingServer?.expectedAuthToken
         qrRequest += 1
         let request = qrRequest
+        // Snapshot of the payload the view currently shows (read on the main
+        // thread, where `refreshQR` is called). Compared against the freshly
+        // built payload in the background BEFORE any CoreImage raster work.
+        let previousPayload = renderedPayload
         DispatchQueue.global(qos: .userInitiated).async {
             let token = liveToken ?? WirelessAuth.loadOrCreate()
             let hosts = LANAddressResolver.preferredHosts()
@@ -1697,12 +1812,27 @@ struct WirelessSection: View {
                     alternateHosts: Array(hosts.dropFirst())
                 )
             }
+            // Compare first, rasterize only on change: an unchanged payload
+            // skips the CoreImage render entirely (`raster` stays nil and the
+            // main-thread publish below treats it as "unchanged", not failed).
+            let payloadUnchanged = payload != nil && payload == previousPayload
             // CoreImage work and the raster both belong off the main thread; the
             // NSImage itself is created there too, since it is only a cheap
             // wrapper around the already-rasterised bitmap.
-            let raster = payload.flatMap { QRRenderer.renderCGImage(url: $0, size: Self.qrSize) }
+            let raster = payloadUnchanged
+                ? nil
+                : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: Self.qrSize) }
             DispatchQueue.main.async {
                 guard qrRequest == request else { return }
+                if payloadUnchanged {
+                    // Already showing exactly this QR; nothing to publish.
+                    // If an interleaved refresh cleared the image meanwhile
+                    // (live state no longer matches), drop the payload marker
+                    // so the next tick rebuilds instead of skipping forever.
+                    if payload == self.renderedPayload, self.qrImage != nil { return }
+                    self.renderedPayload = nil
+                    return
+                }
                 guard let payload, let raster else {
                     self.renderedPayload = nil
                     self.qrImage = nil

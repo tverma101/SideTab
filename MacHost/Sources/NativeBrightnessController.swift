@@ -8,18 +8,29 @@ import Foundation
 /// event tap. Brightness changes are explicit menu interactions, so keeping
 /// the hot path to one persisted byte and one control-channel message avoids
 /// adding input-monitoring overhead to the streaming app.
+///
+/// Drag efficiency: `setLevel` updates the in-memory level and notifies the
+/// live stream immediately (the slider label stays responsive), but the
+/// `UserDefaults` write is debounced — a continuous drag used to rewrite the
+/// plist on every tick. `flushPersistedLevel()` writes synchronously for
+/// mouse-up / termination paths.
 final class NativeBrightnessController {
     static let defaultsKey = "SideScreen_virtualBrightness"
     static let maximumLevel: Int = 255
     static let minimumLevel: Int = 8
+    /// Quiet period after the last `setLevel` before the debounced persist.
+    static let persistDebounceSeconds: TimeInterval = 0.3
 
     var onBrightness: ((UInt8) -> Void)?
 
     private let lock = NSLock()
+    private let defaults: UserDefaults
     private var currentLevel: Int
+    private var pendingPersist: DispatchWorkItem?
 
-    init() {
-        currentLevel = Self.persistedLevel
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.currentLevel = Self.level(from: defaults)
     }
 
     var level: UInt8 {
@@ -28,13 +39,16 @@ final class NativeBrightnessController {
         return UInt8(currentLevel)
     }
 
-    static var persistedLevel: Int {
-        let defaults = UserDefaults.standard
+    static func level(from defaults: UserDefaults) -> Int {
         guard defaults.object(forKey: defaultsKey) != nil else {
             return maximumLevel
         }
         let saved = defaults.integer(forKey: defaultsKey)
         return clampedLevel(saved == 0 ? maximumLevel : saved)
+    }
+
+    static var persistedLevel: Int {
+        level(from: .standard)
     }
 
     static func clampedLevel(_ rawLevel: Int) -> Int {
@@ -50,7 +64,9 @@ final class NativeBrightnessController {
         return UInt8(clampedLevel(raw))
     }
 
-    /// Apply a value from the menu bar and notify the active stream.
+    /// Apply a value from the menu bar and notify the active stream. The
+    /// UserDefaults write is debounced (see `flushPersistedLevel()`), so a
+    /// drag does not rewrite the plist per tick.
     @discardableResult
     func setLevel(_ level: UInt8) -> UInt8 {
         let value = Self.clampedLevel(Int(level))
@@ -60,7 +76,7 @@ final class NativeBrightnessController {
         changed = value != currentLevel
         if changed {
             currentLevel = value
-            UserDefaults.standard.set(value, forKey: Self.defaultsKey)
+            schedulePersistLocked()
         }
         lock.unlock()
 
@@ -68,6 +84,31 @@ final class NativeBrightnessController {
             onBrightness?(UInt8(value))
         }
         return UInt8(value)
+    }
+
+    /// Write the current level to UserDefaults now, cancelling any pending
+    /// debounced write. Call on slider mouse-up and before termination so
+    /// the last drag position is never lost to the debounce window.
+    func flushPersistedLevel() {
+        lock.lock()
+        pendingPersist?.cancel()
+        pendingPersist = nil
+        defaults.set(currentLevel, forKey: Self.defaultsKey)
+        lock.unlock()
+    }
+
+    /// Must be called with `lock` held.
+    private func schedulePersistLocked() {
+        pendingPersist?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.pendingPersist = nil
+            self.defaults.set(self.currentLevel, forKey: Self.defaultsKey)
+            self.lock.unlock()
+        }
+        pendingPersist = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.persistDebounceSeconds, execute: work)
     }
 
     /// Replay the persisted value after a new Android client connects.

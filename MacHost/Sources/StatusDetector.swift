@@ -76,19 +76,20 @@ enum StatusDetector {
     /// unplugged tablet need different fixes.
     static func usbDeviceStatus() -> ADBUSBDeviceStatus {
         guard !wirelessModeActive else { return .notDetected }
-        guard let adbPath = adbExecutablePath() else { return .notDetected }
-        guard let result = ADBCommandRunner.run(adbPath, arguments: ["devices", "-l"]),
-              result.succeeded else { return .serverUnreachable }
-        return usbDeviceStatus(from: result.output)
+        guard adbExecutablePath() != nil else { return .notDetected }
+        guard let output = adbDevicesOutput() else { return .serverUnreachable }
+        return usbDeviceStatus(from: output)
     }
 
     static func physicalUSBSerialsForPresence() -> [String]? {
-        guard !wirelessModeActive, let output = adbDevicesOutput() else { return nil }
+        // Presence is a safety probe (it retires a wired client), so it always
+        // pays for a fresh `adb devices` instead of the 3 s cached output.
+        guard !wirelessModeActive, let output = adbDevicesOutput(allowCached: false) else { return nil }
         return physicalUSBSerialsForPresence(from: output)
     }
 
     static func physicalUSBClientSerial(videoPort: Int) -> String? {
-        guard !wirelessModeActive, let output = adbDevicesOutput() else { return nil }
+        guard !wirelessModeActive, let output = adbDevicesOutput(allowCached: false) else { return nil }
         return physicalUSBClientSerial(from: output, videoPort: videoPort) {
             reverseListOutput(serial: $0, allowCached: false)
         }
@@ -137,11 +138,42 @@ enum StatusDetector {
         return .notDetected
     }
 
-    private static func adbDevicesOutput() -> String? {
+    /// `adb devices -l` output, cached briefly under a lock. The status tick
+    /// probes every 2 s and the reverse-mapping checks ask back-to-back;
+    /// sharing one subprocess across a 3 s window halves the spawns without
+    /// making the checklist lie for long. Failures are never cached: a wedged
+    /// server must read as unreachable on the very next tick, not for a whole
+    /// TTL. Presence/repair callers pass `allowCached: false` for a fresh run.
+    static let devicesOutputCacheTTL: TimeInterval = 3
+    private static let devicesOutputCacheLock = NSLock()
+    private static var cachedDevicesOutput: String?
+    private static var lastDevicesOutputCheck: Date = .distantPast
+
+    private static func adbDevicesOutput(allowCached: Bool = true) -> String? {
+        if allowCached {
+            devicesOutputCacheLock.lock()
+            let cached = cachedDevicesOutput
+            let fresh = Date().timeIntervalSince(lastDevicesOutputCheck) < devicesOutputCacheTTL
+            devicesOutputCacheLock.unlock()
+            if fresh, let cached {
+                return cached
+            }
+        }
         guard let adbPath = adbExecutablePath() else { return nil }
         guard let result = ADBCommandRunner.run(adbPath, arguments: ["devices", "-l"]),
               result.succeeded else { return nil }
+        devicesOutputCacheLock.lock()
+        cachedDevicesOutput = result.output
+        lastDevicesOutputCheck = Date()
+        devicesOutputCacheLock.unlock()
         return result.output
+    }
+
+    static func invalidateDevicesOutputCache() {
+        devicesOutputCacheLock.lock()
+        cachedDevicesOutput = nil
+        lastDevicesOutputCheck = .distantPast
+        devicesOutputCacheLock.unlock()
     }
 
     /// Parse `adb devices -l` and keep only ready transports with a `usb:`
@@ -220,19 +252,33 @@ enum StatusDetector {
     private static var cachedAdbPath: String?
     private static var lastAdbCacheCheck: Date = .distantPast
     private static let adbPathCacheLock = NSLock()
+    /// How long a resolved (or missing) adb path is trusted. PATH resolution
+    /// runs `which adb` on a miss, so re-resolving every few seconds — as the
+    /// old 5 s TTL did on the status tick — kept a subprocess alive for no
+    /// benefit: installs/uninstalls are rare, and the manual repair path
+    /// invalidates explicitly.
+    static let adbPathCacheTTL: TimeInterval = 60
+
+    static func invalidateADBPathCache() {
+        adbPathCacheLock.lock()
+        cachedAdbPath = nil
+        lastAdbCacheCheck = .distantPast
+        adbPathCacheLock.unlock()
+    }
 
     /// Resolve the same preferred ADB binary used by the command-line install
     /// helpers. Android Studio's SDK platform-tools win over an older
     /// Homebrew copy so device discovery, install, and reverse forwarding all
     /// share one ADB server/version.
     static func adbExecutablePath() -> String? {
-        // Re-resolve every 5 s so install/uninstall is reflected.
+        // Re-resolve after the TTL so install/uninstall is reflected; the
+        // manual repair path invalidates immediately.
         let now = Date()
         adbPathCacheLock.lock()
         let cached = cachedAdbPath
         let lastCheck = lastAdbCacheCheck
         adbPathCacheLock.unlock()
-        if now.timeIntervalSince(lastCheck) < 5.0 {
+        if now.timeIntervalSince(lastCheck) < adbPathCacheTTL {
             return cached
         }
         var candidatePaths: [String] = []

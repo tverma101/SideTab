@@ -58,7 +58,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Used to snapshot the disconnect time and identify the live paired-device row.
     private var currentWirelessDevice: String?
     private var cancellables = Set<AnyCancellable>()
-    private var statusRefreshTimer: Timer?
+    /// Owned by `updateStatusRefreshTimer()`: armed only while the settings
+    /// window is visible or the server is running, so a menu-bar-resident,
+    /// stopped host has no 2 s wakeups at all. Internal (not private) so the
+    /// lifecycle tests can observe it.
+    var statusRefreshTimer: Timer?
+    private var screenParametersObserver: NSObjectProtocol?
+    /// Per-session `CGDisplayBounds` cache (invalidated on screen-parameter
+    /// changes and server teardown) instead of WindowServer IPC per
+    /// touch/stylus event at 120–240 Hz.
+    let displayBoundsCache = DisplayBoundsCache()
+    /// Off-main surface probe (screen-recording preflight, accessibility
+    /// trust, LAN address) replacing those synchronous calls on the 2 s
+    /// main-actor tick. Generation-fenced and single-flight like the other
+    /// background probes; cadence-gated to 10 s plus window-present forces.
+    private var surfaceProbeInFlight = false
+    private var surfaceProbeStartedAt: Date?
+    private var surfaceProbeGeneration: UInt64 = 0
+    private var pendingForcedSurfaceProbe = false
+    private var lastSurfaceProbeAt: ContinuousClock.Instant?
+    /// Off-main IOKit registry scans replacing synchronous
+    /// `registryAttachments()` walks on the main actor (disconnect detection
+    /// while connected, replug detection while disconnected). Single-flight
+    /// with generation + state fences so probes cannot pile up even after a
+    /// watchdog restart.
+    private var registryProbeInFlight = false
+    private var registryProbeStartedAt: Date?
+    private var registryProbeGeneration: UInt64 = 0
+    private var replugProbeInFlight = false
+    private var replugProbeStartedAt: Date?
+    private var replugProbeGeneration: UInt64 = 0
+    /// Latest rounded performance sample captured while the Settings window
+    /// may be hidden, so opening Settings mid-stream populates immediately.
+    private var latestPerformanceSample: (fps: Double, bitrate: Double)?
     private var lastBackgroundStatusRefreshNs: UInt64 = 0
     private var usbPresenceSession: StreamingServer.SessionEvent?
     private var usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -131,14 +163,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             await checkPermissions()
         }
 
-        // Periodic status refresh for the per-mode checklist (ADB / WiFi / Listening IP).
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshStatusIndicators()
-            }
+        // Periodic status refresh for the per-mode checklist (ADB / WiFi /
+        // Listening IP). Armed only while there is work for it (window
+        // visible or server running) — see `updateStatusRefreshTimer()`.
+        Task { @MainActor [weak self] in
+            self?.updateStatusRefreshTimer()
         }
-        timer.tolerance = 0.5
-        statusRefreshTimer = timer
+        // Cached display bounds must not outlive a display reconfiguration.
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.displayBoundsCache.invalidate()
+        }
         // Initial refresh so the UI isn't blank for 2 seconds.
         Task { @MainActor in
             refreshStatusIndicators()
@@ -184,7 +222,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    private func refreshStatusIndicators() {
+    private func refreshStatusIndicators(forceSurfaceProbe: Bool = false) {
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
         let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
@@ -192,13 +230,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             probeUSBPhysicalPresenceIfDue(server: server)
             repairMissingUSBControl(server: server)
         }
+        // Replug detection runs every tick (it is the background self-heal for
+        // a re-cabled tablet), but the IOKit registry walk itself is off-main
+        // and single-flight — see `startReplugRegistryProbeIfNeeded`.
         if settings.connectionMode == .usb, !runtime.clientConnected, usbReplugDetectionArmed,
-           let serial = usbPresencePolicy.boundSerial, let oldID = usbPresencePolicy.boundRegistryID,
-           let attachments = USBPhysicalPresencePolicy.registryAttachments(),
-           attachments.contains(where: { $0.key != oldID && $0.value == serial }) {
-            usbReplugDetectionArmed = false
-            usbReplugRecoveryUntil = .now + .seconds(8)
-            lastBackgroundStatusRefreshNs = 0
+           let serial = usbPresencePolicy.boundSerial, let oldID = usbPresencePolicy.boundRegistryID {
+            startReplugRegistryProbeIfNeeded(serial: serial, oldRegistryID: oldID)
         }
 
         // A hidden, disconnected service still checks for a replug so it can
@@ -219,26 +256,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             lastBackgroundStatusRefreshNs = now
         }
 
-        // Keep the inline permission state current after the user returns from
-        // System Settings, without generating another native prompt.
-        let screenRecordingAllowed = CGPreflightScreenCaptureAccess()
-        if runtime.hasScreenRecordingPermission != screenRecordingAllowed {
-            runtime.hasScreenRecordingPermission = screenRecordingAllowed
+        // Permission/LAN surface state (screen-recording preflight,
+        // accessibility trust, LAN address) refreshes off the main actor at
+        // a 10 s cadence, forced immediately when the settings window is
+        // presented. None of the three needs 2 s freshness, and none of them
+        // should pay TCC/interface IPC on the main-actor tick.
+        let cadenceDue = lastSurfaceProbeAt.map { ContinuousClock.now - $0 >= .seconds(10) } ?? true
+        let surfaceProbeDue = forceSurfaceProbe || cadenceDue
+        if surfaceProbeDue {
+            startSurfaceProbeIfNeeded(forced: forceSurfaceProbe)
         }
-        let trusted = AXIsProcessTrusted()
-        accessibilityTrusted = trusted
-        if runtime.hasAccessibilityPermission != trusted {
-            runtime.hasAccessibilityPermission = trusted
-        }
-        if trusted { accessibilityWarningShown = false }
-
-        // LANAddressResolver already does the interface walk needed by both
-        // wireless status fields. Resolve once instead of running getifaddrs()
-        // twice every two seconds.
-        let lanAddress = LANAddressResolver.primaryHost()
-        let wifiUp = lanAddress != nil
-        if runtime.wifiConnected != wifiUp { runtime.wifiConnected = wifiUp }
-        if runtime.listeningAddress != lanAddress { runtime.listeningAddress = lanAddress }
 
         // Wireless streaming never needs ADB. Avoid spawning the detached USB
         // checklist task (and avoid PATH/which work in adbInstalled) on every
@@ -320,18 +347,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    private func probeUSBPhysicalPresenceIfDue(server: StreamingServer) {
+    private func probeUSBPhysicalPresenceIfDue(server: StreamingServer, allowRegistryProbe: Bool = true) {
         let snapshot = server.currentSessionSnapshot()
         guard snapshot.live else { return }
         let event = StreamingServer.SessionEvent(serverID: snapshot.serverID, sessionGeneration: snapshot.generation)
         guard event == usbPresenceSession else { return }
 
-        if usbPresencePolicy.boundRegistryID != nil,
-           let attachments = USBPhysicalPresencePolicy.registryAttachments() {
-            if usbPresencePolicy.registryAttachmentWasRemoved(from: attachments) {
-                debugLog("USB registry attachment removed; retiring the wired client")
-                server.disconnectClientForTransportLoss(expected: event)
-            }
+        // A known registry attachment is cheaper and more stable than `adb
+        // devices` every ten seconds. The walk runs off-main and
+        // single-flight (`startRegistryProbeIfNeeded`); when the registry
+        // enumeration itself fails, its completion falls back here with
+        // `allowRegistryProbe: false` so the adb presence probe below still
+        // provides the evidence, exactly as before.
+        if allowRegistryProbe, usbPresencePolicy.boundRegistryID != nil {
+            startRegistryProbeIfNeeded(server: server, event: event)
             return
         }
 
@@ -362,6 +391,159 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    /// Off-main IOKit registry walk for the connected-client removal check.
+    /// Single-flight (with the usual stale watchdog) and fenced on the bound
+    /// registry ID + session event, so a late completion from a previous
+    /// binding cannot retire the current client. A nil enumeration (IOKit
+    /// walk failed) falls back to the adb presence probe, as before.
+    @MainActor
+    private func startRegistryProbeIfNeeded(server: StreamingServer, event: StreamingServer.SessionEvent) {
+        if registryProbeInFlight {
+            guard BackgroundProbeWatchdog.isStale(startedAt: registryProbeStartedAt, now: Date()) else { return }
+            debugLog("⏱️ USB registry probe watchdog fired — the previous walk never returned")
+            registryProbeGeneration &+= 1
+        }
+        guard let boundID = usbPresencePolicy.boundRegistryID else { return }
+        registryProbeInFlight = true
+        registryProbeStartedAt = Date()
+        registryProbeGeneration &+= 1
+        let generation = registryProbeGeneration
+        Task.detached(priority: .utility) { [weak self, weak server] in
+            let attachments = USBPhysicalPresencePolicy.registryAttachments()
+            await MainActor.run { [weak self, weak server] in
+                guard let self, self.registryProbeGeneration == generation else { return }
+                self.registryProbeInFlight = false
+                self.registryProbeStartedAt = nil
+                guard let server, self.streamingServer === server,
+                      self.settings.connectionMode == .usb,
+                      self.usbPresenceSession == event,
+                      server.currentSessionEvent() == event,
+                      self.usbPresencePolicy.boundRegistryID == boundID else { return }
+                guard let attachments else {
+                    self.probeUSBPhysicalPresenceIfDue(server: server, allowRegistryProbe: false)
+                    return
+                }
+                if self.usbPresencePolicy.registryAttachmentWasRemoved(from: attachments) {
+                    debugLog("USB registry attachment removed; retiring the wired client")
+                    server.disconnectClientForTransportLoss(expected: event)
+                }
+            }
+        }
+    }
+
+    /// Off-main IOKit registry walk for the disconnected replug check.
+    /// Single-flight with generation + bound serial/registry-ID fences: the
+    /// completion only arms the recovery window if the binding it probed is
+    /// still the live one and a *new* attachment for the same serial appeared.
+    @MainActor
+    private func startReplugRegistryProbeIfNeeded(serial: String, oldRegistryID: UInt64) {
+        if replugProbeInFlight {
+            guard BackgroundProbeWatchdog.isStale(startedAt: replugProbeStartedAt, now: Date()) else { return }
+            debugLog("⏱️ USB replug registry probe watchdog fired — the previous walk never returned")
+            replugProbeGeneration &+= 1
+        }
+        replugProbeInFlight = true
+        replugProbeStartedAt = Date()
+        replugProbeGeneration &+= 1
+        let generation = replugProbeGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let attachments = USBPhysicalPresencePolicy.registryAttachments()
+            await MainActor.run { [weak self] in
+                guard let self, self.replugProbeGeneration == generation else { return }
+                self.replugProbeInFlight = false
+                self.replugProbeStartedAt = nil
+                guard self.usbReplugDetectionArmed,
+                      self.usbPresencePolicy.boundSerial == serial,
+                      self.usbPresencePolicy.boundRegistryID == oldRegistryID,
+                      !self.runtime.clientConnected,
+                      let attachments,
+                      attachments.contains(where: { $0.key != oldRegistryID && $0.value == serial }) else { return }
+                self.usbReplugDetectionArmed = false
+                self.usbReplugRecoveryUntil = .now + .seconds(8)
+                self.lastBackgroundStatusRefreshNs = 0
+            }
+        }
+    }
+
+    /// Off-main permission/LAN surface probe (screen-recording preflight,
+    /// accessibility trust, LAN address). Generation-fenced and
+    /// single-flight; the 10 s cadence is enforced by the caller via
+    /// `lastSurfaceProbeAt`, stamped when the probe starts.
+    @MainActor
+    private func startSurfaceProbeIfNeeded(forced: Bool = false) {
+        if surfaceProbeInFlight {
+            guard BackgroundProbeWatchdog.isStale(startedAt: surfaceProbeStartedAt, now: Date()) else {
+                if forced { pendingForcedSurfaceProbe = true }
+                return
+            }
+            debugLog("⏱️ Surface probe watchdog fired — the previous probe never returned")
+            surfaceProbeGeneration &+= 1
+        }
+        pendingForcedSurfaceProbe = false
+        surfaceProbeInFlight = true
+        surfaceProbeStartedAt = Date()
+        surfaceProbeGeneration &+= 1
+        let generation = surfaceProbeGeneration
+        lastSurfaceProbeAt = .now
+        Task.detached(priority: .utility) { [weak self] in
+            let screenRecordingAllowed = CGPreflightScreenCaptureAccess()
+            let trusted = AXIsProcessTrusted()
+            let lanAddress = LANAddressResolver.primaryHost()
+            await MainActor.run { [weak self] in
+                guard let self, self.surfaceProbeGeneration == generation else { return }
+                self.surfaceProbeInFlight = false
+                self.surfaceProbeStartedAt = nil
+                if self.runtime.hasScreenRecordingPermission != screenRecordingAllowed {
+                    self.runtime.hasScreenRecordingPermission = screenRecordingAllowed
+                }
+                self.accessibilityTrusted = trusted
+                if self.runtime.hasAccessibilityPermission != trusted {
+                    self.runtime.hasAccessibilityPermission = trusted
+                }
+                if trusted { self.accessibilityWarningShown = false }
+                let wifiUp = lanAddress != nil
+                if self.runtime.wifiConnected != wifiUp { self.runtime.wifiConnected = wifiUp }
+                if self.runtime.listeningAddress != lanAddress { self.runtime.listeningAddress = lanAddress }
+                if self.pendingForcedSurfaceProbe {
+                    self.pendingForcedSurfaceProbe = false
+                    self.startSurfaceProbeIfNeeded(forced: false)
+                }
+            }
+        }
+    }
+
+    /// The 2 s status timer exists only while it has work: the settings
+    /// window is visible (2 s checklist cadence) or the server is running
+    /// (background replug/presence self-heal at the throttled 10 s checklist
+    /// cadence inside `refreshStatusIndicators`). Menu-bar resident and
+    /// stopped, it owns no timer — zero idle wakeups.
+    @MainActor
+    func updateStatusRefreshTimer() {
+        if runtime.isRunning || settingsWindow?.window?.isVisible == true {
+            startStatusRefreshTimerIfNeeded()
+        } else {
+            stopStatusRefreshTimerIfNeeded()
+        }
+    }
+
+    @MainActor
+    func startStatusRefreshTimerIfNeeded() {
+        guard statusRefreshTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshStatusIndicators()
+            }
+        }
+        timer.tolerance = 0.5
+        statusRefreshTimer = timer
+    }
+
+    @MainActor
+    func stopStatusRefreshTimerIfNeeded() {
+        statusRefreshTimer?.invalidate()
+        statusRefreshTimer = nil
     }
 
     @MainActor
@@ -442,6 +624,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             runtime.usbRepairResult = "The USB bridge is working — the tablet is streaming. Nothing to repair."
             return
         }
+        // Repair is exactly when cached adb state must not be trusted: force
+        // the next probes to re-resolve the executable and re-run `adb
+        // devices` instead of serving the 60 s / 3 s caches.
+        StatusDetector.invalidateADBPathCache()
+        StatusDetector.invalidateDevicesOutputCache()
         runtime.usbRepairInFlight = true
         usbRepairStartedAt = Date()
         usbRepairGeneration &+= 1
@@ -526,15 +713,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Observer for bitrate/quality changes (when Gaming Boost is off)
+        // Observer for bitrate/quality changes (when Gaming Boost is off).
+        // Debounced + de-duplicated: a slider drag used to reconfigure the
+        // encoder on every published tick; 200 ms of quiet settles it once.
         Publishers.CombineLatest(settings.$bitrate, settings.$quality)
             .dropFirst()
-            .sink { [weak self] bitrate, quality in
+            .map { BitrateQualitySettings(bitrate: $0.0, quality: $0.1) }
+            .removeDuplicates()
+            .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+            .sink { [weak self] pair in
                 guard let self = self, self.runtime.isRunning, !self.settings.gamingBoost else { return }
-                print("⚙️ Settings updated: \(bitrate)Mbps, \(quality)")
+                debugLog("⚙️ Settings updated: \(pair.bitrate)Mbps, \(pair.quality)")
                 self.screenCapture?.updateEncoderSettings(
-                    bitrateMbps: bitrate,
-                    quality: quality,
+                    bitrateMbps: pair.bitrate,
+                    quality: pair.quality,
                     gamingBoost: false
                 )
             }
@@ -640,6 +832,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupSettingsWindow() {
         settingsWindow = SettingsWindowController(settings: settings, runtime: runtime, performance: performance)
+        // The settings window owns no status timer of its own: presenting it
+        // re-arms the 2 s refresh, and detaching its hosting view on
+        // close/order-out stops the timer again when the server is stopped.
+        // While the server runs the timer stays armed either way (background
+        // replug self-heal).
+        settingsWindow?.onWindowPresented = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.runtime.clientConnected, let sample = self.latestPerformanceSample {
+                    if self.performance.currentFPS != sample.fps {
+                        self.performance.currentFPS = sample.fps
+                    }
+                    if self.performance.currentBitrate != sample.bitrate {
+                        self.performance.currentBitrate = sample.bitrate
+                    }
+                }
+                self.updateStatusRefreshTimer()
+            }
+        }
+        settingsWindow?.onWindowHidden = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.updateStatusRefreshTimer()
+            }
+        }
 
         settings.onToggleServer = { [weak self] in
             // The `self` binding must not outlive the hop: a `guard let self`
@@ -681,7 +897,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.present()
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor [weak self] in
-            self?.refreshStatusIndicators()
+            // Window-present refresh: force the off-main surface probe so a
+            // permission toggle made in System Settings shows up at once.
+            self?.refreshStatusIndicators(forceSurfaceProbe: true)
         }
     }
 
@@ -1100,9 +1318,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
                     self.releaseActiveInput()
+                    // Event-driven idle pause: arm the one-shot grace timer
+                    // now instead of polling for the disconnect every 2 s.
+                    self.idleSleepMonitor?.noteClientDisconnected()
                     self.nightShiftMirror.clientDisconnected(sessionGeneration: event.sessionGeneration)
                     self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
+                    self.latestPerformanceSample = nil
                     if sessionMode == .usb {
                         self.usbReplugDetectionArmed = self.usbPresencePolicy.boundRegistryID != nil
                     }
@@ -1132,8 +1354,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
-                    self.performance.currentFPS = fps
-                    self.performance.currentBitrate = mbps
+                    // Gate + coalesce: a hidden settings window renders none
+                    // of these numbers, so publishing at stats cadence only
+                    // woke SwiftUI to redraw invisible text. Rounding to 0.1
+                    // plus inequality guards drops the redundant publishes
+                    // that remain while visible. Disconnect/teardown zeroing
+                    // elsewhere stays unconditional.
+                    let roundedFPS = Self.roundedPerformanceValue(fps)
+                    let roundedBitrate = Self.roundedPerformanceValue(mbps)
+                    self.latestPerformanceSample = (roundedFPS, roundedBitrate)
+                    guard self.settingsWindow?.window?.isVisible == true else { return }
+                    if self.performance.currentFPS != roundedFPS {
+                        self.performance.currentFPS = roundedFPS
+                    }
+                    if self.performance.currentBitrate != roundedBitrate {
+                        self.performance.currentBitrate = roundedBitrate
+                    }
                 }
             }
 
@@ -1216,6 +1452,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let committed = await MainActor.run { () -> Bool in
                 guard self.startGeneration.isCurrent(token) else { return false }
                 runtime.isRunning = true
+                // A running server earns its status timer even with the
+                // settings window hidden (background replug self-heal).
+                self.updateStatusRefreshTimer()
                 if sessionMode == .usb {
                     self.lastBackgroundStatusRefreshNs = 0
                     self.refreshStatusIndicators()
@@ -1319,6 +1558,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusRefreshGeneration &+= 1
         statusRefreshInFlight = false
         statusRefreshStartedAt = nil
+        registryProbeGeneration &+= 1
+        registryProbeInFlight = false
+        registryProbeStartedAt = nil
+        replugProbeGeneration &+= 1
+        replugProbeInFlight = false
+        replugProbeStartedAt = nil
+        latestPerformanceSample = nil
         usbPresenceSession = nil
         usbPresenceProbeInFlight = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -1334,6 +1580,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         performance.currentFPS = 0
         performance.currentBitrate = 0
         persistWirelessDeviceDisconnect()
+        // Session over: cached display bounds and (when the settings window
+        // is hidden) the status timer both end here.
+        displayBoundsCache.invalidate()
+        updateStatusRefreshTimer()
     }
 
     /// StreamingServer.stop() does not report onClientDisconnected, so a quit,
@@ -1423,6 +1673,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return trusted
     }
 
+    /// Performance stats publish at 0.1 resolution: finer digits churn
+    /// SwiftUI without ever being readable at menu-bar size.
+    static func roundedPerformanceValue(_ value: Double) -> Double {
+        (value * 10).rounded() / 10
+    }
+
+    /// Display bounds via the per-session cache instead of a WindowServer
+    /// IPC on every touch/stylus event (120–240 Hz while a finger is down).
+    private func cachedDisplayBounds(for displayID: CGDirectDisplayID) -> CGRect {
+        displayBoundsCache.bounds(for: displayID)
+    }
+
     // MARK: - Touch Entry Point
 
     func handleTouch(x: Float, y: Float, action: Int, pointerCount: Int = 1, x2: Float = 0, y2: Float = 0) {
@@ -1456,7 +1718,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard let displayID = virtualDisplayManager?.displayID else { return }
-        let bounds = CGDisplayBounds(displayID)
+        let bounds = cachedDisplayBounds(for: displayID)
         guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return }
 
         let p1 = CGPoint(
@@ -1497,7 +1759,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard let displayID = virtualDisplayManager?.displayID else { return }
-        let bounds = CGDisplayBounds(displayID)
+        let bounds = cachedDisplayBounds(for: displayID)
         guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return }
         let point = CGPoint(
             x: bounds.origin.x + CGFloat(event.x.clampedUnit) * bounds.width,
@@ -1930,6 +2192,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         momentumTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
             self?.momentumTick()
         }
+        momentumTimer?.tolerance = 0.004
     }
 
     private func momentumTick() {
@@ -1972,6 +2235,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // for the whole termination sequence.
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = nil
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+            self.screenParametersObserver = nil
+        }
+        // Flush any debounced brightness persist so the last drag position
+        // is not lost to the debounce window on quit.
+        nativeBrightness?.flushPersistedLevel()
 
         // Hand the tablet its own Eye comfort settings back before quitting.
         nightShiftMirror.releaseForTermination()
@@ -2299,6 +2569,46 @@ final class DisplayTransformStore: @unchecked Sendable {
             flipHorizontal: flipHorizontal,
             flipVertical: flipVertical
         ))
+    }
+}
+
+/// Value type for the debounced bitrate/quality Combine pipeline, so
+/// `removeDuplicates()` can drop slider ticks that do not change the pair.
+private struct BitrateQualitySettings: Equatable {
+    let bitrate: Int
+    let quality: String
+}
+
+/// Per-session cache of `CGDisplayBounds` for the active virtual display.
+/// Touch/stylus handlers run on StreamingServer queues at up to 240 Hz, so
+/// the cache is lock-guarded and keyed by display ID; it is invalidated on
+/// `NSApplication.didChangeScreenParametersNotification` and at server
+/// teardown. Only usable bounds are cached — a transient null while a
+/// display is coming up must retry the IPC next event, not latch.
+final class DisplayBoundsCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedDisplayID: CGDirectDisplayID = 0
+    private var cachedBounds: CGRect?
+
+    func bounds(for displayID: CGDirectDisplayID) -> CGRect {
+        lock.lock()
+        defer { lock.unlock() }
+        if cachedDisplayID == displayID, let cachedBounds {
+            return cachedBounds
+        }
+        let bounds = CGDisplayBounds(displayID)
+        if !bounds.isNull, bounds.width > 0, bounds.height > 0 {
+            cachedDisplayID = displayID
+            cachedBounds = bounds
+        }
+        return bounds
+    }
+
+    func invalidate() {
+        lock.lock()
+        cachedDisplayID = 0
+        cachedBounds = nil
+        lock.unlock()
     }
 }
 

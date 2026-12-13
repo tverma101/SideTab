@@ -175,7 +175,7 @@ class VirtualDisplayManager {
             to: display
         )
         state.withLock { $0.mirroringEnabled = false }
-        print("✅ Extend mode enabled (mirror disabled)")
+        debugLog("✅ Extend mode enabled (mirror disabled)")
     }
 
     private func applyMirroring(_ mirrorOf: CGDirectDisplayID, action: String, to display: CGVirtualDisplay) throws {
@@ -247,7 +247,7 @@ class VirtualDisplayManager {
             throw VirtualDisplayError.configurationFailed("Failed to complete configuration: \(completeResult)")
         }
 
-        print("📍 Display position set to (\(x), \(y))")
+        debugLog("📍 Display position set to (\(x), \(y))")
     }
 
     /// Save current display position to UserDefaults
@@ -257,7 +257,7 @@ class VirtualDisplayManager {
         defaults.set(Int(position.x), forKey: "SideScreen_positionX")
         defaults.set(Int(position.y), forKey: "SideScreen_positionY")
         defaults.set(true, forKey: "SideScreen_hasPosition")
-        print("💾 Saved display position: (\(Int(position.x)), \(Int(position.y)))")
+        debugLog("💾 Saved display position: (\(Int(position.x)), \(Int(position.y)))")
     }
 
     /// Restore saved display position
@@ -269,7 +269,7 @@ class VirtualDisplayManager {
 
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: "SideScreen_hasPosition") else {
-            print("📍 No saved display position found")
+            debugLog("📍 No saved display position found")
             return
         }
 
@@ -287,14 +287,14 @@ class VirtualDisplayManager {
         let physicalBounds: [CGRect]
         switch queryPhysicalBounds(excluding: virtual) {
         case .unavailable(let error):
-            print("⚠️  Skipping saved position restore — online display list unavailable: \(error)")
+            debugLog("⚠️  Skipping saved position restore — online display list unavailable: \(error)")
             return
         case .bounds(let bounds):
             physicalBounds = bounds
         }
 
         if physicalBounds.isEmpty {
-            print("🛟 Headless — the virtual display keeps the main slot; saved position (\(x), \(y)) not applied")
+            debugLog("🛟 Headless — the virtual display keeps the main slot; saved position (\(x), \(y)) not applied")
             return
         }
 
@@ -308,15 +308,15 @@ class VirtualDisplayManager {
             virtualSize: size,
             physicalBounds: physicalBounds
         ) else {
-            print("🛟 Skipping saved position (\(x), \(y)) — it no longer adjoins any attached display")
+            debugLog("🛟 Skipping saved position (\(x), \(y)) — it no longer adjoins any attached display")
             return
         }
 
         do {
             try setDisplayPosition(x: Int32(clamping: x), y: Int32(clamping: y))
-            print("📍 Restored display position: (\(x), \(y))")
+            debugLog("📍 Restored display position: (\(x), \(y))")
         } catch {
-            print("⚠️  Failed to restore display position: \(error)")
+            debugLog("⚠️  Failed to restore display position: \(error)")
         }
     }
 
@@ -392,7 +392,7 @@ class VirtualDisplayManager {
         guard CGMainDisplayID() == id else { return }
 
         guard !isMirroring(id) else {
-            print("🛟 Skipping re-arrangement — display \(id) is mirroring; moving it would drop the mirror")
+            debugLog("🛟 Skipping re-arrangement — display \(id) is mirroring; moving it would drop the mirror")
             return
         }
 
@@ -401,7 +401,7 @@ class VirtualDisplayManager {
         case .unavailable(let error):
             // Fail closed: an enumeration failure is not evidence that the
             // Mac is headless.
-            print("⚠️  Skipping physical-main guard — online display list unavailable: \(error)")
+            debugLog("⚠️  Skipping physical-main guard — online display list unavailable: \(error)")
             return
         case .online(let ids):
             physicalIDs = ids.filter { isPhysicalDisplay($0, excluding: id) }
@@ -448,12 +448,12 @@ class VirtualDisplayManager {
         }
         guard result == .success else {
             CGCancelDisplayConfiguration(config)
-            print("⚠️  Failed to rearrange displays: \(result)")
+            debugLog("⚠️  Failed to rearrange displays: \(result)")
             return
         }
 
         if CGCompleteDisplayConfiguration(config, .forSession) == .success {
-            print("🛟 Physical display restored as main — virtual display parked beside it")
+            debugLog("🛟 Physical display restored as main — virtual display parked beside it")
         }
     }
 
@@ -539,9 +539,9 @@ class VirtualDisplayManager {
                     action: "release",
                     to: live
                 )
-                print("✅ Mirror mode released before teardown")
+                debugLog("✅ Mirror mode released before teardown")
             } catch {
-                print("⚠️  Failed to release mirror mode before teardown: \(error)")
+                debugLog("⚠️  Failed to release mirror mode before teardown: \(error)")
             }
         }
 
@@ -550,10 +550,10 @@ class VirtualDisplayManager {
         retired.release()
 
         if waitUntilOffline(retired.id) {
-            print("🗑️  Virtual display destroyed")
+            debugLog("🗑️  Virtual display destroyed")
         } else {
-            print("🗑️  Virtual display released, but display \(retired.id) is still online")
-            print("⚠️  A display that has entered a configuration transaction cannot be removed until the process exits — restart to clear it")
+            debugLog("🗑️  Virtual display released, but display \(retired.id) is still online")
+            debugLog("⚠️  A display that has entered a configuration transaction cannot be removed until the process exits — restart to clear it")
         }
     }
 
@@ -669,7 +669,10 @@ enum VirtualDisplayLimits {
     static let minDimension = 64
     static let maxDimension = 16384
     static let minRefreshRate = 1.0
-    static let maxRefreshRate = 960.0
+    /// 240 Hz ceiling: no deployed session samples above it, and accepting a
+    /// stray 960 Hz preference would make WindowServer composite at a rate
+    /// nothing downstream can consume.
+    static let maxRefreshRate = 240.0
 
     /// The descriptor's physical size is the logical desktop at this many
     /// points per inch, and HiDPI packs twice the pixels into the same size.

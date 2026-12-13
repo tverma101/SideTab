@@ -418,8 +418,9 @@ final class NightShiftTabletFilter {
     /// Poll Samsung's own execution log briefly after queueing type 25. This
     /// is bounded, but failure is fail-safe: the user's keys are not rewritten
     /// and the snapshot remains pending for the existing release retry.
-    static let restoreOffPollInterval: TimeInterval = 0.1
-    static let restoreOffPollAttempts = 30
+    /// 0.25 s × 12 keeps the same 3 s ceiling with 60% fewer logcat spawns.
+    static let restoreOffPollInterval: TimeInterval = 0.25
+    static let restoreOffPollAttempts = 12
 
     init(
         listDevices: @escaping () -> String? = NightShiftTabletFilter.adbDevices,
@@ -498,6 +499,14 @@ final class NightShiftTabletFilter {
         let done = DispatchSemaphore(value: 0)
         queue.async { done.signal() }
         return done.wait(timeout: .now() + timeout) == .success
+    }
+
+    /// Invoke `block` after work already queued on the serial filter queue has
+    /// completed, without blocking the caller's thread.
+    func notifyWhenIdle(on callbackQueue: DispatchQueue = .main, _ block: @escaping () -> Void) {
+        queue.async {
+            callbackQueue.async(execute: block)
+        }
     }
 
     private func submit(_ command: Command) {

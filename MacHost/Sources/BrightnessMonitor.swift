@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// BrightnessMonitor — translate BetterDisplay's software-brightness intent for
 /// the SideScreen virtual display into BRIGHT commands on the control channel.
@@ -34,7 +35,16 @@ final class BrightnessMonitor {
     private var baselineTaken = false
     private var lastValue: Double?
     private var lastSentAt: TimeInterval = 0
-    private var timer: Timer?
+    /// Utility-queue stat poll. The `attributesOfItem` stat runs off the main
+    /// run loop; the main actor is only hopped to when the mtime actually
+    /// changes, so an idle menu-bar host pays no main-thread wakeups for a
+    /// file that has not moved.
+    private let pollTimerBox = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+    private var runGeneration: UInt64 = 0
+    /// Last mtime observed by the poll queue. Lock-guarded box because the
+    /// poll handler runs off the main actor (`nonisolated` mutable storage
+    /// is not allowed on an actor-isolated class).
+    private let polledMtimeBox = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
     private var pendingDebounce: DispatchWorkItem?
     private let displayNames: [String]
 
@@ -50,35 +60,63 @@ final class BrightnessMonitor {
         self.displayNames = displayNames
     }
 
-    /// The timer is added to the main run loop, and RunLoop is documented as
-    /// not thread-safe — adding a timer to another thread's run loop can crash.
-    /// Being on the main actor also wakes the loop, so the 3 Hz poll is not
-    /// delayed by a main-loop idle period.
+    deinit {
+        pollTimerBox.withLock { timer in
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    /// Stat-poll on a utility queue with 100 ms leeway (the DispatchSource
+    /// equivalent of the old timer's 0.1 s tolerance). Only a changed mtime
+    /// hops to the main actor to parse and dispatch, so the 3 Hz poll never
+    /// wakes the main run loop for an untouched prefs file.
     func start() {
-        guard timer == nil else { return }
-        let t = Timer(timeInterval: pollS, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.tick()
+        guard pollTimerBox.withLock({ $0 == nil }) else { return }
+        runGeneration &+= 1
+        let gen = runGeneration
+        let path = prefsPath
+        let interval = DispatchTimeInterval.milliseconds(max(50, Int((pollS * 1000).rounded())))
+        let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "BrightnessMonitor.poll", qos: .utility))
+        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
+        source.setEventHandler { [weak self] in
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970
+            else { return }
+            guard let self else { return }
+            let changed = self.polledMtimeBox.withLock { recorded -> Bool in
+                if recorded == mt { return false }
+                recorded = mt
+                return true
+            }
+            guard changed else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.runGeneration == gen,
+                      self.pollTimerBox.withLock({ $0 != nil }) else { return }
+                self.processPrefsChange(mtime: mt)
             }
         }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        pollTimerBox.withLock { $0 = source }
+        source.resume()
         debugLog("BrightnessMonitor: watching \(prefsPath) (poll \(pollS)s)")
     }
 
     /// Also cancels a pending debounced send: without this a slider drag
     /// coalesced just before stop() pushes its value through a stopped server.
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        runGeneration &+= 1
+        pollTimerBox.withLock { timer in
+            timer?.cancel()
+            timer = nil
+        }
         pendingDebounce?.cancel()
         pendingDebounce = nil
     }
 
-    private func tick() {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: prefsPath),
-              let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970
-        else { return }
+    /// Main-actor prefs parse/dispatch for one observed mtime change. The
+    /// poll queue already dedupes unchanged mtimes; `lastMtime` is rechecked
+    /// here so an out-of-order delivery cannot reprocess a stale change.
+    private func processPrefsChange(mtime mt: TimeInterval) {
         if lastMtime == mt { return }
         lastMtime = mt
         guard let dict = parsePrefs() else { return }

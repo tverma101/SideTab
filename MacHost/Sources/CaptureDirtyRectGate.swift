@@ -92,7 +92,6 @@ enum CaptureDirtyRectGate {
         guard let elements = raw as? NSArray else { return nil }
         let array = elements as CFArray
         let count = CFArrayGetCount(array)
-        var changed = false
         for index in 0..<count {
             guard let pointer = CFArrayGetValueAtIndex(array, index) else { return nil }
             let element = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
@@ -105,11 +104,14 @@ enum CaptureDirtyRectGate {
             var rect = CGRect.zero
             // One undecodable element must not be mistaken for "clean".
             guard CGRectMakeWithDictionaryRepresentation(dictionary, &rect) else { return nil }
+            // First changed rect decides the frame. Decoding the remaining
+            // rects cannot change the answer, so stop here instead of paying
+            // for every dictionary on a busy desktop.
             if !rect.isNull && !rect.isEmpty {
-                changed = true
+                return true
             }
         }
-        return changed
+        return false
     }
 
     private static func recordUnknownRepresentation(_ raw: Any) {

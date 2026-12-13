@@ -12,6 +12,14 @@ enum LANAddressResolver {
         let isEstablished: Bool
     }
 
+    /// Short TTL cache for `preferredHosts()`. The status tick and the QR view
+    /// both resolve the LAN address on their own cadences; without the cache
+    /// each call walks `getifaddrs` plus a `getnameinfo` per address. Three
+    /// seconds is far inside the 60 s tenure window below, so the established
+    /// -address ranking is unaffected in any observable way.
+    static let preferredHostsCacheTTL: TimeInterval = 3
+    private static let preferredHostsCache = OSAllocatedUnfairLock<(hosts: [String], resolvedAt: Date)?>(initialState: nil)
+
     /// Recently seen addresses, used to tell a long-lived address from one that
     /// has just appeared.
     private static let recentAddresses = OSAllocatedUnfairLock<[String: Date]>(initialState: [:])
@@ -33,11 +41,22 @@ enum LANAddressResolver {
     /// has just appeared. That keeps the rotating temporary out of the primary
     /// slot (and out of the slot a tablet persists) while it stays a fallback.
     static func preferredHosts() -> [String] {
-        rankedCandidates()
-            .map(\.address)
-            .reduce(into: []) { result, address in
-                if !result.contains(address) { result.append(address) }
-            }
+        if let cached = preferredHostsCache.withLock({ $0 }),
+           Date().timeIntervalSince(cached.resolvedAt) < preferredHostsCacheTTL {
+            return cached.hosts
+        }
+        var hosts: [String] = []
+        for candidate in rankedCandidates() where !hosts.contains(candidate.address) {
+            hosts.append(candidate.address)
+        }
+        preferredHostsCache.withLock { $0 = (hosts: hosts, resolvedAt: Date()) }
+        return hosts
+    }
+
+    /// Drop the cached resolution so the next `preferredHosts()` re-walks the
+    /// interfaces. Used by tests; production callers rely on the TTL.
+    static func invalidatePreferredHostsCache() {
+        preferredHostsCache.withLock { $0 = nil }
     }
 
     static func primaryHost() -> String? {
