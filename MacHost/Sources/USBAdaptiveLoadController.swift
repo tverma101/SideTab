@@ -65,6 +65,9 @@ final class USBAdaptiveLoadController {
         let lastPressureNs: UInt64
         let recoveryPulseCount: Int
         let transportGraceUntilNs: UInt64
+        /// Memoized FPS ladder for `maxFPS`. Exposed so tests can prove the
+        /// ladder is cached in `State` instead of rebuilt per frame.
+        let fpsLevels: [Int]
     }
 
     static let shared = USBAdaptiveLoadController()
@@ -74,6 +77,9 @@ final class USBAdaptiveLoadController {
         var active = false
         var maxFPS = 60
         var targetFPS = 60
+        /// Sorted FPS ladder for `maxFPS`, memoized at reset / ceiling change
+        /// so per-frame downshift/ramp checks never allocate a Set or re-sort.
+        var levels: [Int] = [60]
         var mildPressureStrikes = 0
         var encodeAgeStrikes = 0
         var healthyCompletions = 0
@@ -114,7 +120,8 @@ final class USBAdaptiveLoadController {
             generation: generation,
             active: maxFPS > 60,
             maxFPS: maxFPS,
-            targetFPS: maxFPS
+            targetFPS: maxFPS,
+            levels: Self.levels(maxFPS: maxFPS)
         )
         lock.unlock()
         return maxFPS
@@ -157,7 +164,8 @@ final class USBAdaptiveLoadController {
                 generation: generation,
                 active: requestedMax > 60,
                 maxFPS: requestedMax,
-                targetFPS: requestedMax
+                targetFPS: requestedMax,
+                levels: Self.levels(maxFPS: requestedMax)
             )
             debugLog("USB adaptive FPS: source ceiling changed -> \(requestedMax), controller reset")
         }
@@ -371,7 +379,8 @@ final class USBAdaptiveLoadController {
             rampPenalty: state.rampPenalty,
             lastPressureNs: state.lastPressureNs,
             recoveryPulseCount: state.recoveryPulseCount,
-            transportGraceUntilNs: state.transportGraceUntilNs
+            transportGraceUntilNs: state.transportGraceUntilNs,
+            fpsLevels: state.levels
         )
     }
 
@@ -422,7 +431,7 @@ final class USBAdaptiveLoadController {
 
     @discardableResult
     private func stepDownIfAllowed(kind: PressureKind, nowNs: UInt64) -> Bool {
-        let levels = Self.levels(maxFPS: state.maxFPS)
+        let levels = state.levels
         guard let index = levels.firstIndex(of: state.targetFPS), index > 0 else {
             return false
         }
@@ -443,7 +452,7 @@ final class USBAdaptiveLoadController {
     }
 
     private func maybeRampUp(nowNs: UInt64) {
-        let levels = Self.levels(maxFPS: state.maxFPS)
+        let levels = state.levels
         guard let index = levels.firstIndex(of: state.targetFPS), index + 1 < levels.count else {
             // A long stable run at the ceiling forgives one prior failed probe.
             if state.rampPenalty > 0,

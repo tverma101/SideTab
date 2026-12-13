@@ -1,6 +1,5 @@
 import Foundation
 import CoreVideo
-import CryptoKit
 
 /// FrameSkipper — SANDBOX-ONLY (efficiency audit Entry T, Lever 1). NOT
 /// deployed to production or exp_bin.
@@ -56,12 +55,20 @@ enum FrameSkipper {
         forceNext = true
     }
 
-    /// Full-plane SHA-256 of the USED Y + CbCr bytes (every content byte →
-    /// ANY change detected; buffer padding excluded — fresh SCStream buffers
-    /// carry nondeterministic tail bytes that would defeat the comparison).
-    /// HW-accelerated (~2-3ms at 2800×1752).
+    /// Stride-sampled FNV-1a 64 over the Y plane (every 8th pixel of every
+    /// 8th row) and the interleaved CbCr plane (every 8th byte of every 8th
+    /// row) — ~91 KB sampled for 2800×1752 instead of a 2–3 ms full-plane
+    /// SHA-256 over 7.4 MB. A change confined between sample points is
+    /// invisible to this gate; that is the documented trade for an
+    /// experiment-only skip path, and the keepalive still bounds staleness.
+    /// Buffer padding is never sampled (fresh SCStream buffers carry
+    /// nondeterministic tail bytes that would defeat the comparison).
     static func hash(_ buf: CVPixelBuffer) -> UInt64 {
-        var hasher = SHA256()
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        func mix(_ byte: UInt8) {
+            hash = (hash ^ UInt64(byte)) &* prime
+        }
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
         if let y = CVPixelBufferGetBaseAddressOfPlane(buf, 0) {
@@ -69,8 +76,15 @@ enum FrameSkipper {
             let hh = CVPixelBufferGetHeight(buf)
             let rb = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
             let p = y.assumingMemoryBound(to: UInt8.self)
-            for row in 0..<hh {
-                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: p + row * rb, count: w))
+            var row = 0
+            while row < hh {
+                let base = row * rb
+                var x = 0
+                while x < w {
+                    mix(p[base + x])
+                    x += 8
+                }
+                row += 8
             }
         }
         if let c = CVPixelBufferGetBaseAddressOfPlane(buf, 1) {
@@ -78,30 +92,35 @@ enum FrameSkipper {
             let ch = CVPixelBufferGetHeightOfPlane(buf, 1)
             let rb = CVPixelBufferGetBytesPerRowOfPlane(buf, 1)
             let p = c.assumingMemoryBound(to: UInt8.self)
-            for row in 0..<ch {
-                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: p + row * rb, count: cw * 2))
+            var row = 0
+            while row < ch {
+                let base = row * rb
+                var x = 0
+                while x < cw * 2 {
+                    mix(p[base + x])
+                    x += 8
+                }
+                row += 8
             }
         }
-        let digest = hasher.finalize()
-        return digest.withUnsafeBytes { $0.load(as: UInt64.self) }
+        return hash
     }
 
     // --- trial instrumentation -------------------------------------------------
+    // Counters live behind `lock` with the rest of the gate state: updating
+    // them outside the lock raced every concurrent caller.
     private static var callCount = 0
     private static var skipCount = 0
-
-    /// Periodic visibility into skip behavior (trial logging; every 300 calls).
-    private static func maybeLog(h: UInt64, skipped: Bool) {
-        callCount += 1
-        if skipped { skipCount += 1 }
-        if callCount % 300 == 0 {
-            debugLog("FrameSkipper: calls=" + String(callCount) + " skipped=" + String(skipCount) + " (" + String(skipCount * 100 / callCount) + "%) lastHash=" + String(h))
-        }
-    }
 
     /// Decision: true = skip this frame (identical content, keepalive not
     /// due, no force pending). Call on the capture thread.
     static func decide(_ buf: CVPixelBuffer) -> Decision {
+        decide(buf, keepaliveNs: keepaliveNs)
+    }
+
+    /// Decision with a session-cached keepalive so `UserDefaults` is never
+    /// read on the frame path (and never under `lock`).
+    static func decide(_ buf: CVPixelBuffer, keepaliveNs cachedKeepaliveNs: UInt64) -> Decision {
         let now = DispatchTime.now().uptimeNanoseconds
         let h = hash(buf)
         lock.lock()
@@ -110,14 +129,31 @@ enum FrameSkipper {
             skip = false
         } else if h != lastHash {
             skip = false
-        } else if now - lastSendNs >= keepaliveNs {
+        } else if lastSendNs != 0 && now &- lastSendNs >= cachedKeepaliveNs {
+            skip = false
+        } else if lastSendNs == 0 {
+            // Nothing sent yet this session: the first identical-hash frame
+            // still goes out so the client has pixels to show.
             skip = false
         } else {
             skip = true
         }
+        callCount += 1
+        if skip { skipCount += 1 }
+        let calls = callCount
+        let skips = skipCount
         lock.unlock()
-        maybeLog(h: h, skipped: skip)
+        if calls % 300 == 0 {
+            debugLog("FrameSkipper: calls=" + String(calls) + " skipped=" + String(skips) + " (" + String(skips * 100 / calls) + "%) lastHash=" + String(h))
+        }
         return Decision(skip: skip, hash: h)
+    }
+
+    /// Counter snapshot for tests.
+    static func statsForTest() -> (calls: Int, skips: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (callCount, skipCount)
     }
 
     /// Record that a frame with this hash was handed to the encoder.
@@ -134,5 +170,7 @@ enum FrameSkipper {
         lastHash = 0
         lastSendNs = 0
         forceNext = false
+        callCount = 0
+        skipCount = 0
     }
 }

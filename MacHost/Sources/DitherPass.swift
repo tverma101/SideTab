@@ -62,6 +62,45 @@ enum DitherPass {
         return min(4096, max(1, Int((k > 0 ? k : 5.5) * 16)))
     }
 
+    /// Knobs cached at session start so the frame path never reads
+    /// `UserDefaults`. `apply(_:)` with no knobs keeps the legacy
+    /// read-once-per-call behavior for tests and the fallback path.
+    struct Knobs: Equatable {
+        let ampMax: Int
+        let kQ16: Int
+        let budgetUs: Int
+
+        static var fromDefaults: Knobs {
+            Knobs(ampMax: DitherPass.ampMax, kQ16: DitherPass.kQ16, budgetUs: DitherPass.budgetUs)
+        }
+    }
+
+    /// Session-owned scratch, reused across frames instead of allocating
+    /// ~44 KB per frame. Guarded by `bufferLock` because `apply` can be
+    /// reached from the capture queue and from tests on any thread; the
+    /// capture queue is serial, so the lock is uncontended in production.
+    private static let bufferLock = NSLock()
+    private static var scratchRing: [UInt8] = []
+    private static var scratchRow: [UInt8] = []
+    private static var scratchWidth = 0
+
+    /// Drops the reused scratch buffers (pause/stop hygiene; they regrow on
+    /// the next `apply`). Also the test hook for buffer-reuse assertions.
+    static func releaseBuffers() {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        scratchRing = []
+        scratchRow = []
+        scratchWidth = 0
+    }
+
+    /// Reused-buffer capacity in bytes, for tests.
+    static var scratchCapacityForTest: Int {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        return scratchRing.count + scratchRow.count
+    }
+
     /// Per-frame CPU budget (µs). Photo/video frames are the worst case for
     /// the per-pixel pass but banding is invisible there (noise-masked), so
     /// partial coverage is free perceptually. The stop row depends on content
@@ -78,11 +117,24 @@ enum DitherPass {
     /// is not an 8-bit 4:2:0 biplanar (format guard, like PatternInjector).
     @discardableResult
     static func apply(_ buf: CVPixelBuffer) -> Bool {
+        apply(buf, knobs: .fromDefaults)
+    }
+
+    /// Dither with session-cached knobs. The amplitude + apply sweeps are
+    /// fused into one pass over each row: the row is first snapshotted into
+    /// reused scratch, the fused pass measures both gradient axes against
+    /// pristine pixels (the snapshot for x, the ring slot for y — slot
+    /// `y & 7` still holds row y-8 because the snapshot lands in the ring
+    /// only after the row is written), and only then writes the plane.
+    @discardableResult
+    static func apply(_ buf: CVPixelBuffer, knobs: Knobs) -> Bool {
         let fmt = CVPixelBufferGetPixelFormatType(buf)
         guard fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
             return false
         }
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
         CVPixelBufferLockBaseAddress(buf, [])
         defer { CVPixelBufferUnlockBaseAddress(buf, []) }
         guard let yb = CVPixelBufferGetBaseAddressOfPlane(buf, 0) else { return false }
@@ -90,17 +142,23 @@ enum DitherPass {
         let h = CVPixelBufferGetHeight(buf)
         let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buf, 0)
         let p = yb.assumingMemoryBound(to: UInt8.self)
-        let ampMaxQ = ampMax * 16
-        let kQ = kQ16
+        let ampMaxQ = knobs.ampMax * 16
+        let kQ = knobs.kQ16
         let b = bayer
-        let budgetNs = Int64(budgetUs) * 1000
+        let budgetNs = Int64(knobs.budgetUs) * 1000
         let t0 = Int64(DispatchTime.now().uptimeNanoseconds)
-        // Row padding is never read (x < w) and never snapshotted.
-        var sourceRing = [UInt8](repeating: 0, count: sourceRingRows * w)
-        var ampRow = [Int](repeating: 0, count: w)
+        // Row padding is never read (x < w) and never snapshotted. Scratch is
+        // reused across frames; it only grows when a wider frame arrives.
+        if w > scratchWidth {
+            scratchRing = [UInt8](repeating: 0, count: sourceRingRows * w)
+            scratchRow = [UInt8](repeating: 0, count: w)
+            scratchWidth = w
+        }
+        // Operate on the statics directly: a `var copy = scratchRing` would
+        // copy-on-write on first mutation and allocate per frame anyway.
 
         for y in 0..<h {
-            if y & 31 == 0 && DispatchTime.now().uptimeNanoseconds - UInt64(t0) > UInt64(budgetNs) {
+            if y & 63 == 0 && DispatchTime.now().uptimeNanoseconds - UInt64(t0) > UInt64(budgetNs) {
                 break  // time-boxed: photo frames degrade gracefully, no drops
             }
             let row = y * rowBytes
@@ -113,7 +171,7 @@ enum DitherPass {
             for s in 0..<8 {
                 let sx = (s * 2 + 1) * w / 16
                 let v = Int(p[row + sx])
-                let vy = y >= windowPx ? Int(sourceRing[ringBase + sx]) : v
+                let vy = y >= windowPx ? Int(scratchRing[ringBase + sx]) : v
                 if v - Int(p[row + max(0, sx - windowPx)]) != 0 || v - vy != 0 {
                     rowFlat = false
                     break
@@ -121,34 +179,26 @@ enum DitherPass {
             }
             if rowFlat {
                 for x in 0..<w {
-                    sourceRing[ringBase + x] = p[row + x]
+                    scratchRing[ringBase + x] = p[row + x]
                 }
                 continue
             }
 
-            // Pass 1 — amplitudes, from the source only. Slot `y & 7` still
-            // holds row y-8's pristine samples, because rows are snapshotted
-            // after they are measured and before they are written.
+            // Snapshot the pristine row, then one fused measure+apply pass.
+            // `vx` reads the snapshot (never the plane being written) and
+            // `vy` reads ring slot `y & 7`, which still holds row y-8.
             for x in 0..<w {
-                let v = Int(p[row + x])
-                let vx = Int(p[row + max(0, x - windowPx)])
-                let vy = y >= windowPx ? Int(sourceRing[ringBase + x]) : v
+                scratchRow[x] = p[row + x]
+            }
+            for x in 0..<w {
+                let v = Int(scratchRow[x])
+                let vx = Int(scratchRow[max(0, x - windowPx)])
+                let vy = y >= windowPx ? Int(scratchRing[ringBase + x]) : v
                 let dx = abs(v - vx)
                 let dy = abs(v - vy)
                 let range = dx > dy ? dx : dy
                 let ampQ = min((range * kQ) / windowPx, ampMaxQ)
-                ampRow[x] = ampQ
-            }
-            for x in 0..<w {
-                sourceRing[ringBase + x] = p[row + x]
-            }
-
-            // Pass 2 — apply. Each pixel is still pristine when it is read, and
-            // the amplitude depends on nothing this pass writes.
-            for x in 0..<w {
-                let ampQ = ampRow[x]
                 if ampQ == 0 { continue }  // flat: no noise
-                let v = Int(p[row + x])
                 // noise = amp * (bayer/31.5 - 1)  in 1/16-LSB fixed point:
                 //   nQ = ampQ * (b*2 - 63);  noise_LSB = nQ / (16 * 63)
                 //   exact divisor 1008; approximated by *65>>16 (0.02% error)
@@ -156,6 +206,9 @@ enum DitherPass {
                 var nv = v + ((nQ * 65 + 32768) >> 16)  // round-to-nearest
                 if nv < 0 { nv = 0 } else if nv > 255 { nv = 255 }
                 p[row + x] = UInt8(nv)
+            }
+            for x in 0..<w {
+                scratchRing[ringBase + x] = scratchRow[x]
             }
         }
         return true
