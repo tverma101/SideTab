@@ -466,11 +466,11 @@ class ControlChannel(
                         val clientTs = readLongLE(pongBuffer, 0)
                         val hostSendTs = readLongLE(pongBuffer, 8)
                         if (!isTransportCurrent(s, generation)) return
+                        receivedPongOnCurrentConnection = true
                         val probe = outstandingPing.get() ?: continue
                         if (!probe.isAnsweredBy(generation, clientTs) ||
                             !outstandingPing.compareAndSet(probe, null)
                         ) continue
-                        receivedPongOnCurrentConnection = true
                         val rtt = (arrival - clientTs) / 1_000_000.0
                         val processedAt = System.nanoTime()
                         val appDelay = (processedAt - arrival) / 1_000_000.0

@@ -344,8 +344,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         lastUSBPresenceProbe = now
 
         Task.detached(priority: .utility) { [weak self, weak server] in
-            let attachments = needsBinding ? USBPhysicalPresencePolicy.registryAttachments() : nil
             let verified = needsBinding ? StatusDetector.physicalUSBClientSerial(videoPort: port) : nil
+            let attachments = verified != nil ? USBPhysicalPresencePolicy.registryAttachments() : nil
             let serials = needsBinding ? nil : StatusDetector.physicalUSBSerialsForPresence()
             await MainActor.run { [weak self, weak server] in
                 guard let self, self.usbPresenceProbeInFlight == event else { return }
@@ -378,15 +378,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if adbReverseRepairInFlight {
             // A wedged adb can never clear this latch by itself, and this latch
             // is the only thing that gates the self-healing repair.
-            guard !BackgroundProbeWatchdog.isStale(
+            guard BackgroundProbeWatchdog.isStale(
                 startedAt: adbReverseRepairStartedAt,
                 now: Date()
             ) else {
-                debugLog("⏱️ USB bridge repair watchdog fired — the previous repair never returned")
-                cancelADBReverseRepair()
                 return
             }
-            return
+            debugLog("⏱️ USB bridge repair watchdog fired — the previous repair never returned")
+            cancelADBReverseRepair()
         }
         adbReverseRepairInFlight = true
         adbReverseRepairStartedAt = Date()

@@ -194,6 +194,7 @@ class StreamingServer {
     private let controlPort: UInt16
     private var controlListener: NWListener?
     private var controlConnection: NWConnection?
+    private var activeControlEpoch: UInt64 = 0
     private var controlInputBuffer = Data()
     private var controlInputOffset = 0
     private var controlAuthenticated = false
@@ -313,6 +314,10 @@ class StreamingServer {
         /// watchdog tick that was already queued cannot act on a session it no
         /// longer describes.
         var sessionGeneration: UInt64 = 0
+        /// Incremented on every control-socket install so an async control
+        /// teardown queued by a dying video session cannot kill a newer
+        /// control connection installed before that block runs.
+        var controlEpoch: UInt64 = 0
         var displaySuspendsInput = false
         var inputGeneration: UInt64 = 0
         var displayWidth = 1920
@@ -402,7 +407,7 @@ class StreamingServer {
     /// Bonjour registration for a pairing token. `noAutoRename` keeps the
     /// instance name equal to the token hash; a renamed advertisement would
     /// no longer match the name the tablet derived from that token.
-    private func advertisedService(name: String) -> NWListener.Service {
+    func advertisedService(name: String) -> NWListener.Service {
         var service = NWListener.Service(
             name: name,
             type: WirelessServiceIdentity.serviceType,
@@ -750,6 +755,11 @@ class StreamingServer {
         lastControlTouchNs = 0
         maxControlTouchGapMs = 0
         clientSupportsBrightness = false
+        let installedControlEpoch = sessionState.withLock { state -> UInt64 in
+            state.controlEpoch &+= 1
+            return state.controlEpoch
+        }
+        activeControlEpoch = installedControlEpoch
         controlConnection = newConnection
         oldConnection?.cancel()
 
@@ -1365,13 +1375,14 @@ class StreamingServer {
     private func markDisconnected(reason: DisconnectReason = .socketClosed) {
         stopSessionWatchdog()
         let disconnectedConnection = connection
-        sessionState.withLock { state in
+        let disconnectedControlEpoch = sessionState.withLock { state -> UInt64 in
             state.connectionReady = false
             state.startupPublished = false
             state.stylusAckSentOnVideo = false
             state.inputGeneration &+= 1
             state.receiving = false
             state.sessionGeneration &+= 1
+            return state.controlEpoch
         }
         retireFrameTransport(disconnectedConnection)
         // Nil before cancel. The state handler and the receive closure both
@@ -1385,6 +1396,7 @@ class StreamingServer {
         let event = currentSessionEvent()
         controlQueue.async { [weak self] in
             guard let self, !self.isStopped, self.currentSessionEvent() == event,
+                  self.activeControlEpoch == disconnectedControlEpoch,
                   let control = self.controlConnection else { return }
             self.markControlDisconnected(control)
         }
@@ -1473,7 +1485,14 @@ class StreamingServer {
     /// Ends a session that has been silent past the deadline. A generation
     /// fence means a tick queued before a reconnect cannot act on the client
     /// that replaced it.
-    private func checkSessionLifetime(generation: UInt64) {
+    func checkSessionLifetimeForTesting(now: ContinuousClock.Instant) {
+        networkQueue.sync {
+            let generation = sessionState.withLock { $0.sessionGeneration }
+            checkSessionLifetime(generation: generation, now: now)
+        }
+    }
+
+    private func checkSessionLifetime(generation: UInt64, now: ContinuousClock.Instant = .now) {
         let (live, lastInbound, currentGeneration) = sessionState.withLock {
             ($0.connectionReady && !$0.displaySuspendsInput, $0.lastInboundActivity, $0.sessionGeneration)
         }
@@ -1491,7 +1510,7 @@ class StreamingServer {
                 connection.cancel()
             }
         }
-        let silence = .now - lastInbound
+        let silence = now - lastInbound
         guard SessionLifetimePolicy.shouldEndSession(
             sessionLive: live,
             hasInboundActivity: true,

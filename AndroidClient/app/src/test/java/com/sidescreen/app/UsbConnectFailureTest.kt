@@ -1,11 +1,14 @@
 package com.sidescreen.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
@@ -41,5 +44,21 @@ class UsbConnectFailureTest {
     @Test
     fun anyOtherFailureIsOther() {
         assertEquals(UsbConnectFailure.OTHER, UsbConnectFailure.from(IOException("reset by peer")))
+    }
+
+    @Test
+    fun createBoundSocketClosesSocketOnBindFailure() {
+        var created: Socket? = null
+        val error =
+            runCatching {
+                createBoundSocket { socket ->
+                    created = socket
+                    throw IOException("retired network")
+                }
+            }.exceptionOrNull()
+
+        assertTrue(error is IOException)
+        assertNotNull(created)
+        assertTrue(created!!.isClosed)
     }
 }

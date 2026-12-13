@@ -193,4 +193,13 @@ class USBReconnectPolicyTest {
         policy.noteCableState(configured = true, eligible = true)
         assertFalse(policy.rearmAfterReplug())
     }
+
+    @Test
+    fun `ineligible unplug stays disarmed when cable returns`() {
+        val policy = USBReconnectPolicy()
+        policy.noteCableState(configured = true, eligible = false)
+        policy.noteCableState(configured = false, eligible = false)
+        policy.noteCableState(configured = true, eligible = true)
+        assertFalse(policy.rearmAfterReplug())
+    }
 }

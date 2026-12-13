@@ -543,7 +543,8 @@ class StreamClient(
         val retryHosts = (listOfNotNull(lastReadyHost) + hostCandidates).distinct()
         val wifiNetwork = preferredNetwork ?: selectWifiNetwork()
         controlChannel.setNetwork(wifiNetwork)
-        var terminal: WirelessConnectError = WirelessConnectError.NetworkUnreachable
+        var anyUnreachable = false
+        var anyTokenRejected = false
         for ((index, targetHost) in retryHosts.withIndex()) {
             try {
                 val generation =
@@ -563,15 +564,22 @@ class StreamClient(
                 return generation
             } catch (error: WirelessConnectError) {
                 if (connectionAttemptCancelled) throw error
-                // A stale address can belong to a different host now. Only
-                // offer re-pairing when no advertised address still works.
-                if (terminal is WirelessConnectError.NetworkUnreachable ||
-                    error is WirelessConnectError.TokenRejected
-                ) terminal = error
+                when (error) {
+                    is WirelessConnectError.NetworkUnreachable -> anyUnreachable = true
+                    is WirelessConnectError.TokenRejected -> anyTokenRejected = true
+                    is WirelessConnectError.ProtocolError -> Unit
+                }
                 Log.w(TAG, "connectWireless: host ${index + 1}/${retryHosts.size} $targetHost failed; trying next candidate")
             }
         }
-        throw terminal
+        // A stale address can belong to a different host now. Only offer
+        // re-pairing when no candidate was merely unreachable (which should
+        // still trigger Bonjour discovery to find the real Mac).
+        throw when {
+            anyUnreachable -> WirelessConnectError.NetworkUnreachable
+            anyTokenRejected -> WirelessConnectError.TokenRejected
+            else -> WirelessConnectError.ProtocolError
+        }
     }
 
     private fun openWirelessTransportOnHost(

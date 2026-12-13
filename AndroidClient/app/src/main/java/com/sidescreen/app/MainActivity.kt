@@ -456,7 +456,7 @@ class MainActivity : AppCompatActivity() {
             // branch below never runs. Without this the resume job dials again
             // when the screen comes back, or recordAttempt spends a retry that
             // the screen-off was supposed to cancel.
-            cancelUsbRecovery()
+            cancelUsbRecovery(preserveRememberedSession = true)
         }
 
         if (!isConnected) {
@@ -501,11 +501,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun cancelUsbRecovery() {
+    private fun cancelUsbRecovery(preserveRememberedSession: Boolean = false) {
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
-        if (usbResumeClient != null && streamClient === usbResumeClient) disconnect()
+        if (usbResumeClient != null && streamClient === usbResumeClient) {
+            val hadEverConnected = preserveRememberedSession && lastUsbSession?.everConnected == true
+            disconnect()
+            if (hadEverConnected) lastUsbSession?.everConnected = true
+        }
     }
 
     // BATTERY_PLUGGED_DOCK is API 33; older releases never set that bit, so
@@ -3113,6 +3117,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } else {
+                pauseVideoPlayback()
                 scheduleAutoDisconnect("screen-off")
             }
         } else if (prefs.connectionMode == ConnectionMode.USB) {
@@ -3138,7 +3143,7 @@ class MainActivity : AppCompatActivity() {
         // Backgrounding ends automatic USB recovery: a resume that lands while
         // the tablet is away is exactly the unattended session the auto-disconnect
         // timer exists to tear down.
-        cancelUsbRecovery()
+        cancelUsbRecovery(preserveRememberedSession = true)
         // Backgrounded while streaming: arm the auto-disconnect timer.
         if (!isConnected) return
         scheduleAutoDisconnect("backgrounded")

@@ -419,7 +419,7 @@ class WirelessTabController(
         val validated = discoveryConnectionEntry ?: lastAttemptedEntry
         discoveryConnectionEntry = null
         if (validated != null) {
-            val favourite = validated.copy(host = ip, alternateHosts = validated.allHosts().filter { it != ip })
+            val favourite = copyEntry(validated).copy(host = ip, alternateHosts = validated.allHosts().filter { it != ip })
             if (favourite != lastAttemptedEntry) {
                 lastAttemptedEntry = favourite
                 persistPairing(favourite)
