@@ -2,26 +2,42 @@ import XCTest
 @testable import SideScreen
 
 final class USBPhysicalPresencePolicyTests: XCTestCase {
-    func testUnknownAndAmbiguousDevicesDoNotBind() {
+    func testSameSerialReplugRemovesTheOriginalRegistryAttachment() {
         var policy = USBPhysicalPresencePolicy()
-        XCTAssertFalse(policy.observe(physicalSerials: []))
-        XCTAssertFalse(policy.observe(physicalSerials: ["original", "other"], verifiedSerial: "original"))
-        XCTAssertFalse(policy.observe(physicalSerials: ["original"]))
-        XCTAssertNil(policy.boundSerial)
-        XCTAssertFalse(policy.observe(physicalSerials: ["original"], verifiedSerial: "original"))
-        XCTAssertEqual(policy.boundSerial, "original")
+        XCTAssertFalse(policy.registryAttachmentWasRemoved(from: [:]))
+        policy.bind(serial: "original", attachments: [1: "original", 2: "other"])
+        XCTAssertFalse(policy.registryAttachmentWasRemoved(from: [1: "original", 2: "other"]))
+        XCTAssertTrue(policy.registryAttachmentWasRemoved(from: [2: "other", 3: "original"]))
     }
 
     func testDifferentTabletDoesNotReplaceBoundDeviceAndFailuresBreakStreak() {
         var policy = USBPhysicalPresencePolicy()
-        XCTAssertFalse(policy.observe(physicalSerials: ["original"], verifiedSerial: "original"))
-        XCTAssertFalse(policy.observe(physicalSerials: ["other"], verifiedSerial: "other"))
-        XCTAssertFalse(policy.observe(physicalSerials: nil))
-        XCTAssertFalse(policy.observe(physicalSerials: []))
-        XCTAssertFalse(policy.observe(physicalSerials: ["original", "other"]))
-        XCTAssertFalse(policy.observe(physicalSerials: ["other"], verifiedSerial: "other"))
-        XCTAssertTrue(policy.observe(physicalSerials: ["other"], verifiedSerial: "other"))
+        policy.bind(serial: "original", attachments: nil)
+        policy.bind(serial: "other", attachments: [2: "other"])
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: nil))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: []))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["original", "other"]))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertTrue(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
         XCTAssertEqual(policy.boundSerial, "original")
+    }
+
+    func testOnlyTheUniqueVideoMappingOwnerCanBindAsPhysicalUSB() {
+        let output = """
+            List of devices attached
+            USB1 device usb:1-1 transport_id:2
+            USB2 device usb:1-2 transport_id:3
+            192.0.2.1:5555 device transport_id:4
+            """
+        let mapped = "UsbFfs tcp:54321 tcp:54321"
+        func owner(_ reverseLists: [String: String]) -> String? {
+            StatusDetector.physicalUSBClientSerial(from: output, videoPort: 54321) { reverseLists[$0] }
+        }
+        XCTAssertEqual(owner(["USB1": mapped, "USB2": "", "192.0.2.1:5555": ""]), "USB1")
+        XCTAssertNil(owner(["USB1": mapped, "USB2": "", "192.0.2.1:5555": mapped]))
+        XCTAssertNil(owner(["USB1": "", "USB2": "", "192.0.2.1:5555": mapped]))
+        XCTAssertNil(owner(["USB1": mapped, "USB2": ""]))
     }
 
     func testADBListRequiresHeaderAndDoesNotConfuseWirelessWithPhysicalOrOfflineWithAbsent() {

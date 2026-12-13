@@ -225,22 +225,21 @@ class StreamingServer {
             self.sessionGeneration = sessionGeneration
             self.clientHost = clientHost
         }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            // Peer information is carried by the connect callback only.
+            lhs.serverID == rhs.serverID && lhs.sessionGeneration == rhs.sessionGeneration
+        }
     }
     var onClientConnected: ((SessionEvent) -> Void)?
+    var onVideoListenerFailure: ((Error) -> Void)?
     enum DisconnectReason: Equatable {
         case socketClosed
         case usbRemoved
+        case timedOut
     }
 
     var onClientDisconnected: ((SessionEvent, DisconnectReason) -> Void)?
-    /// Fired when a live session is ended because the client went silent past
-    /// `SessionLifetimePolicy.defaultDisconnectTimeout` — as opposed to a
-    /// socket that actually reported a terminal state. Kept separate from
-    /// `onClientDisconnected` because the host tears the whole session down
-    /// (server stopped, virtual display destroyed) on a timeout, whereas an
-    /// observed disconnect only clears per-client state and leaves the
-    /// listener up so the tablet can reconnect on its own.
-    var onSessionTimeout: ((SessionEvent) -> Void)?
     /// Fired once per connection during protocol startup, BEFORE the display
     /// config is sent, for every outcome (.hevc or .h264) — so the capture
     /// pipeline can also revert to HEVC after an AVC-only client goes away.
@@ -398,14 +397,16 @@ class StreamingServer {
     var controlPortNumber: UInt16 { controlPort }
 
     var boundVideoPort: NWEndpoint.Port? { networkQueue.sync { listener?.port } }
+    var hasControlConnection: Bool { controlQueue.sync { controlConnection != nil && controlAuthenticated } }
 
     /// Bonjour registration for a pairing token. `noAutoRename` keeps the
     /// instance name equal to the token hash; a renamed advertisement would
     /// no longer match the name the tablet derived from that token.
-    private static func advertisedService(name: String) -> NWListener.Service {
+    private func advertisedService(name: String) -> NWListener.Service {
         var service = NWListener.Service(
             name: name,
-            type: WirelessServiceIdentity.serviceType
+            type: WirelessServiceIdentity.serviceType,
+            txtRecord: NWTXTRecord(["c": String(controlPort)])
         )
         service.noAutoRename = true
         return service
@@ -420,7 +421,7 @@ class StreamingServer {
         networkQueue.async { [weak self] in
             guard let self, let listener = self.listener, !self.isStopped else { return }
             if listener.service == nil, self.transportMode != .wireless { return }
-            listener.service = Self.advertisedService(name: name)
+            listener.service = self.advertisedService(name: name)
             debugLog("Re-advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
         }
     }
@@ -460,7 +461,7 @@ class StreamingServer {
             listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: port))
             if let token = expectedAuthToken {
                 let name = WirelessServiceIdentity.name(for: token)
-                listener?.service = Self.advertisedService(name: name)
+                listener?.service = advertisedService(name: name)
                 debugLog("Advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
             }
 
@@ -481,6 +482,7 @@ class StreamingServer {
                     }
                 case .failed(let error):
                     debugLog("Server failed: \(error)")
+                    if !self.isStopped { self.onVideoListenerFailure?(error) }
                 default:
                     break
                 }
@@ -491,6 +493,7 @@ class StreamingServer {
             startControlListener()
         } catch {
             debugLog("Failed to start server: \(error)")
+            if !isStopped { onVideoListenerFailure?(error) }
         }
     }
 
@@ -543,6 +546,10 @@ class StreamingServer {
     }
 
     private func handleControlConnection(_ newConnection: NWConnection) {
+        guard !isStopped else {
+            newConnection.cancel()
+            return
+        }
         debugLog("Control connection incoming")
         let mode = transportMode
         let isLoopback = newConnection.endpoint.isLoopback
@@ -729,6 +736,10 @@ class StreamingServer {
         initialBuffer: Data,
         authenticated: Bool
     ) {
+        guard !isStopped else {
+            newConnection.cancel()
+            return
+        }
         // Publish the replacement first. A terminal callback from the old
         // connection is then guaranteed to fail the identity guard below.
         let oldConnection = controlConnection
@@ -1371,11 +1382,13 @@ class StreamingServer {
         connection = nil
         inputBuffer.removeAll(keepingCapacity: true)
         disconnectedConnection?.cancel()
-        let sessionGeneration = sessionState.withLock { $0.sessionGeneration }
-        onClientDisconnected?(
-            SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration),
-            reason
-        )
+        let event = currentSessionEvent()
+        controlQueue.async { [weak self] in
+            guard let self, !self.isStopped, self.currentSessionEvent() == event,
+                  let control = self.controlConnection else { return }
+            self.markControlDisconnected(control)
+        }
+        onClientDisconnected?(event, reason)
     }
 
     // MARK: - Session lifetime
@@ -1486,17 +1499,9 @@ class StreamingServer {
         ), sessionState.withLock({ !$0.displaySuspendsInput && $0.sessionGeneration == generation }) else { return }
 
         debugLog(
-            "Session silent for \(Int(silence / .seconds(1)))s — timing out and tearing down"
+            "Session silent for \(Int(silence / .seconds(1)))s — closing client sockets"
         )
-        // Report the disconnect through the normal path first so per-client
-        // state (stylus release, connected flag, lastConnected snapshot) is
-        // cleared exactly as it is for an observed socket error, then escalate
-        // to the host so the server and virtual display are released too.
-        markDisconnected()
-        let sessionGeneration = sessionState.withLock { $0.sessionGeneration }
-        onSessionTimeout?(
-            SessionEvent(serverID: ObjectIdentifier(self), sessionGeneration: sessionGeneration)
-        )
+        markDisconnected(reason: .timedOut)
     }
 
     private func onConnectionReady(_ conn: NWConnection, alreadyAuthenticated: Bool = false) {

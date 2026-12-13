@@ -41,6 +41,10 @@ internal class ClockOffsetEstimator {
      */
     var maxSampleAgeNs: Long = 60_000_000_000L
 
+    fun reset() {
+        synchronized(lock) { hasSample = false }
+    }
+
     /**
      * Record one pong. Returns the current best offset (host clock minus local
      * clock), or null until a usable sample has arrived. A reply whose

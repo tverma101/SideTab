@@ -2,6 +2,7 @@ package com.sidescreen.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -14,6 +15,8 @@ class UsbConnectFailureTest {
         val failure = UsbConnectFailure.from(ConnectException("Connection refused"))
 
         assertEquals(UsbConnectFailure.MAC_SERVER_NOT_RUNNING, failure)
+        // adb reverse can accept locally, then close before the Mac replies.
+        assertEquals(UsbConnectFailure.MAC_SERVER_NOT_RUNNING, UsbConnectFailure.from(EOFException()))
     }
 
     @Test

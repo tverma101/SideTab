@@ -58,7 +58,12 @@ class PairedHostStorage(context: Context) {
         }
     }
 
-    fun save(entry: Entry) {
+    fun reserveSave(): Long = synchronized(mutationLock) {
+        mutationGeneration += 1
+        mutationGeneration
+    }
+
+    fun save(entry: Entry, operationGeneration: Long = reserveSave()) {
         require(entry.port in 1..65535) { "invalid video port" }
         require(entry.effectiveControlPort() != null) { "invalid derived control port" }
         entry.controlPortOverride?.let {
@@ -71,13 +76,9 @@ class PairedHostStorage(context: Context) {
             }
         }
 
-        // Mark this save before doing KeyStore work. If Forget Pairing or a
-        // newer save happens while encryption is in flight, this operation is
-        // stale and must not be allowed to resurrect/overwrite a pairing.
-        val operationGeneration = synchronized(mutationLock) {
-            mutationGeneration += 1
-            mutationGeneration
-        }
+        // The controller reserves this on the UI thread before launching IO.
+        // An older job can start late after a newer scan or Forget Pairing.
+        if (synchronized(mutationLock) { operationGeneration != mutationGeneration }) return
 
         val encrypted =
             try {

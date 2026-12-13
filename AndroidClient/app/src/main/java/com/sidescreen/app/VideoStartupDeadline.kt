@@ -5,7 +5,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 internal enum class VideoStartupSignal { SYNC_FRAME, HOST_IDLE, HOST_ACTIVE }
 
@@ -71,6 +73,13 @@ internal suspend fun <T> withStandbyAwareVideoStartupDeadline(
                 true
             }
         }
+    } catch (error: IOException) {
+        if (synchronized(lock) { state == VideoStartupState.EXPIRED }) {
+            throw SocketTimeoutException("Video startup timed out waiting for a sync frame").apply {
+                initCause(error)
+            }
+        }
+        throw error
     } finally {
         synchronized(lock) {
             state = VideoStartupState.CLOSED

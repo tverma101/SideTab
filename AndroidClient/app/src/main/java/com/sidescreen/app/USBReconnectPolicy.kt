@@ -20,12 +20,26 @@ internal class USBReconnectPolicy(
     private var attempts = 0
     private var windowStartedAtMs: Long? = null
     private var armed = false
+    private var cableConfigured: Boolean? = null
+    private var waitingForCable = false
+
+    fun noteCableState(configured: Boolean, eligible: Boolean) {
+        if (cableConfigured == true && !configured) waitingForCable = eligible
+        cableConfigured = configured
+    }
+
+    /** A real detach/reattach can start one fresh outage budget. */
+    fun rearmAfterReplug(): Boolean {
+        if (!waitingForCable || cableConfigured != true) return false
+        onConnected()
+        return true
+    }
 
     /** True when this outage has consumed the whole resume budget. */
     fun spent(): Boolean = attempts >= maxAttempts
 
     fun spent(nowMs: Long): Boolean =
-        spent() || (windowStartedAtMs?.let { nowMs - it > windowMs } == true)
+        spent() || (windowStartedAtMs?.let { nowMs - it >= windowMs } == true)
 
     fun remainingWindowMs(nowMs: Long): Long =
         windowStartedAtMs?.let { (windowMs - (nowMs - it)).coerceAtLeast(0L) } ?: windowMs
@@ -101,13 +115,12 @@ internal class USBReconnectPolicy(
         attempts = 0
         windowStartedAtMs = null
         armed = false
+        waitingForCable = false
     }
 
     /** Explicit Disconnect or leaving the session ends automatic recovery. */
     fun onSessionEnded() {
-        attempts = 0
-        windowStartedAtMs = null
-        armed = false
+        onConnected()
     }
 
     private companion object {

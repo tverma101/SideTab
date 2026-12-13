@@ -251,17 +251,15 @@ unattended background session disconnects after five minutes by default.
 Leave the USB port field blank to use the defaults. A custom video port must
 be from `1` to `65534`, since Android uses the next port for control traffic.
 
-The Mac pauses screen capture after 15 seconds with no connected tablet and
-resumes it on Connect. When ScreenCaptureKit confirms the desktop has not
+The Mac pauses screen capture when a USB tablet disconnects and keeps the
+listener ready so the tablet can reconnect. When ScreenCaptureKit confirms the desktop has not
 changed, the Mac skips re-encoding that frame; Android's video and control
 pings keep quiet sessions alive without sending duplicate frames.
 
 A session that receives nothing from the tablet for five minutes — a Wi-Fi
 association that dropped without a clean close, a tablet that went to sleep —
-is timed out by the Mac, which stops streaming and releases the virtual
-display instead of holding a stale "Connected" state. The deadline is measured
-from bytes the tablet sends, never from frames the Mac pushes, so a socket that
-is accepted-but-never-read cannot keep a session alive on its own.
+is timed out by the Mac. Capture pauses and the listeners stay available for
+reconnects. Only bytes from the tablet refresh the deadline.
 
 ### Wireless mode (no cable)
 

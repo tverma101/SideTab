@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,28 +26,16 @@ import javax.net.SocketFactory
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-private fun resolveControlPort(
-    context: Context?,
-    videoHost: String,
-    videoPort: Int,
-    requestedControlHost: String,
-    requestedControlPort: Int,
-): Int {
-    val derivedControlPort = videoPort + 1
-    if (requestedControlHost != videoHost || requestedControlPort != derivedControlPort) {
-        return requestedControlPort
+/** Own the socket even if Android rejects binding it to a retired network. */
+internal fun createBoundSocket(bind: (Socket) -> Unit): Socket {
+    val socket = SocketFactory.getDefault().createSocket()
+    try {
+        bind(socket)
+        return socket
+    } catch (error: Exception) {
+        runCatching { socket.close() }
+        throw error
     }
-
-    val paired =
-        try {
-            context?.let { PairedHostStorage(it).load() }
-        } catch (_: Exception) {
-            null
-        }
-    if (paired != null && paired.host == videoHost && paired.port == videoPort) {
-        paired.effectiveControlPort()?.let { return it }
-    }
-    return requestedControlPort
 }
 
 class StreamClient(
@@ -54,7 +43,7 @@ class StreamClient(
     private val port: Int,
     private val context: Context? = null,
     private val controlHost: String = host,
-    controlPort: Int = port + 1,
+    private val controlPort: Int = port + 1,
     alternateHosts: List<String> = emptyList(),
     /** Fixed for the lifetime of this client, including before a connection attempt starts. */
     val isWirelessSession: Boolean = false,
@@ -65,6 +54,7 @@ class StreamClient(
             .filter { it.isNotEmpty() }
             .distinct()
     private val controlHostFollowsVideo = controlHost == host
+    private var lastReadyHost: String? = null
     private data class TransportSnapshot(
         val generation: Long,
         val socket: Socket,
@@ -121,18 +111,7 @@ class StreamClient(
     @Volatile
     private var hostVideoIdle = false
 
-    /**
-     * Resolved on first use, not in the constructor: MainActivity builds this
-     * client on the UI thread, and resolving the control port reads
-     * SharedPreferences plus the AndroidKeyStore. connect()/connectWireless()
-     * already run on Dispatchers.IO, so the first use there is off the main
-     * thread and off the connect button's critical path.
-     */
-    private val effectiveControlPort: Int by lazy {
-        resolveControlPort(context, host, port, controlHost, controlPort)
-    }
-
-    private val controlChannelHolder = lazy { ControlChannel(controlHost, effectiveControlPort) }
+    private val controlChannelHolder = lazy { ControlChannel(controlHost, controlPort) }
 
     /**
      * Dedicated out-of-band control channel (ping/pong + keyframe/input).
@@ -348,18 +327,16 @@ class StreamClient(
                 s.tcpNoDelay = true
                 s.keepAlive = true
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-                clearPendingSocket(s)
-                if (connectionAttemptCancelled) {
-                    s.close()
-                    return@withContext
-                }
-
                 val generation = installConnectedSocket(s)
-                diagLog("Connected to $host:$port control=$effectiveControlPort generation=$generation")
-                connectionEstablished = true
-                onConnectionStatus?.invoke(true)
-                connectControlChannel()
-                receiveData(generation)
+                diagLog("USB socket opened to $host:$port control=$controlPort generation=$generation")
+                connectControlChannel(generation)
+                // The local adb reverse listener can accept TCP even when
+                // nothing is listening on the Mac. Wait for video or HOST_IDLE
+                // so an early EOF is reported as a failed connection.
+                receiveData(generation) {
+                    connectionEstablished = true
+                    onConnectionStatus?.invoke(true)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -370,7 +347,7 @@ class StreamClient(
                     if (!connectionEstablished) throw e
                 }
             } finally {
-                cleanupTransport(stopControl = true)
+                cleanupTransport()
                 shutdownTouchExecutor()
                 if (!connectionAttemptCancelled) {
                     onConnectionStatus?.invoke(false)
@@ -462,28 +439,28 @@ class StreamClient(
                     val wasReconnect = everConnected
                     diagLog(
                         if (wasReconnect) {
-                            "Wireless retry transport opened to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
+                            "Wireless retry transport opened to ${connectedHost ?: host}:$port control=$controlPort generation=$generation"
                         } else {
-                            "Wireless connected to ${connectedHost ?: host}:$port control=$effectiveControlPort generation=$generation"
+                            "Wireless connected to ${connectedHost ?: host}:$port control=$controlPort generation=$generation"
                         },
                     )
-                    connectControlChannel()
+                    connectControlChannel(generation)
 
-                    var reachedReadyState = false
+                    var receivedSyncFrame = false
                     try {
-                        receiveData(generation) {
-                            reachedReadyState = true
+                        receiveData(generation, onSync = { receivedSyncFrame = true }) {
                             everConnected = true
+                            lastReadyHost = connectedHost
                             onConnectionStatus?.invoke(true)
                         }
                     } finally {
-                        reconnectAttempt = reconnectAttemptAfterSession(reconnectAttempt, reachedReadyState)
+                        reconnectAttempt = reconnectAttemptAfterSession(reconnectAttempt, receivedSyncFrame)
                     }
                     if (!connectionAttemptCancelled) {
                         throw IOException("Wireless stream ended")
                     }
                 } catch (e: WirelessConnectError) {
-                    cleanupTransport(stopControl = false)
+                    cleanupTransport()
                     terminalError = e
                     // Stop retrying a rejected token or a framing mismatch, and
                     // stop retrying a host we never reached. Identity/protocol
@@ -500,14 +477,14 @@ class StreamClient(
                     // gets its own arm so the user-facing message and the logs
                     // stop claiming the Mac was unreachable when the truth is
                     // that the two ends disagreed about framing.
-                    cleanupTransport(stopControl = false)
+                    cleanupTransport()
                     terminalError = WirelessConnectError.ProtocolError
                     if (!everConnected) {
                         break
                     }
                     Log.w(TAG, "Video stream desynchronised on type ${e.messageType} — reconnecting")
                 } catch (e: IOException) {
-                    cleanupTransport(stopControl = false)
+                    cleanupTransport()
                     terminalError = WirelessConnectError.NetworkUnreachable
                     if (!everConnected) {
                         break
@@ -517,20 +494,20 @@ class StreamClient(
 
                 if (connectionAttemptCancelled) break
                 reconnectAttempt += 1
-                if (reconnectAttempt >= MAX_WIRELESS_RECONNECT_ATTEMPTS) {
-                    Log.e(TAG, "Wireless reconnect exhausted after $reconnectAttempt attempts")
+                if (reconnectAttempt > MAX_WIRELESS_RECONNECT_ATTEMPTS) {
+                    Log.e(TAG, "Wireless reconnect exhausted after $MAX_WIRELESS_RECONNECT_ATTEMPTS attempts")
                     break
                 }
                 onWirelessRetrying?.invoke(reconnectAttempt, MAX_WIRELESS_RECONNECT_ATTEMPTS)
                 val delayMs = reconnectDelayMs(reconnectAttempt)
                 Log.w(
                     TAG,
-                    "Wireless reconnect attempt ${reconnectAttempt + 1}/$MAX_WIRELESS_RECONNECT_ATTEMPTS in ${delayMs}ms",
+                    "Wireless reconnect attempt $reconnectAttempt/$MAX_WIRELESS_RECONNECT_ATTEMPTS in ${delayMs}ms",
                 )
                 delay(delayMs)
             }
         } finally {
-            cleanupTransport(stopControl = true)
+            cleanupTransport()
             shutdownTouchExecutor()
         }
 
@@ -563,10 +540,11 @@ class StreamClient(
             "connectWireless: trying ${hostCandidates.joinToString()} port=$port " +
                 "(device=$deviceName, connect=${connectTimeoutMs}ms, auth=${handshakeTimeoutMs}ms)",
         )
+        val retryHosts = (listOfNotNull(lastReadyHost) + hostCandidates).distinct()
         val wifiNetwork = preferredNetwork ?: selectWifiNetwork()
         controlChannel.setNetwork(wifiNetwork)
-        var lastError: WirelessConnectError.NetworkUnreachable? = null
-        for ((index, targetHost) in hostCandidates.withIndex()) {
+        var terminal: WirelessConnectError = WirelessConnectError.NetworkUnreachable
+        for ((index, targetHost) in retryHosts.withIndex()) {
             try {
                 val generation =
                     openWirelessTransportOnHost(
@@ -581,14 +559,19 @@ class StreamClient(
                 if (controlHostFollowsVideo) {
                     controlChannel.setHost(targetHost)
                 }
-                Log.i(TAG, "connectWireless: video handshake succeeded on host ${index + 1}/${hostCandidates.size} $targetHost")
+                Log.i(TAG, "connectWireless: video handshake succeeded on host ${index + 1}/${retryHosts.size} $targetHost")
                 return generation
-            } catch (e: WirelessConnectError.NetworkUnreachable) {
-                lastError = e
-                Log.w(TAG, "connectWireless: host ${index + 1}/${hostCandidates.size} $targetHost unreachable; trying next candidate")
+            } catch (error: WirelessConnectError) {
+                if (connectionAttemptCancelled) throw error
+                // A stale address can belong to a different host now. Only
+                // offer re-pairing when no advertised address still works.
+                if (terminal is WirelessConnectError.NetworkUnreachable ||
+                    error is WirelessConnectError.TokenRejected
+                ) terminal = error
+                Log.w(TAG, "connectWireless: host ${index + 1}/${retryHosts.size} $targetHost failed; trying next candidate")
             }
         }
-        throw lastError ?: WirelessConnectError.NetworkUnreachable
+        throw terminal
     }
 
     private fun openWirelessTransportOnHost(
@@ -644,15 +627,11 @@ class StreamClient(
             closePending(connectingSocket)
             throw WirelessConnectError.NetworkUnreachable
         }
-        if (read == 0) {
-            // Clean immediate EOF before any response bytes: host restarted or
-            // evicted a contending socket. Retryable, not a broken pairing token.
+        if (read != responseBuf.size) {
+            // An incomplete response can be a restart mid-handshake. Only a
+            // complete response can establish a protocol or token failure.
             closePending(connectingSocket)
             throw WirelessConnectError.NetworkUnreachable
-        }
-        if (read != responseBuf.size) {
-            closePending(connectingSocket)
-            throw WirelessConnectError.ProtocolError
         }
 
         val status = AuthHandshake.parseResponse(responseBuf) ?: run {
@@ -668,16 +647,11 @@ class StreamClient(
                     throw WirelessConnectError.NetworkUnreachable
                 }
                 connectingSocket.soTimeout = 0
-                clearPendingSocket(connectingSocket)
                 try {
                     installConnectedSocket(connectingSocket)
-                } catch (e: IOException) {
-                    // The pending field was already cleared, so cleanupTransport
-                    // has nothing left to close. Without this the socket, its
-                    // 64 KB read buffer, its DataOutputStream and the fd leak,
-                    // and the wireless retry loop repeats it up to 8 times.
+                } catch (_: IOException) {
                     closePending(connectingSocket)
-                    throw e
+                    throw WirelessConnectError.NetworkUnreachable
                 }
             }
 
@@ -713,7 +687,7 @@ class StreamClient(
             if (wifiNetwork != null) {
                 add(
                     "WiFi-bind" to {
-                        SocketFactory.getDefault().createSocket().also(wifiNetwork::bindSocket)
+                        createBoundSocket(wifiNetwork::bindSocket)
                     },
                 )
             }
@@ -799,6 +773,10 @@ class StreamClient(
         val output = DataOutputStream(s.getOutputStream())
         val generation =
             synchronized(transportLock) {
+                if (connectionAttemptCancelled || pendingSocket !== s) {
+                    throw IOException("Transport retired before protocol startup")
+                }
+                pendingSocket = null
                 transportGeneration += 1
                 socket = s
                 inputStream = input
@@ -946,13 +924,21 @@ class StreamClient(
         }
     }
 
-    private fun connectControlChannel() {
+    private fun connectControlChannel(generation: Long) {
         controlChannel.onLatencyMeasured = { rttMs -> onLatencyMeasured?.invoke(rttMs) }
         controlChannel.onBrightnessCommand = { value -> onBrightness?.invoke(value) }
-        controlChannel.connect()
+        synchronized(transportLock) {
+            if (transportGeneration == generation && isConnected && !connectionAttemptCancelled) {
+                controlChannel.connect()
+            }
+        }
     }
 
-    private suspend fun receiveData(generation: Long, onReady: () -> Unit = {}) =
+    private suspend fun receiveData(
+        generation: Long,
+        onSync: () -> Unit = {},
+        onReady: () -> Unit,
+    ) =
         withContext(Dispatchers.IO) {
             val (input, videoSocket) = synchronized(transportLock) {
                 if (transportGeneration != generation) return@synchronized null
@@ -963,7 +949,7 @@ class StreamClient(
             withStandbyAwareVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
                 diagLog("Video startup timed out waiting for a sync frame (generation=$generation)")
             }) { onStartupSignal ->
-                readVideoMessages(input, generation, onStartupSignal, onReady)
+                readVideoMessages(input, generation, onStartupSignal, onSync, onReady)
             }
         }
 
@@ -971,6 +957,7 @@ class StreamClient(
         input: DataInputStream,
         generation: Long,
         onStartupSignal: (VideoStartupSignal) -> Boolean,
+        onSync: () -> Unit,
         onReady: () -> Unit,
     ) {
         val pongBuffer = ByteArray(8)
@@ -990,6 +977,7 @@ class StreamClient(
                 if (!isKeyframe) return@accept false
                 if (!onStartupSignal(VideoStartupSignal.SYNC_FRAME)) throw SocketTimeoutException("Video startup timed out")
                 waitingForSync = false
+                onSync()
                 announceReady()
             }
             true
@@ -1244,7 +1232,7 @@ class StreamClient(
         force: Boolean = false,
         reason: String = "client request",
     ) {
-        if (hostVideoIdle || touchExecutor.isShutdown) return
+        if (hostVideoIdle || livenessPaused || touchExecutor.isShutdown) return
         val transport = currentTransport() ?: return
         val now = System.nanoTime()
         val shouldSend =
@@ -1264,7 +1252,7 @@ class StreamClient(
         val flags = if (force) KEYFRAME_REQUEST_FLAG_FORCE else 0
         diagLog("Requesting keyframe: reason=$reason, force=$force")
         touchScope.launch {
-            if (hostVideoIdle || !isTransportCurrent(transport)) return@launch
+            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@launch
             if (
                 controlChannel.requestKeyframe(
                     force,
@@ -1273,7 +1261,7 @@ class StreamClient(
             ) {
                 return@launch
             }
-            if (hostVideoIdle || !isTransportCurrent(transport)) return@launch
+            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@launch
 
             try {
                 inBandKeyframePacket[0] = MESSAGE_KEYFRAME_REQUEST.toByte()
@@ -1563,7 +1551,9 @@ class StreamClient(
         if (!hasMetadata && !isKeyframe) {
             isKeyframe = isSyncFrame(frameData, frameSize, streamCodecIsHevc)
         }
-        if (!acceptFrame(isKeyframe)) return
+        // Process framing and startup while hidden so the connection can still
+        // resume, but skip delivery and per-frame work until playback returns.
+        if (!acceptFrame(isKeyframe) || livenessPaused) return
 
         val receiveTimestamp = System.nanoTime()
         val previousFrameReceivedNs = lastVideoFrameReceivedNs
@@ -1686,13 +1676,13 @@ class StreamClient(
             pendingSocket?.close()
         } catch (_: Exception) {
         }
-        cleanupTransport(stopControl = true)
+        cleanupTransport()
         shutdownTouchExecutor()
         onConnectionStatus?.invoke(false)
         Log.d(TAG, "Disconnected")
     }
 
-    private fun cleanupTransport(stopControl: Boolean) {
+    private fun cleanupTransport() {
         // Advance both motion epochs so an already-scheduled drain from the
         // retired socket cannot consume or retain samples from a future session.
         touchMoveCoalescer.advanceBoundary()
@@ -1722,11 +1712,11 @@ class StreamClient(
         // A client that never connected has no control channel, and forcing one
         // here would run the port resolution (SharedPreferences + KeyStore) on
         // whichever thread called disconnect().
-        if (controlChannelHolder.isInitialized()) {
-            controlChannel.setSessionGeneration(retired.generation)
-        }
         resetVideoProbeState()
 
+        // Close sockets before wrappers so a pending read or write can leave.
+        runCatching { retired.socket?.close() }
+        runCatching { retired.pendingSocket?.close() }
         try {
             retired.output?.close()
         } catch (_: Exception) {
@@ -1735,16 +1725,10 @@ class StreamClient(
             retired.input?.close()
         } catch (_: Exception) {
         }
-        try {
-            retired.socket?.close()
-        } catch (_: Exception) {
-        }
-        try {
-            retired.pendingSocket?.close()
-        } catch (_: Exception) {
-        }
-        if (stopControl && controlChannelHolder.isInitialized()) {
+        if (controlChannelHolder.isInitialized()) {
+            // Control belongs to the same video attempt, even during retries.
             controlChannel.disconnect()
+            controlChannel.setSessionGeneration(retired.generation)
         }
     }
 
@@ -1754,16 +1738,8 @@ class StreamClient(
         // close in cleanupTransport(); the watchdog must not outlive the client.
         videoWriteWatchdog.shutdown()
         if (touchExecutor.isShutdown) return
-        touchExecutor.shutdown()
-        try {
-            if (!touchExecutor.awaitTermination(500, TimeUnit.MILLISECONDS)) {
-                touchExecutor.shutdownNow()
-                touchExecutor.awaitTermination(200, TimeUnit.MILLISECONDS)
-            }
-        } catch (e: InterruptedException) {
-            touchExecutor.shutdownNow()
-            Thread.currentThread().interrupt()
-        }
+        touchScope.cancel()
+        touchDispatcher.close()
     }
 
     private fun putFloatLE(
