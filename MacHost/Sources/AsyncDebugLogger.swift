@@ -46,6 +46,10 @@ final class AsyncDebugLogger {
     private var droppedEntries = 0
     private var fileHandle: FileHandle?
     private var fileBytes = 0
+    /// Whether each drained entry also pays a stdout `print` syscall. Captured
+    /// once at init so the release menu-bar build does not read the environment
+    /// per entry; file logging is unaffected either way.
+    let writeToStdout: Bool
 
     init(
         directoryURL: URL = AsyncDebugLogger.logDirectory(isTestProcess: AsyncDebugLogger.isTestProcess),
@@ -53,6 +57,25 @@ final class AsyncDebugLogger {
     ) {
         self.directoryURL = directoryURL
         self.maxLogBytes = max(1, maxLogBytes)
+        self.writeToStdout = Self.shouldWriteToStdout(
+            environment: ProcessInfo.processInfo.environment,
+            isDebugBuild: Self.isDebugBuild
+        )
+    }
+
+    /// Debug builds always mirror to stdout; release builds only when the user
+    /// opts in with `SIDESCREEN_STDOUT_LOG=1`.
+    static let isDebugBuild: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    static func shouldWriteToStdout(environment: [String: String], isDebugBuild: Bool) -> Bool {
+        if isDebugBuild { return true }
+        return environment["SIDESCREEN_STDOUT_LOG"] == "1"
     }
 
     /// Wait for queued diagnostics, without involving the capture/network queues.
@@ -101,7 +124,9 @@ final class AsyncDebugLogger {
             for entry in batch {
                 let line = "[\(Self.timestampFormatter.string(from: entry.date))] \(entry.message)\n"
                 output.append(line)
-                print(entry.message)
+                if writeToStdout {
+                    print(entry.message)
+                }
             }
             if dropped > 0 {
                 output.append("[\(Self.timestampFormatter.string(from: Date()))] debugLog dropped \(dropped) entries (queue full)\n")
@@ -178,8 +203,10 @@ final class AsyncDebugLogger {
         try? fileManager.moveItem(at: logURL, to: logURL.appendingPathExtension("1"))
     }
 
-    private static let timestampFormatter: DateFormatter = {
+    static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
         formatter.dateStyle = .none
         formatter.timeStyle = .medium
         return formatter
