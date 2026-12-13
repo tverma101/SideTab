@@ -229,4 +229,29 @@ class PowerPolicyTest {
         assertEquals(10, PowerPolicy.idleDisconnectSecs(0, externallyPowered = true))
         assertEquals(10, PowerPolicy.idleDisconnectSecs(-5, externallyPowered = false))
     }
+
+    @Test
+    fun idleDeadlineCanExpireWhileTheDeviceIsAsleep() {
+        val deadline = IdleDisconnectDeadline()
+        assertEquals(10_000L, deadline.schedule(nowMs = 0L, timeoutSecs = 10))
+
+        // The first check after the device wakes can be later than the timer.
+        assertFalse(deadline.hasExpired(nowMs = 9_999L))
+        assertTrue(deadline.hasExpired(nowMs = 65_000L))
+
+        deadline.clear()
+        assertFalse(deadline.hasExpired(nowMs = 65_000L))
+        assertEquals(10_000L, deadline.schedule(nowMs = 70_000L, timeoutSecs = 10))
+        assertFalse(deadline.hasExpired(nowMs = 79_999L))
+    }
+
+    @Test
+    fun powerChangeKeepsTheOriginalIdleStartTime() {
+        val deadline = IdleDisconnectDeadline()
+        deadline.schedule(nowMs = 1_000L, timeoutSecs = 300)
+
+        assertEquals(10_000L, deadline.schedule(nowMs = 21_000L, timeoutSecs = 30))
+        assertTrue(deadline.hasExpired(nowMs = 31_000L))
+        assertEquals(0L, deadline.schedule(nowMs = 32_000L, timeoutSecs = 30))
+    }
 }

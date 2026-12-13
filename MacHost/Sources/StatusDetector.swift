@@ -87,6 +87,33 @@ enum StatusDetector {
         return physicalUSBSerialsForPresence(from: output)
     }
 
+    static func physicalUSBClientSerial(videoPort: Int) -> String? {
+        guard !wirelessModeActive, let output = adbDevicesOutput() else { return nil }
+        return physicalUSBClientSerial(from: output, videoPort: videoPort) {
+            reverseListOutput(serial: $0, allowCached: false)
+        }
+    }
+
+    static func physicalUSBClientSerial(
+        from output: String, videoPort: Int, reverseList: (String) -> String?
+    ) -> String? {
+        let physical = usbSerials(from: output)
+        guard !physical.isEmpty else { return nil }
+        var owner: String?
+        for row in output.split(whereSeparator: \.isNewline) {
+            let fields = row.split(whereSeparator: \.isWhitespace)
+            guard fields.count >= 2, fields[1] == "device" else { continue }
+            let serial = String(fields[0])
+            guard let mappings = reverseList(serial) else { return nil }
+            guard reverseMappingConfigured(in: mappings, port: videoPort) else { continue }
+            guard owner == nil else { return nil }
+            owner = serial
+        }
+        // The Android client can stream with in-band control. Only the video
+        // port has to map, and a Wi-Fi ADB owner is not a physical USB client.
+        return owner.flatMap { physical.contains($0) ? $0 : nil }
+    }
+
     /// A successful but empty list is evidence; a failed or unrecognized
     /// response is not. Keep physically listed offline/unauthorized devices.
     static func physicalUSBSerialsForPresence(from output: String) -> [String]? {
@@ -165,9 +192,9 @@ enum StatusDetector {
     private static var lastReverseListCheck: Date = .distantPast
     private static let reverseListCacheSeconds: TimeInterval = 0.75
 
-    private static func reverseListOutput(serial: String) -> String? {
+    private static func reverseListOutput(serial: String, allowCached: Bool = true) -> String? {
         cacheLock.lock()
-        if cachedReverseListSerial == serial,
+        if allowCached, cachedReverseListSerial == serial,
            Date().timeIntervalSince(lastReverseListCheck) < reverseListCacheSeconds {
             let cached = cachedReverseList
             cacheLock.unlock()

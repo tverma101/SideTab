@@ -4,6 +4,27 @@ import XCTest
 @testable import SideScreen
 
 final class DisplaySleepWireTests: XCTestCase {
+    func testOccupiedVideoPortReportsListenerFailure() async throws {
+        let primary = StreamingServer(port: 0, controlPort: 0)
+        primary.start()
+        defer { primary.stop() }
+        let client = try await connect(to: primary)
+        defer { client.cancel() }
+        _ = try await receive(13, from: client)
+        let occupiedPort = try XCTUnwrap(primary.boundVideoPort)
+
+        let duplicate = StreamingServer(port: occupiedPort.rawValue, controlPort: occupiedPort.rawValue)
+        let failed = expectation(description: "occupied port reported to the app")
+        duplicate.onVideoListenerFailure = { error in
+            XCTAssertEqual(error as? NWError, .posix(.EADDRINUSE))
+            failed.fulfill()
+        }
+        duplicate.start()
+        defer { duplicate.stop() }
+        await fulfillment(of: [failed], timeout: 3)
+        XCTAssertFalse(duplicate.currentSessionSnapshot().live)
+    }
+
     func testSleepAndWakeOrderOnCapableConnection() async throws {
         let server = StreamingServer(port: 0, controlPort: 0)
         server.start()
@@ -168,7 +189,11 @@ final class DisplaySleepWireTests: XCTestCase {
         server.setDisplaySleeping(true)
         let firstIdle = try await receive(1, from: first)
         XCTAssertEqual(firstIdle, Data([17]))
-        let removed = server.currentSessionEvent()
+        let snapshot = server.currentSessionSnapshot()
+        let removed = StreamingServer.SessionEvent(
+            serverID: snapshot.serverID, sessionGeneration: snapshot.generation, clientHost: "127.0.0.1"
+        )
+        XCTAssertEqual(server.currentSessionEvent(), removed)
         server.disconnectClientForTransportLoss(expected: removed)
         let eof = try await receive(1, from: first)
         XCTAssertTrue(eof.isEmpty)
@@ -207,6 +232,42 @@ final class DisplaySleepWireTests: XCTestCase {
             client.cancel()
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+    }
+
+    func testAdvertisedServiceIncludesControlPortTXTRecord() {
+        let server = StreamingServer(port: 54321, controlPort: 54329)
+        let service = server.advertisedService(name: "test-host")
+        XCTAssertEqual(service.name, "test-host")
+        XCTAssertEqual(service.type, WirelessServiceIdentity.serviceType)
+        XCTAssertTrue(service.noAutoRename)
+        XCTAssertEqual(service.txtRecordObject?["c"], "54329")
+    }
+
+    func testSessionTimeoutClosesClientAndKeepsListenerReadyForReconnect() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let timedOut = expectation(description: "session timed out")
+        server.onClientDisconnected = { _, reason in
+            if reason == .timedOut { timedOut.fulfill() }
+        }
+        server.start()
+        defer { server.stop() }
+
+        let first = try await connect(to: server)
+        defer { first.cancel() }
+        _ = try await receive(13, from: first)
+        XCTAssertTrue(server.currentSessionSnapshot().live)
+
+        server.checkSessionLifetimeForTesting(now: .now + SessionLifetimePolicy.defaultDisconnectTimeout + .seconds(1))
+        let eof = try await receive(1, from: first)
+        XCTAssertTrue(eof.isEmpty)
+        await fulfillment(of: [timedOut], timeout: 2)
+        XCTAssertFalse(server.currentSessionSnapshot().live)
+
+        // Listener remains up so a fresh client can reconnect cleanly.
+        let replacement = try await connect(to: server)
+        defer { replacement.cancel() }
+        _ = try await receive(13, from: replacement)
+        XCTAssertTrue(server.currentSessionSnapshot().live)
     }
 
     private func touchPacket(x: Float) -> Data {

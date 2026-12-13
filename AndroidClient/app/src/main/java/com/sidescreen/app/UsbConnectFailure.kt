@@ -1,5 +1,6 @@
 package com.sidescreen.app
 
+import java.io.EOFException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -23,7 +24,7 @@ enum class UsbConnectFailure {
     companion object {
         fun from(e: Exception): UsbConnectFailure =
             when (e) {
-                is ConnectException -> MAC_SERVER_NOT_RUNNING
+                is ConnectException, is EOFException -> MAC_SERVER_NOT_RUNNING
                 is NoRouteToHostException, is UnknownHostException -> CANNOT_REACH_MAC
                 is SocketTimeoutException -> TIMED_OUT
                 else -> OTHER

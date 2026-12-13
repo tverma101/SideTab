@@ -75,6 +75,7 @@ class WirelessTabController(
     // Keystore is recovering), but that must not turn a recoverable connection
     // error into a QR-only dead end.
     private var lastAttemptedEntry: PairedHostStorage.Entry? = null
+    private var discoveryConnectionEntry: PairedHostStorage.Entry? = null
     private var pendingPairingSave: Job? = null
 
     private fun cachedEntry(): PairedHostStorage.Entry? {
@@ -97,6 +98,7 @@ class WirelessTabController(
 
     private fun startManualReconnect() {
         discoveryRecoveryInFlight = false
+        discoveryConnectionEntry = null
         discovery.cancel()
         val entry =
             cachedEntry() ?: run {
@@ -109,6 +111,10 @@ class WirelessTabController(
     }
 
     private fun forgetPairing() {
+        discovery.cancel()
+        discoveryRecoveryInFlight = false
+        discoveryRecoveryArmed = false
+        discoveryConnectionEntry = null
         cancelPendingPairingSave()
         // clear() is intentionally synchronous: Forget Pairing is a security
         // boundary and must durably invalidate storage before this action returns.
@@ -181,6 +187,9 @@ class WirelessTabController(
     }
 
     fun onScanResult(url: String) {
+        discovery.cancel()
+        discoveryRecoveryInFlight = false
+        discoveryConnectionEntry = null
         val parsed = PairingURL.parse(url)
         if (parsed == null) {
             views.repairTitle.text = activity.getString(R.string.wireless_qr_invalid_title)
@@ -224,6 +233,7 @@ class WirelessTabController(
     fun onUserDisconnected() {
         discoveryRecoveryArmed = true
         discoveryRecoveryInFlight = false
+        discoveryConnectionEntry = null
         discovery.cancel()
         val entry = cachedEntry()
         if (entry == null) {
@@ -234,6 +244,7 @@ class WirelessTabController(
     }
 
     fun onConnectError(error: StreamClient.WirelessConnectError) {
+        discoveryConnectionEntry = null
         val cached = cachedEntry()
         when (error) {
             is StreamClient.WirelessConnectError.NetworkUnreachable -> {
@@ -303,10 +314,19 @@ class WirelessTabController(
                 entry.copy(
                     host = endpoint.host,
                     port = endpoint.port,
+                    controlPortOverride =
+                        if (endpoint.controlPort == null) {
+                            entry.controlPortOverride
+                        } else {
+                            endpoint.controlPort.takeUnless { it == endpoint.port + 1 }
+                        },
                     alternateHosts = endpoint.alternateHosts,
                 )
-            lastAttemptedEntry = copyEntry(updated)
-            persistPairing(updated)
+            if (updated.effectiveControlPort() == null) {
+                showNetworkRepair(entry)
+                return@resolve
+            }
+            discoveryConnectionEntry = updated
             val deviceName = AuthHandshake.sanitizeDeviceName(android.os.Build.MODEL)
             showConnecting(
                 activity.getString(R.string.wireless_reconnecting_mac, updated.macName),
@@ -328,10 +348,11 @@ class WirelessTabController(
     @Synchronized
     private fun persistPairing(entry: PairedHostStorage.Entry) {
         pendingPairingSave?.cancel()
+        val generation = storage.reserveSave()
         pendingPairingSave =
             activity.lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    storage.save(entry)
+                    storage.save(entry, generation)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -395,6 +416,15 @@ class WirelessTabController(
     ) {
         discoveryRecoveryArmed = true
         discoveryRecoveryInFlight = false
+        val validated = discoveryConnectionEntry ?: lastAttemptedEntry
+        discoveryConnectionEntry = null
+        if (validated != null) {
+            val favourite = copyEntry(validated).copy(host = ip, alternateHosts = validated.allHosts().filter { it != ip })
+            if (favourite != lastAttemptedEntry) {
+                lastAttemptedEntry = favourite
+                persistPairing(favourite)
+            }
+        }
         views.connectedMacName.text = macName
         views.connectedMacIp.text = ip
         transition(State.CONNECTED)

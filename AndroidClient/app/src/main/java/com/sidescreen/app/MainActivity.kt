@@ -163,6 +163,7 @@ class MainActivity : AppCompatActivity() {
      */
     private val usbReconnectPolicy = USBReconnectPolicy()
     private var usbReconnectJob: Job? = null
+    private var usbResumeClient: StreamClient? = null
 
     /**
      * Identity of a wired session plus whether it actually reached "connected".
@@ -233,7 +234,7 @@ class MainActivity : AppCompatActivity() {
     // PowerPolicy.idleDisconnectSecs) so an unused tablet reaches Android's
     // normal idle/Doze path. A killed process needs no timer — its sockets die
     // and the host's idle-sleep takes over.
-    private var backgroundedAtMs = 0L
+    private val autoDisconnectDeadline = IdleDisconnectDeadline()
     private var autoDisconnectJob: Job? = null
     private var autoDisconnectReason = ""
 
@@ -243,6 +244,7 @@ class MainActivity : AppCompatActivity() {
     // STARTED while onStart() itself runs.
     private var powerStateReceiver: BroadcastReceiver? = null
     private var activityInForeground = false
+    @Volatile private var videoPlaybackAllowed = false
     private var externallyPowered = false
     private var powerSaveMode = false
     private var lastPowerPolicySignature: String? = null
@@ -282,7 +284,6 @@ class MainActivity : AppCompatActivity() {
         setupSettingsButton()
         restoreOverlayPosition()
         restoreSettingsButtonPosition()
-        startChecklistUpdates()
         setupModeToggle()
         setupWirelessController()
         setupVsrCommandReceiver()
@@ -311,7 +312,11 @@ class MainActivity : AppCompatActivity() {
             val mode = if (checkedId == R.id.modeWireless) ConnectionMode.WIRELESS else ConnectionMode.USB
             val leavingWireless = prefs.connectionMode == ConnectionMode.WIRELESS && mode == ConnectionMode.USB
             prefs.connectionMode = mode
-            if (leavingWireless) {
+            if (mode == ConnectionMode.WIRELESS && streamClient?.isWirelessSession == false) {
+                // Cancelling the retry timer cannot stop a USB attempt that
+                // already opened its socket. Retire that client too.
+                disconnect()
+            } else if (leavingWireless) {
                 if (streamClient?.isWirelessSession == true) {
                     disconnect()
                 } else {
@@ -330,15 +335,10 @@ class MainActivity : AppCompatActivity() {
             // Wired recovery must never outlive the mode it belongs to: the
             // resume target is a wired endpoint, and switching to Wireless means
             // the user is no longer asking for a USB session.
-            usbReconnectJob?.cancel()
-            usbReconnectJob = null
-            usbReconnectPolicy.onSessionEnded()
+            cancelUsbRecovery()
+            lastUsbSession?.everConnected = false
         }
-        // USB checklist polls 127.0.0.1:port every 2s via adb-reverse to verify Mac
-        // server reachability. While in Wireless mode that probe creates loopback
-        // connections that fight the wireless session for the Mac's single client
-        // slot — kicking the wireless client off seconds after it auths. Pause
-        // checklist updates whenever Wireless is the active tab.
+        // The checklist reports local USB prerequisites for the USB tab.
         if (mode == ConnectionMode.WIRELESS) {
             stopChecklistUpdates()
         } else {
@@ -412,6 +412,7 @@ class MainActivity : AppCompatActivity() {
                 addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(USB_STATE_ACTION)
             }
         val receiver =
             object : BroadcastReceiver() {
@@ -429,6 +430,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePowerState(intent: Intent?) {
+        if (intent?.action == USB_STATE_ACTION) {
+            updateUsbCableState(intent)
+            return
+        }
         val wasPowered = externallyPowered
         when (intent?.action) {
             Intent.ACTION_POWER_CONNECTED -> externallyPowered = true
@@ -439,32 +444,38 @@ class MainActivity : AppCompatActivity() {
                 }
         }
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val interactive = powerManager.isInteractive
+        val wasVideoPlaybackAllowed = videoPlaybackAllowed
+        videoPlaybackAllowed = activityInForeground && interactive
         powerSaveMode = powerManager.isPowerSaveMode
         applyPowerPolicy()
 
-        if (!powerManager.isInteractive) {
+        if (!interactive) {
+            stopChecklistUpdates()
             // A dropped USB session is already isConnected == false, so the
             // branch below never runs. Without this the resume job dials again
             // when the screen comes back, or recordAttempt spends a retry that
             // the screen-off was supposed to cancel.
-            usbReconnectJob?.cancel()
-            usbReconnectJob = null
-            usbReconnectPolicy.onSessionEnded()
+            cancelUsbRecovery(preserveRememberedSession = true)
         }
 
-        if (!isConnected) return
-        if (!powerManager.isInteractive) {
+        if (!isConnected) {
+            if (videoPlaybackAllowed && intent?.action == Intent.ACTION_SCREEN_ON && prefs.connectionMode == ConnectionMode.USB) {
+                startChecklistUpdates()
+            }
+            return
+        }
+        if (disconnectIfIdleExpired()) return
+        if (!interactive) {
             // A screen-off broadcast does not always stop a fullscreen
-            // activity. Stop latency pings now and arm the same bounded idle
-            // teardown so the decoder cannot run indefinitely in the dark.
-            brightnessController.restore()
-            streamClient?.setLivenessPaused(true)
-            stopPingTimer()
+            // activity. Release playback when the screen goes dark and arm
+            // the same bounded idle teardown even if the Activity stays started.
+            if (wasVideoPlaybackAllowed) {
+                brightnessController.restore()
+                pauseVideoPlayback()
+            }
             if (autoDisconnectJob?.isActive != true) scheduleAutoDisconnect("screen-off")
-        } else if (activityInForeground && intent?.action == Intent.ACTION_SCREEN_ON) {
-            cancelAutoDisconnect()
-            streamClient?.setLivenessPaused(false)
-            startPingTimer()
+        } else if (videoPlaybackAllowed && intent?.action == Intent.ACTION_SCREEN_ON && resumeVideoPlayback()) {
             // If the host woke from standby while the tablet screen was off,
             // decoder creation was deferred until the screen became interactive.
             if (!hostVideoIdle && videoDecoder == null) {
@@ -475,6 +486,29 @@ class MainActivity : AppCompatActivity() {
         // already running; the idle start time is kept.
         if (wasPowered != externallyPowered && autoDisconnectJob?.isActive == true) {
             scheduleAutoDisconnect(autoDisconnectReason)
+        }
+    }
+
+    private fun updateUsbCableState(intent: Intent) {
+        val configured = intent.getBooleanExtra("connected", false) && intent.getBooleanExtra("configured", false)
+        val eligible = videoPlaybackAllowed && prefs.connectionMode == ConnectionMode.USB &&
+            lastUsbSession?.let {
+                it.everConnected && (it.host == UsbConnectionTarget.DEFAULT_HOST || it.host == "::1")
+            } == true
+        usbReconnectPolicy.noteCableState(configured, eligible)
+        if (eligible && streamClient == null && usbReconnectPolicy.rearmAfterReplug()) {
+            handleUsbSessionDropped(activeConnectionGeneration, dropBelongsToCurrentSession = true)
+        }
+    }
+
+    private fun cancelUsbRecovery(preserveRememberedSession: Boolean = false) {
+        usbReconnectJob?.cancel()
+        usbReconnectJob = null
+        usbReconnectPolicy.onSessionEnded()
+        if (usbResumeClient != null && streamClient === usbResumeClient) {
+            val hadEverConnected = preserveRememberedSession && lastUsbSession?.everConnected == true
+            disconnect()
+            if (hadEverConnected) lastUsbSession?.everConnected = true
         }
     }
 
@@ -1558,7 +1592,7 @@ class MainActivity : AppCompatActivity() {
      * while it ran is released instead of published.
      */
     private fun initializeDecoderForCurrentSurface() {
-        if (hostVideoIdle) return
+        if (hostVideoIdle || !videoPlaybackAllowed) return
         if (displayWidth <= 0 || displayHeight <= 0) {
             mainDiag("initializeDecoder skipped — no display config yet")
             return
@@ -2016,7 +2050,7 @@ class MainActivity : AppCompatActivity() {
         timestamp: Long,
         isKeyframe: Boolean,
     ) {
-        if (hostVideoIdle || !isCurrentConnection(client, generation)) {
+        if (hostVideoIdle || !videoPlaybackAllowed || !isCurrentConnection(client, generation)) {
             return
         }
 
@@ -2048,7 +2082,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             updateVideoSurfaceVisibility()
             applyPowerPolicy()
-            if (activityInForeground && (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive) {
+            if (videoPlaybackAllowed) {
                 initializeDecoderForCurrentSurface()
             }
         }
@@ -2137,6 +2171,7 @@ class MainActivity : AppCompatActivity() {
                     if (connected) client.disconnect()
                     return@runOnUiThread
                 }
+                if (usbResumeClient === client) usbResumeClient = null
 
                 if (connected) {
                     isConnected = true
@@ -2149,9 +2184,7 @@ class MainActivity : AppCompatActivity() {
                     // outage budgets until this session renders real output.
                     usbReconnectJob?.cancel()
                     usbReconnectJob = null
-                    val isForeground =
-                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
-                            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+                    val isForeground = videoPlaybackAllowed
                     client.setLivenessPaused(!isForeground)
                     applyPowerPolicy()
                     // A reconnect that lands while backgrounded is still an
@@ -2199,6 +2232,7 @@ class MainActivity : AppCompatActivity() {
         client.onHostVideoStandbyChanged = { idle ->
             runOnUiThread {
                 if (!isCurrentConnection(client, generation) || !isConnected) return@runOnUiThread
+                if (idle && !client.isWirelessSession) lastUsbSession?.everConnected = true
                 applyHostVideoStandby(idle)
             }
         }
@@ -2269,9 +2303,8 @@ class MainActivity : AppCompatActivity() {
         droppedGeneration: Long,
         dropBelongsToCurrentSession: Boolean,
     ) {
-        val session = lastUsbSession?.takeIf { it.everConnected } ?: return
+        if (lastUsbSession?.everConnected != true) return
         val now = SystemClock.elapsedRealtime()
-        usbReconnectPolicy.onSessionDropped(now)
         val eligible =
             // [dropBelongsToCurrentSession] is computed before streamClient is
             // cleared; a newer connect/disconnect would have advanced the
@@ -2281,10 +2314,11 @@ class MainActivity : AppCompatActivity() {
                 activityInForeground &&
                 (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
                 prefs.connectionMode == ConnectionMode.USB
+        if (eligible) usbReconnectPolicy.rearmAfterReplug()
         if (!usbReconnectPolicy.shouldAttemptResume(eligible, now)) {
             // Only a genuinely eligible drop that ran out of budget earns a
             // prompt; a user Disconnect, background, or screen-off stays silent.
-            if (eligible && usbReconnectPolicy.spent(now)) finishUsbResume(session)
+            if (eligible && usbReconnectPolicy.spent(now)) finishUsbResume()
             return
         }
 
@@ -2292,10 +2326,9 @@ class MainActivity : AppCompatActivity() {
         scheduleUsbResumeAttempt(droppedGeneration, dropBelongsToCurrentSession)
     }
 
-    private fun finishUsbResume(session: UsbSession) {
-        usbReconnectPolicy.onSessionEnded()
-        session.everConnected = false
-        showError(getString(R.string.usb_fail_mac_server_not_running))
+    private fun finishUsbResume() {
+        usbReconnectJob = null
+        toast(getString(R.string.usb_fail_mac_server_not_running))
     }
 
     /**
@@ -2326,7 +2359,7 @@ class MainActivity : AppCompatActivity() {
                 if (!stillEligible) return@launch
                 val now = SystemClock.elapsedRealtime()
                 if (graceMs > remainingMs || !usbReconnectPolicy.recordAttempt(now)) {
-                    finishUsbResume(session)
+                    finishUsbResume()
                     return@launch
                 }
                 mainDiag(
@@ -2376,6 +2409,7 @@ class MainActivity : AppCompatActivity() {
                 controlPort = session.controlPort,
             )
         streamClient = client
+        usbResumeClient = client
         setupStreamClientCallbacks(client, generation, session.host)
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2412,6 +2446,7 @@ class MainActivity : AppCompatActivity() {
         // Switching to a wireless session retires the remembered wired endpoint
         // so a later wireless drop can never resume a stale USB session.
         lastUsbSession?.everConnected = false
+        usbResumeClient = null
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
@@ -2465,6 +2500,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         // Invalidate and close the previous client before creating its
         // replacement. Older callbacks are fenced by this generation.
+        usbResumeClient = null
         usbReconnectJob?.cancel()
         usbReconnectJob = null
         usbReconnectPolicy.onSessionEnded()
@@ -2543,6 +2579,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun disconnect(restoreUi: Boolean = true) {
         activeConnectionGeneration += 1
+        usbResumeClient = null
         // An explicit Disconnect (or teardown) ends automatic USB recovery. The
         // generation bump below makes the dropped client's status callback inert,
         // so this is the single place that has to cancel the pending resume.
@@ -3063,37 +3100,30 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         activityInForeground = true
-        applyPowerPolicy()
         val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        videoPlaybackAllowed = interactive
         mainDiag(
             "onStart connected=$isConnected interactive=$interactive display=${displayWidth}x$displayHeight " +
                 "client=${streamClient != null}",
         )
-        if (interactive) {
-            // Back in the foreground with the screen on — cancel any pending
-            // background/screen-off auto-disconnect.
-            cancelAutoDisconnect()
-        } else if (isConnected) {
-            // A fullscreen activity can restart while the screen is still off.
-            scheduleAutoDisconnect("screen-off")
-        }
         if (isConnected) {
             if (interactive) {
-                // Samsung firmware can defer background socket delivery. Do not
-                // queue pings while stopped or while the screen is off; resume
-                // fresh RTT samples only once visible and interactive.
-                streamClient?.setLivenessPaused(false)
-                startPingTimer()
                 // Some Android builds recreate the SurfaceView without delivering a
                 // second display-config packet. Rebind the decoder to the new
                 // surface using the last negotiated stream dimensions.
-                binding.surfaceView.post {
-                    if (isConnected && activityInForeground) initializeDecoderForCurrentSurface()
+                if (resumeVideoPlayback()) {
+                    binding.surfaceView.post {
+                        if (isConnected) initializeDecoderForCurrentSurface()
+                    }
                 }
+            } else {
+                pauseVideoPlayback()
+                scheduleAutoDisconnect("screen-off")
             }
         } else if (prefs.connectionMode == ConnectionMode.USB) {
             startChecklistUpdates()
         }
+        applyPowerPolicy()
     }
 
     override fun onStop() {
@@ -3101,6 +3131,7 @@ class MainActivity : AppCompatActivity() {
         // Android may turn the screen off after this Activity leaves the
         // foreground, so the screen-on, brightness, and frame-rate requests go now.
         activityInForeground = false
+        videoPlaybackAllowed = false
         brightnessController.restore()
         stopChecklistUpdates()
         applyPowerPolicy()
@@ -3108,20 +3139,30 @@ class MainActivity : AppCompatActivity() {
             "onStop connected=$isConnected display=${displayWidth}x$displayHeight " +
                 "client=${streamClient != null}",
         )
-        // Do not queue pings while the activity is backgrounded. If Android
-        // delays delivery, those pongs would otherwise be measured as
-        // multi-second latency after the next foreground transition.
-        streamClient?.setLivenessPaused(true)
-        stopPingTimer()
+        pauseVideoPlayback()
         // Backgrounding ends automatic USB recovery: a resume that lands while
         // the tablet is away is exactly the unattended session the auto-disconnect
         // timer exists to tear down.
-        usbReconnectJob?.cancel()
-        usbReconnectJob = null
-        usbReconnectPolicy.onSessionEnded()
+        cancelUsbRecovery(preserveRememberedSession = true)
         // Backgrounded while streaming: arm the auto-disconnect timer.
         if (!isConnected) return
         scheduleAutoDisconnect("backgrounded")
+    }
+
+    private fun pauseVideoPlayback() {
+        streamClient?.setLivenessPaused(true)
+        stopPingTimer()
+        releaseVideoPipeline()
+    }
+
+    private fun resumeVideoPlayback(): Boolean {
+        // Coroutine delays may wait out device suspend on Android. Check the
+        // elapsed-time deadline before letting a returning Activity cancel it.
+        if (disconnectIfIdleExpired()) return false
+        cancelAutoDisconnect()
+        streamClient?.setLivenessPaused(false)
+        startPingTimer()
+        return true
     }
 
     /**
@@ -3132,8 +3173,6 @@ class MainActivity : AppCompatActivity() {
      */
     private fun scheduleAutoDisconnect(reason: String) {
         if (!isConnected) return
-        if (backgroundedAtMs == 0L) backgroundedAtMs = SystemClock.elapsedRealtime()
-        val idleSinceMs = backgroundedAtMs
         autoDisconnectReason = reason
         val secs =
             PowerPolicy.idleDisconnectSecs(
@@ -3145,23 +3184,25 @@ class MainActivity : AppCompatActivity() {
                     ),
                 externallyPowered = externallyPowered,
             )
+        val nowMs = SystemClock.elapsedRealtime()
+        val remainingMs = autoDisconnectDeadline.schedule(nowMs, secs)
         autoDisconnectJob?.cancel()
         autoDisconnectJob =
             lifecycleScope.launch {
-                delay((idleSinceMs + secs * 1000L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-                val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
-                if (isConnected && backgroundedAtMs == idleSinceMs && (!activityInForeground || !interactive)) {
-                    DiagLog.log(
-                        "MA",
-                        "auto-disconnect: $reason > ${secs}s (powered=$externallyPowered) — tearing down session",
-                    )
-                    disconnect()
-                }
+                delay(remainingMs)
+                disconnectIfIdleExpired()
             }
     }
 
+    private fun disconnectIfIdleExpired(): Boolean {
+        if (!isConnected || !autoDisconnectDeadline.hasExpired(SystemClock.elapsedRealtime())) return false
+        DiagLog.log("MA", "auto-disconnect: $autoDisconnectReason (powered=$externallyPowered) — tearing down session")
+        disconnect()
+        return true
+    }
+
     private fun cancelAutoDisconnect() {
-        backgroundedAtMs = 0L
+        autoDisconnectDeadline.clear()
         autoDisconnectJob?.cancel()
         autoDisconnectJob = null
     }
@@ -3197,6 +3238,9 @@ class MainActivity : AppCompatActivity() {
     // ==================== Connection Checklist ====================
 
     private fun startChecklistUpdates() {
+        // An idle disconnect can arrive after onStop. It must not restart the
+        // foreground checklist until the tablet can actually display it.
+        if (!videoPlaybackAllowed) return
         // Stop any existing runnable first to prevent duplicates. This loop
         // updates device-local prerequisites only; it never opens a network
         // socket. The Mac status is learned only from an explicit Connect.
@@ -3252,7 +3296,7 @@ class MainActivity : AppCompatActivity() {
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         val usbState =
             runCatching {
-                registerReceiver(null, IntentFilter("android.hardware.usb.action.USB_STATE"))
+                registerReceiver(null, IntentFilter(USB_STATE_ACTION))
             }.getOrNull()
         val isUsbConnected =
             usbState?.getBooleanExtra("connected", false) == true ||
@@ -3324,6 +3368,7 @@ class MainActivity : AppCompatActivity() {
         private const val TOUCH_ACTION_DOWN = 0
         private const val TOUCH_ACTION_MOVE = 1
         private const val TOUCH_ACTION_UP = 2
+        private const val USB_STATE_ACTION = "android.hardware.usb.action.USB_STATE"
         const val DIRECT_PIXEL_MIN_SCALE = 0.97f
     }
 

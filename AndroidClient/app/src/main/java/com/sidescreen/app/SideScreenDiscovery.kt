@@ -24,6 +24,7 @@ class SideScreenDiscovery(context: Context) {
         val host: String,
         val port: Int,
         val alternateHosts: List<String> = emptyList(),
+        val controlPort: Int? = null,
     )
 
     private val manager = context.applicationContext.getSystemService(NsdManager::class.java)
@@ -69,25 +70,23 @@ class SideScreenDiscovery(context: Context) {
 
         fun finish(endpoint: Endpoint?) {
             if (!finished.compareAndSet(false, true)) return
-            mainHandler.removeCallbacks(timeout)
-            if (discoveryStarted) {
-                try {
-                    manager.stopServiceDiscovery(discoveryListener)
-                } catch (_: Exception) {
+            mainHandler.post {
+                mainHandler.removeCallbacks(timeout)
+                if (discoveryStarted) {
+                    try {
+                        manager.stopServiceDiscovery(discoveryListener)
+                    } catch (_: Exception) {
+                    }
                 }
-            }
-            multicastLock?.let { lock ->
-                try {
-                    if (lock.isHeld) lock.release()
-                } catch (_: Exception) {
+                multicastLock?.let { lock ->
+                    try {
+                        if (lock.isHeld) lock.release()
+                    } catch (_: Exception) {
+                    }
                 }
-            }
-            if (requestGeneration == generation) {
-                cancelActive = null
-                mainHandler.post {
-                    // A newer request can begin after finish schedules the
-                    // callback but before the main queue delivers it.
-                    if (requestGeneration == generation) callback(endpoint)
+                if (requestGeneration == generation) {
+                    cancelActive = null
+                    callback(endpoint)
                 }
             }
         }
@@ -96,7 +95,7 @@ class SideScreenDiscovery(context: Context) {
             object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     Log.w(TAG, "NSD resolve failed for ${serviceInfo.serviceName}: $errorCode")
-                    finish(null)
+                    resolving.set(false)
                 }
 
                 @Suppress("DEPRECATION")
@@ -104,10 +103,12 @@ class SideScreenDiscovery(context: Context) {
                     val port = serviceInfo.port
                     val hosts = resolvedHosts(serviceInfo)
                     if (hosts.isEmpty() || port !in 1..65535) {
-                        finish(null)
+                        resolving.set(false)
                     } else {
                         Log.i(TAG, "NSD recovered SideScreen endpoints ${hosts.joinToString()} port=$port")
-                        finish(Endpoint(hosts.first(), port, hosts.drop(1)))
+                        val controlPort = serviceInfo.attributes["c"]?.toString(Charsets.UTF_8)
+                            ?.toIntOrNull()?.takeIf { it in 1..65535 && it != port }
+                        finish(Endpoint(hosts.first(), port, hosts.drop(1), controlPort))
                     }
                 }
             }
@@ -115,15 +116,17 @@ class SideScreenDiscovery(context: Context) {
         discoveryListener =
             object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(serviceType: String) {
-                    discoveryStarted = true
-                    if (finished.get() || requestGeneration != generation) {
-                        try {
-                            manager.stopServiceDiscovery(this)
-                        } catch (_: Exception) {
+                    mainHandler.post {
+                        if (finished.get() || requestGeneration != generation) {
+                            try {
+                                manager.stopServiceDiscovery(this)
+                            } catch (_: Exception) {
+                            }
+                        } else {
+                            discoveryStarted = true
+                            Log.i(TAG, "NSD discovery started for $expectedName")
                         }
-                        return
                     }
-                    Log.i(TAG, "NSD discovery started for $expectedName")
                 }
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -142,7 +145,7 @@ class SideScreenDiscovery(context: Context) {
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
 
-                override fun onDiscoveryStopped(serviceType: String) = Unit
+                override fun onDiscoveryStopped(serviceType: String) = finish(null)
 
                 override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                     Log.w(TAG, "NSD start failed: $errorCode")

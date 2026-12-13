@@ -318,7 +318,7 @@ class ControlChannel(
             if (targetNetwork != null) {
                 add(
                     "WiFi-bind" to {
-                        SocketFactory.getDefault().createSocket().also(targetNetwork::bindSocket)
+                        createBoundSocket(targetNetwork::bindSocket)
                     },
                 )
             }
@@ -380,6 +380,7 @@ class ControlChannel(
                             tcpActive = true
                             receivedPongOnCurrentConnection = false
                             outstandingPing.set(null)
+                            clockOffsetEstimator.reset()
                             connectionGeneration
                         }
                     }
@@ -464,11 +465,12 @@ class ControlChannel(
                         input.readFully(pongBuffer)
                         val clientTs = readLongLE(pongBuffer, 0)
                         val hostSendTs = readLongLE(pongBuffer, 8)
+                        if (!isTransportCurrent(s, generation)) return
                         receivedPongOnCurrentConnection = true
-                        val probe = outstandingPing.get()
-                        if (probe?.isAnsweredBy(generation, clientTs) == true) {
-                            outstandingPing.compareAndSet(probe, null)
-                        }
+                        val probe = outstandingPing.get() ?: continue
+                        if (!probe.isAnsweredBy(generation, clientTs) ||
+                            !outstandingPing.compareAndSet(probe, null)
+                        ) continue
                         val rtt = (arrival - clientTs) / 1_000_000.0
                         val processedAt = System.nanoTime()
                         val appDelay = (processedAt - arrival) / 1_000_000.0
@@ -491,6 +493,7 @@ class ControlChannel(
 
                     11 -> {
                         val value = input.readByte().toInt() and 0xFF
+                        if (!isTransportCurrent(s, generation)) return
                         DiagLog.log("CC", "BRIGHT command value=$value")
                         onBrightnessCommand?.invoke(value)
                     }
@@ -567,7 +570,7 @@ class ControlChannel(
 
     /** Generations advance only; late cleanup cannot move control backward. */
     fun setSessionGeneration(generation: Long) {
-        synchronized(sendLock) {
+        synchronized(connectLock) {
             if (generation > sessionGeneration) {
                 sessionGeneration = generation
             }
@@ -688,6 +691,10 @@ class ControlChannel(
                     armedAtNs = now,
                 )
             outstandingPing.set(pendingProbe)
+            if (pingsPaused) {
+                outstandingPing.compareAndSet(pendingProbe, null)
+                return true
+            }
             return try {
                 pingPacketScratch[0] = MESSAGE_PING.toByte()
                 putLongLE(pingPacketScratch, 1, now)
@@ -708,10 +715,8 @@ class ControlChannel(
 
     /** Suspend background probes without closing a healthy control socket. */
     fun setPingsPaused(paused: Boolean) {
-        synchronized(sendLock) {
-            pingsPaused = paused
-            if (paused) outstandingPing.set(null)
-        }
+        pingsPaused = paused
+        if (paused) outstandingPing.set(null)
     }
 
     fun requestKeyframe(

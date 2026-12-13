@@ -118,3 +118,24 @@ internal object PowerPolicy {
         return if (externallyPowered) configured else minOf(configured, BATTERY_IDLE_DISCONNECT_CAP_SECS)
     }
 }
+
+/** Tracks one uninterrupted idle interval using Android's sleep-inclusive elapsed time. */
+internal class IdleDisconnectDeadline {
+    private var idleSinceMs: Long? = null
+    private var deadlineMs: Long? = null
+
+    fun schedule(nowMs: Long, timeoutSecs: Int): Long {
+        val sinceMs = idleSinceMs ?: nowMs
+        idleSinceMs = sinceMs
+        val deadline = sinceMs + timeoutSecs * 1000L
+        deadlineMs = deadline
+        return (deadline - nowMs).coerceAtLeast(0L)
+    }
+
+    fun hasExpired(nowMs: Long): Boolean = deadlineMs?.let { nowMs >= it } == true
+
+    fun clear() {
+        idleSinceMs = null
+        deadlineMs = null
+    }
+}

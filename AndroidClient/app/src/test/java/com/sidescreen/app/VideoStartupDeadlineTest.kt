@@ -11,7 +11,7 @@ import java.io.EOFException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoStartupDeadlineTest {
@@ -40,7 +40,7 @@ class VideoStartupDeadlineTest {
                             assertTrue(readControlBytes.get())
                             assertTrue(timedOut.get())
                             assertTrue(client.isClosed)
-                            assertTrue(failure is SocketException || failure is EOFException)
+                            assertTrue(failure is SocketTimeoutException)
                         }
                     }
                 }
@@ -97,7 +97,7 @@ class VideoStartupDeadlineTest {
                                     if (client.getInputStream().read() == -1) throw EOFException()
                                 }
                             }.exceptionOrNull()
-                            assertTrue(failure is SocketException || failure is EOFException)
+                            assertTrue(failure is SocketTimeoutException)
                             assertTrue(timedOut.get())
                             assertTrue(client.isClosed)
                         }

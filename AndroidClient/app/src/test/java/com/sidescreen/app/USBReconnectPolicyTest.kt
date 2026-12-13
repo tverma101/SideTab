@@ -46,6 +46,7 @@ class USBReconnectPolicyTest {
 
         assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = t0))
         // 2.5s grace plus a slow connect attempt landed after the window.
+        assertFalse(policy.recordAttempt(t0 + 10_000L))
         assertFalse(policy.recordAttempt(t0 + 10_500L))
     }
 
@@ -167,5 +168,38 @@ class USBReconnectPolicyTest {
         policy.onConnected()
 
         assertEquals(2_500L, policy.nextDelayMs())
+    }
+
+    @Test
+    fun `a real cable replug can rearm an exhausted budget only once`() {
+        val policy = USBReconnectPolicy(maxAttempts = 1)
+        policy.noteCableState(configured = true, eligible = true)
+        policy.noteCableState(configured = false, eligible = true)
+        assertTrue(policy.shouldAttemptResume(eligible = true, nowMs = t0))
+        assertTrue(policy.recordAttempt(t0))
+        assertFalse(policy.rearmAfterReplug())
+        policy.noteCableState(configured = true, eligible = true)
+        assertTrue(policy.rearmAfterReplug())
+        assertFalse(policy.rearmAfterReplug())
+        assertEquals(0, policy.attemptCount)
+    }
+
+    @Test
+    fun `explicit disconnect while unplugged cancels replug recovery`() {
+        val policy = USBReconnectPolicy()
+        policy.noteCableState(configured = true, eligible = true)
+        policy.noteCableState(configured = false, eligible = true)
+        policy.onSessionEnded()
+        policy.noteCableState(configured = true, eligible = true)
+        assertFalse(policy.rearmAfterReplug())
+    }
+
+    @Test
+    fun `ineligible unplug stays disarmed when cable returns`() {
+        val policy = USBReconnectPolicy()
+        policy.noteCableState(configured = true, eligible = false)
+        policy.noteCableState(configured = false, eligible = false)
+        policy.noteCableState(configured = true, eligible = true)
+        assertFalse(policy.rearmAfterReplug())
     }
 }
