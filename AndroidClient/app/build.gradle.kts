@@ -46,8 +46,15 @@ android {
     }
 
     buildTypes {
+        // Debug stays unminified for fast iteration; release is minified
+        // with R8 and resource-shrunk. Keep rules live in proguard-rules.pro.
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (releaseSigningConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }

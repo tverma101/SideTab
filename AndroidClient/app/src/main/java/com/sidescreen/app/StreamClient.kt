@@ -160,6 +160,7 @@ class StreamClient(
     private var hostCaptureAgeSamples = 0L
 
     private val keyframeRequestLock = Any()
+    @Volatile
     private var lastKeyframeRequestNs = 0L
     private var lastKeyframeReceivedNs = 0L
 
@@ -180,6 +181,11 @@ class StreamClient(
     private var desyncedMessageCount = 0
 
     private val videoProbeLock = Any()
+
+    // Volatile so the per-frame fast path in [clearProbeStateIfNeeded] can
+    // observe "nothing to clear" without taking [videoProbeLock] on the
+    // read loop. All writes still happen under the lock.
+    @Volatile
     private var videoProbeOutstanding: VideoProbe? = null
     private var lastVideoProbeSentNs = 0L
 
@@ -189,7 +195,9 @@ class StreamClient(
      * a pong queued behind video data, a clean-frame gap on an idle desktop, or
      * a decoder stall all produce one. Retirement needs corroboration.
      */
+    @Volatile
     private var unansweredVideoProbes = 0
+    @Volatile
     private var firstUnansweredProbeNs = 0L
 
     /** Activity backgrounding pauses timeout enforcement without retiring TCP. */
@@ -874,7 +882,7 @@ class StreamClient(
         out.write(packet, 0, size)
         out.flush()
 
-        diagLog(
+        diagLog {
             String.format(
                 Locale.US,
                 "Advertised capabilities in one write: bytes=%d avcOnly=%s decoder=%s " +
@@ -883,8 +891,8 @@ class StreamClient(
                 avcOnly,
                 decoderLimit != null,
                 (System.nanoTime() - startedNs) / 1e6,
-            ),
-        )
+            )
+        }
     }
 
     private fun currentTransport(): TransportSnapshot? =
@@ -1034,7 +1042,9 @@ class StreamClient(
                         synchronized(videoProbeLock) {
                             sentTime == lastVideoProbeSentNs
                         }
-                    diagLog(String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe))
+                    if (BuildConfig.DEBUG) {
+                        diagLog { String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe) }
+                    }
                     if (!controlChannel.isConnected) {
                         onLatencyMeasured?.invoke(rtt)
                     }
@@ -1460,9 +1470,41 @@ class StreamClient(
         lastVideoReadNs = now
         // Positive liveness evidence wipes the accumulated unanswered-probe
         // run, so one good byte gives the client a clean slate.
+        clearProbeStateIfNeeded()
+    }
+
+    /**
+     * Clear the outstanding probe and miss run, but only when there is
+     * something to clear. This runs on every video type byte, so the common
+     * case (no probe outstanding, no accumulated misses) must not pay for
+     * [videoProbeLock] twice per frame.
+     */
+    private fun clearProbeStateIfNeeded() {
+        val observedProbe = videoProbeOutstanding
+        val observedUnanswered = unansweredVideoProbes
+        val observedFirstUnansweredNs = firstUnansweredProbeNs
+        if (
+            !shouldClearProbeState(
+                hasOutstandingProbe = observedProbe != null,
+                unansweredProbes = observedUnanswered,
+                firstUnansweredProbeNs = observedFirstUnansweredNs,
+            )
+        ) {
+            return
+        }
         synchronized(videoProbeLock) {
-            videoProbeOutstanding = null
-            resetUnansweredProbesLocked()
+            // Re-check against the unlocked observation so a newly armed probe
+            // or newly recorded miss that raced ahead of this lock acquisition
+            // is not silently discarded.
+            if (observedProbe != null && videoProbeOutstanding === observedProbe) {
+                videoProbeOutstanding = null
+            }
+            if (
+                unansweredVideoProbes == observedUnanswered &&
+                firstUnansweredProbeNs == observedFirstUnansweredNs
+            ) {
+                resetUnansweredProbesLocked()
+            }
         }
     }
 
@@ -1571,31 +1613,31 @@ class StreamClient(
         // separate video ping. Do not reconnect an actively delivering stream
         // merely because its pong is queued behind video data. The read loop
         // already cleared the probe when it consumed the frame's type byte;
-        // this also covers the miss counter.
-        synchronized(videoProbeLock) {
-            videoProbeOutstanding = null
-            resetUnansweredProbesLocked()
-        }
+        // this also covers the miss counter — via the same fast path, so the
+        // healthy frame rate does not take videoProbeLock a second time.
+        clearProbeStateIfNeeded()
 
         checkKeyframeFreshness(receiveTimestamp, isKeyframe, previousFrameReceivedNs)
         diagFrameCount++
         if (diagFrameCount == 1L) {
-            diagLog(
+            diagLog {
                 "First video frame: size=$frameSize, keyframe=$isKeyframe, " +
-                    "metadata=$hasMetadata, callback=${onFrameReceived != null}",
-            )
+                    "metadata=$hasMetadata, callback=${onFrameReceived != null}"
+            }
         }
         if (diagFrameCount % 60L == 0L) {
-            val avgCallbackMs =
-                if (frameCallbackSamples > 0) {
-                    frameCallbackAccumNs / 1e6 / frameCallbackSamples
-                } else {
-                    0.0
-                }
-            diagLog(
+            // Average + formatting live inside the lazy supplier so release
+            // builds skip them; the accumulator reset stays unconditional.
+            diagLog {
+                val avgCallbackMs =
+                    if (frameCallbackSamples > 0) {
+                        frameCallbackAccumNs / 1e6 / frameCallbackSamples
+                    } else {
+                        0.0
+                    }
                 "Frames received: $diagFrameCount, readLoop callback avg=" +
-                    String.format(Locale.US, "%.2fms", avgCallbackMs),
-            )
+                    String.format(Locale.US, "%.2fms", avgCallbackMs)
+            }
             frameCallbackAccumNs = 0
             frameCallbackSamples = 0
         }
@@ -1617,11 +1659,11 @@ class StreamClient(
     private fun recordHostCaptureTiming(hostCaptureUptimeNs: Long) {
         if (!hostCaptureSeen) {
             hostCaptureSeen = true
-            val offsetNs = controlChannel.hostClockOffsetNs
-            diagLog(
+            diagLog {
+                val offsetNs = controlChannel.hostClockOffsetNs
                 "Frame timestamps are host uptime ns; clock offset " +
-                    "${if (offsetNs == null) "not estimated yet" else "${offsetNs / 1_000_000}ms"}",
-            )
+                    "${if (offsetNs == null) "not estimated yet" else "${offsetNs / 1_000_000}ms"}"
+            }
             return
         }
         hostCaptureSampleCount++
@@ -1634,7 +1676,9 @@ class StreamClient(
         }
         hostCaptureAgeSumNs += captureToArrivalNs
         hostCaptureAgeSamples++
-        diagLog(
+        // Formatting lives in the lazy supplier; the reset below is
+        // unconditional so release builds keep the same sampling cadence.
+        diagLog {
             String.format(
                 Locale.US,
                 "Capture-to-arrival avg=%.1fms over %d frames (hostSendTs offset %.0fms, rtt %.2fms)",
@@ -1642,8 +1686,8 @@ class StreamClient(
                 hostCaptureAgeSamples,
                 offsetNs / 1e6,
                 controlChannel.hostClockSampleRttMs,
-            ),
-        )
+            )
+        }
         hostCaptureAgeSumNs = 0
         hostCaptureAgeSamples = 0
     }
@@ -1674,7 +1718,15 @@ class StreamClient(
 
         val keyframeAgeNs = receiveTimestamp - lastKeyframeNs
         if (keyframeAgeNs > staleIntervalNs) {
-            requestKeyframe(reason = "last keyframe ${keyframeAgeNs / 1_000_000L}ms ago")
+            // Peek at the throttle before interpolating the reason string:
+            // on a stale stream this check runs per frame, and
+            // requestKeyframe's own interval gate would discard the string
+            // on almost every one. The authoritative gate stays inside
+            // requestKeyframe; this unsynchronized read is only a peek.
+            val lastRequestNs = lastKeyframeRequestNs
+            if (lastRequestNs <= 0L || receiveTimestamp - lastRequestNs >= KEYFRAME_REQUEST_INTERVAL_NS) {
+                requestKeyframe(reason = "last keyframe ${keyframeAgeNs / 1_000_000L}ms ago")
+            }
         }
     }
 
@@ -1790,6 +1842,15 @@ class StreamClient(
 
     private fun diagLog(msg: String) = DiagLog.log("SC", msg)
 
+    /**
+     * Lazy overload for hot paths: the supplier only runs in debug builds,
+     * so per-frame interpolation and `String.format` costs are skipped
+     * entirely in release instead of being built and discarded.
+     */
+    private fun diagLog(msg: () -> String) {
+        if (BuildConfig.DEBUG) DiagLog.log("SC", msg())
+    }
+
     companion object {
         private const val TAG = "StreamClient"
         private const val MAX_FRAME_SIZE = 5 * 1024 * 1024
@@ -1818,6 +1879,17 @@ class StreamClient(
         internal const val WIRELESS_KEYFRAME_STALE_INTERVAL_NS = 35_000_000_000L
         private const val COALESCED_INPUT_BURST = 2
         private const val TOUCH_ACTION_MOVE = 1
+
+        /**
+         * True when probe state carries anything a read must clear: an
+         * outstanding probe, or a non-empty unanswered-probe miss run.
+         * The per-frame fast path skips [videoProbeLock] entirely when false.
+         */
+        internal fun shouldClearProbeState(
+            hasOutstandingProbe: Boolean,
+            unansweredProbes: Int,
+            firstUnansweredProbeNs: Long,
+        ): Boolean = hasOutstandingProbe || unansweredProbes != 0 || firstUnansweredProbeNs != 0L
 
         private const val MESSAGE_VIDEO_FRAME = 0
         private const val MESSAGE_DISPLAY_CONFIG = 1
