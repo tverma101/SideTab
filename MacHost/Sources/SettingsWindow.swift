@@ -1408,6 +1408,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// settings graph (timers, QR view, subscriptions) alive for as long as
     /// the process runs, even though the window is almost always hidden.
     private var hostingView: NSHostingView<SettingsView>?
+    private var pendingDetachWorkItem: DispatchWorkItem?
 
     /// True between the lazy attach in `present()` and the detach on
     /// close/order-out. The controller (and its deferred window) stays alive
@@ -1448,9 +1449,6 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         super.init(window: window)
         window.delegate = self
-        window.onOrderOut = { [weak self] in
-            self?.detachHostingViewIfNeeded()
-        }
     }
 
     /// Build and attach the hosting view on first use; re-attach after a
@@ -1458,13 +1456,9 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// deliberate: reopening then re-runs every `onAppear` refresh — QR,
     /// paired list, daemon toggle state — against current values.
     func attachHostingViewIfNeeded() {
-        guard let window else { return }
-        if let hostingView {
-            if window.contentView !== hostingView {
-                window.contentView = hostingView
-            }
-            return
-        }
+        pendingDetachWorkItem?.cancel()
+        pendingDetachWorkItem = nil
+        guard let window, hostingView == nil else { return }
         let view = NSHostingView(rootView: SettingsView(
             settings: displaySettings,
             runtime: displayRuntime,
@@ -1475,17 +1469,31 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// Release the hosting view and clear the window's content. Idempotent:
-    /// both `windowWillClose` and `orderOut` funnel here, and only the first
-    /// call fires `onWindowHidden`.
+    /// only the first detach fires `onWindowHidden`.
     func detachHostingViewIfNeeded() {
-        guard hostingView != nil || window?.contentView != nil else { return }
+        pendingDetachWorkItem?.cancel()
+        pendingDetachWorkItem = nil
+        guard hostingView != nil || window?.contentView is NSHostingView<SettingsView> else { return }
         window?.contentView = nil
         hostingView = nil
         onWindowHidden?()
     }
 
     func windowWillClose(_ notification: Notification) {
-        detachHostingViewIfNeeded()
+        // Defer SwiftUI dismantle until after AppKit finishes its close
+        // sequence, avoiding synchronous contentView mutation mid-close.
+        // Only detach on actual close — temporary order-outs (Cmd-H hide,
+        // miniaturize/deminiaturize, display changes) keep the view so the
+        // window never restores blank.
+        pendingDetachWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDetachWorkItem = nil
+            guard self.window?.isVisible != true else { return }
+            self.detachHostingViewIfNeeded()
+        }
+        pendingDetachWorkItem = work
+        DispatchQueue.main.async(execute: work)
     }
 
     /// Show the settings window on the active Space and, when it is not
@@ -1536,17 +1544,6 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 }
 
 class ConstrainedWindow: NSWindow {
-    /// Called after the window orders out (close button, programmatic
-    /// `orderOut`, or close completion). `NSWindowDelegate` has no order-out
-    /// callback, so the settings controller uses this to detach its hosting
-    /// view on every hide path, not only `windowWillClose`.
-    var onOrderOut: (() -> Void)?
-
-    override func orderOut(_ sender: Any?) {
-        super.orderOut(sender)
-        onOrderOut?()
-    }
-
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         guard let screen = screen ?? self.screen ?? NSScreen.main else {
             return frameRect

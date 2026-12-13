@@ -39,7 +39,8 @@ final class BrightnessMonitor {
     /// run loop; the main actor is only hopped to when the mtime actually
     /// changes, so an idle menu-bar host pays no main-thread wakeups for a
     /// file that has not moved.
-    private var pollTimer: DispatchSourceTimer?
+    private let pollTimerBox = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+    private var runGeneration: UInt64 = 0
     /// Last mtime observed by the poll queue. Lock-guarded box because the
     /// poll handler runs off the main actor (`nonisolated` mutable storage
     /// is not allowed on an actor-isolated class).
@@ -59,14 +60,23 @@ final class BrightnessMonitor {
         self.displayNames = displayNames
     }
 
+    deinit {
+        pollTimerBox.withLock { timer in
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
     /// Stat-poll on a utility queue with 100 ms leeway (the DispatchSource
     /// equivalent of the old timer's 0.1 s tolerance). Only a changed mtime
     /// hops to the main actor to parse and dispatch, so the 3 Hz poll never
     /// wakes the main run loop for an untouched prefs file.
     func start() {
-        guard pollTimer == nil else { return }
+        guard pollTimerBox.withLock({ $0 == nil }) else { return }
+        runGeneration &+= 1
+        let gen = runGeneration
         let path = prefsPath
-        let interval = DispatchTimeInterval.milliseconds(max(1, Int((pollS * 1000).rounded())))
+        let interval = DispatchTimeInterval.milliseconds(max(50, Int((pollS * 1000).rounded())))
         let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "BrightnessMonitor.poll", qos: .utility))
         source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
         source.setEventHandler { [weak self] in
@@ -81,19 +91,24 @@ final class BrightnessMonitor {
             }
             guard changed else { return }
             Task { @MainActor [weak self] in
-                self?.processPrefsChange(mtime: mt)
+                guard let self, self.runGeneration == gen,
+                      self.pollTimerBox.withLock({ $0 != nil }) else { return }
+                self.processPrefsChange(mtime: mt)
             }
         }
+        pollTimerBox.withLock { $0 = source }
         source.resume()
-        pollTimer = source
         debugLog("BrightnessMonitor: watching \(prefsPath) (poll \(pollS)s)")
     }
 
     /// Also cancels a pending debounced send: without this a slider drag
     /// coalesced just before stop() pushes its value through a stopped server.
     func stop() {
-        pollTimer?.cancel()
-        pollTimer = nil
+        runGeneration &+= 1
+        pollTimerBox.withLock { timer in
+            timer?.cancel()
+            timer = nil
+        }
         pendingDebounce?.cancel()
         pendingDebounce = nil
     }

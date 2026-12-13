@@ -75,15 +75,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var surfaceProbeInFlight = false
     private var surfaceProbeStartedAt: Date?
     private var surfaceProbeGeneration: UInt64 = 0
+    private var pendingForcedSurfaceProbe = false
     private var lastSurfaceProbeAt: ContinuousClock.Instant?
     /// Off-main IOKit registry scans replacing synchronous
     /// `registryAttachments()` walks on the main actor (disconnect detection
     /// while connected, replug detection while disconnected). Single-flight
-    /// with state fences so probes cannot pile up.
+    /// with generation + state fences so probes cannot pile up even after a
+    /// watchdog restart.
     private var registryProbeInFlight = false
     private var registryProbeStartedAt: Date?
+    private var registryProbeGeneration: UInt64 = 0
     private var replugProbeInFlight = false
     private var replugProbeStartedAt: Date?
+    private var replugProbeGeneration: UInt64 = 0
+    /// Latest rounded performance sample captured while the Settings window
+    /// may be hidden, so opening Settings mid-stream populates immediately.
+    private var latestPerformanceSample: (fps: Double, bitrate: Double)?
     private var lastBackgroundStatusRefreshNs: UInt64 = 0
     private var usbPresenceSession: StreamingServer.SessionEvent?
     private var usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -257,7 +264,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let cadenceDue = lastSurfaceProbeAt.map { ContinuousClock.now - $0 >= .seconds(10) } ?? true
         let surfaceProbeDue = forceSurfaceProbe || cadenceDue
         if surfaceProbeDue {
-            startSurfaceProbeIfNeeded()
+            startSurfaceProbeIfNeeded(forced: forceSurfaceProbe)
         }
 
         // Wireless streaming never needs ADB. Avoid spawning the detached USB
@@ -396,14 +403,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if registryProbeInFlight {
             guard BackgroundProbeWatchdog.isStale(startedAt: registryProbeStartedAt, now: Date()) else { return }
             debugLog("⏱️ USB registry probe watchdog fired — the previous walk never returned")
+            registryProbeGeneration &+= 1
         }
         guard let boundID = usbPresencePolicy.boundRegistryID else { return }
         registryProbeInFlight = true
         registryProbeStartedAt = Date()
+        registryProbeGeneration &+= 1
+        let generation = registryProbeGeneration
         Task.detached(priority: .utility) { [weak self, weak server] in
             let attachments = USBPhysicalPresencePolicy.registryAttachments()
             await MainActor.run { [weak self, weak server] in
-                guard let self else { return }
+                guard let self, self.registryProbeGeneration == generation else { return }
                 self.registryProbeInFlight = false
                 self.registryProbeStartedAt = nil
                 guard let server, self.streamingServer === server,
@@ -424,21 +434,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Off-main IOKit registry walk for the disconnected replug check.
-    /// Single-flight with the bound serial/registry-ID fence: the completion
-    /// only arms the recovery window if the binding it probed is still the
-    /// live one and a *new* attachment for the same serial appeared.
+    /// Single-flight with generation + bound serial/registry-ID fences: the
+    /// completion only arms the recovery window if the binding it probed is
+    /// still the live one and a *new* attachment for the same serial appeared.
     @MainActor
     private func startReplugRegistryProbeIfNeeded(serial: String, oldRegistryID: UInt64) {
         if replugProbeInFlight {
             guard BackgroundProbeWatchdog.isStale(startedAt: replugProbeStartedAt, now: Date()) else { return }
             debugLog("⏱️ USB replug registry probe watchdog fired — the previous walk never returned")
+            replugProbeGeneration &+= 1
         }
         replugProbeInFlight = true
         replugProbeStartedAt = Date()
+        replugProbeGeneration &+= 1
+        let generation = replugProbeGeneration
         Task.detached(priority: .utility) { [weak self] in
             let attachments = USBPhysicalPresencePolicy.registryAttachments()
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.replugProbeGeneration == generation else { return }
                 self.replugProbeInFlight = false
                 self.replugProbeStartedAt = nil
                 guard self.usbReplugDetectionArmed,
@@ -459,12 +472,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// single-flight; the 10 s cadence is enforced by the caller via
     /// `lastSurfaceProbeAt`, stamped when the probe starts.
     @MainActor
-    private func startSurfaceProbeIfNeeded() {
+    private func startSurfaceProbeIfNeeded(forced: Bool = false) {
         if surfaceProbeInFlight {
-            guard BackgroundProbeWatchdog.isStale(startedAt: surfaceProbeStartedAt, now: Date()) else { return }
+            guard BackgroundProbeWatchdog.isStale(startedAt: surfaceProbeStartedAt, now: Date()) else {
+                if forced { pendingForcedSurfaceProbe = true }
+                return
+            }
             debugLog("⏱️ Surface probe watchdog fired — the previous probe never returned")
             surfaceProbeGeneration &+= 1
         }
+        pendingForcedSurfaceProbe = false
         surfaceProbeInFlight = true
         surfaceProbeStartedAt = Date()
         surfaceProbeGeneration &+= 1
@@ -489,6 +506,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let wifiUp = lanAddress != nil
                 if self.runtime.wifiConnected != wifiUp { self.runtime.wifiConnected = wifiUp }
                 if self.runtime.listeningAddress != lanAddress { self.runtime.listeningAddress = lanAddress }
+                if self.pendingForcedSurfaceProbe {
+                    self.pendingForcedSurfaceProbe = false
+                    self.startSurfaceProbeIfNeeded(forced: false)
+                }
             }
         }
     }
@@ -818,7 +839,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // replug self-heal).
         settingsWindow?.onWindowPresented = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.updateStatusRefreshTimer()
+                guard let self else { return }
+                if self.runtime.clientConnected, let sample = self.latestPerformanceSample {
+                    if self.performance.currentFPS != sample.fps {
+                        self.performance.currentFPS = sample.fps
+                    }
+                    if self.performance.currentBitrate != sample.bitrate {
+                        self.performance.currentBitrate = sample.bitrate
+                    }
+                }
+                self.updateStatusRefreshTimer()
             }
         }
         settingsWindow?.onWindowHidden = { [weak self] in
@@ -1294,6 +1324,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.nightShiftMirror.clientDisconnected(sessionGeneration: event.sessionGeneration)
                     self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
+                    self.latestPerformanceSample = nil
                     if sessionMode == .usb {
                         self.usbReplugDetectionArmed = self.usbPresencePolicy.boundRegistryID != nil
                     }
@@ -1329,12 +1360,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     // plus inequality guards drops the redundant publishes
                     // that remain while visible. Disconnect/teardown zeroing
                     // elsewhere stays unconditional.
-                    guard self.settingsWindow?.window?.isVisible == true else { return }
                     let roundedFPS = Self.roundedPerformanceValue(fps)
+                    let roundedBitrate = Self.roundedPerformanceValue(mbps)
+                    self.latestPerformanceSample = (roundedFPS, roundedBitrate)
+                    guard self.settingsWindow?.window?.isVisible == true else { return }
                     if self.performance.currentFPS != roundedFPS {
                         self.performance.currentFPS = roundedFPS
                     }
-                    let roundedBitrate = Self.roundedPerformanceValue(mbps)
                     if self.performance.currentBitrate != roundedBitrate {
                         self.performance.currentBitrate = roundedBitrate
                     }
@@ -1526,6 +1558,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusRefreshGeneration &+= 1
         statusRefreshInFlight = false
         statusRefreshStartedAt = nil
+        registryProbeGeneration &+= 1
+        registryProbeInFlight = false
+        registryProbeStartedAt = nil
+        replugProbeGeneration &+= 1
+        replugProbeInFlight = false
+        replugProbeStartedAt = nil
+        latestPerformanceSample = nil
         usbPresenceSession = nil
         usbPresenceProbeInFlight = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()

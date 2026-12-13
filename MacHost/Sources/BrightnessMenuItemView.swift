@@ -69,7 +69,19 @@ final class BrightnessMenuItemView: NSView {
     @objc private func valueChanged(_ sender: NSSlider) {
         let level = UInt8(NativeBrightnessController.clampedLevel(sender.integerValue))
         updateValueLabel(for: level)
+        if NSApp.currentEvent?.type == .leftMouseUp {
+            pendingLevel = level
+            flushPendingSend()
+            return
+        }
         sendThrottled(level)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            flushPendingSend()
+        }
     }
 
     override func mouseUp(with event: NSEvent) {

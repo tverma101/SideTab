@@ -234,6 +234,7 @@ final class NightShiftMirror {
     /// by `stopRestoreRetry()` (new session / success) and when a retry finds
     /// no pending restores left.
     private var restoreRetryFailures = 0
+    private var restoreRetryGeneration: UInt64 = 0
     private var reconciliationTimer: Timer?
     private var clientIsConnected = false
     private var activeClientGeneration: UInt64?
@@ -390,21 +391,28 @@ final class NightShiftMirror {
     /// session taking the tablet over), or when no snapshot remains pending.
     private func scheduleRestoreRetryIfNeeded() {
         guard restoreRetry == nil, filter.hasPendingRestores else { return }
+        let generation = restoreRetryGeneration
         let delay = Self.restoreRetryDelay(failureCount: restoreRetryFailures)
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.restoreRetryGeneration == generation else { return }
                 self.restoreRetry = nil
                 guard !self.isMirroring, self.filter.hasPendingRestores else {
                     self.restoreRetryFailures = 0
                     return
                 }
                 self.filter.release()
-                if self.filter.hasPendingRestores {
-                    self.restoreRetryFailures += 1
-                    self.scheduleRestoreRetryIfNeeded()
-                } else {
-                    self.restoreRetryFailures = 0
+                self.filter.notifyWhenIdle { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.restoreRetryGeneration == generation else { return }
+                        guard !self.isMirroring else { return }
+                        if self.filter.hasPendingRestores {
+                            self.restoreRetryFailures += 1
+                            self.scheduleRestoreRetryIfNeeded()
+                        } else {
+                            self.restoreRetryFailures = 0
+                        }
+                    }
                 }
             }
         }
@@ -414,6 +422,7 @@ final class NightShiftMirror {
     }
 
     private func stopRestoreRetry() {
+        restoreRetryGeneration &+= 1
         restoreRetry?.invalidate()
         restoreRetry = nil
         restoreRetryFailures = 0

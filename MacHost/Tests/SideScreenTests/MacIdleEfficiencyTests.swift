@@ -165,6 +165,29 @@ final class IdleSleepMonitorEfficiencyTests: XCTestCase {
         XCTAssertEqual(pauses.value, 2)
         monitor.stop()
     }
+
+    @MainActor
+    func testDisconnectWhileStoppedDoesNotSeedStaleIdleTimestamp() async {
+        let pauses = Counter()
+        var connected = true
+        let monitor = IdleSleepMonitor(
+            isClientConnected: { connected },
+            pause: { pauses.value += 1 },
+            resume: {},
+            graceSecs: 0.5
+        )
+        // Disconnect reported while stopped must be ignored so a later
+        // real disconnect still gets its full grace window.
+        monitor.noteClientDisconnected()
+        monitor.start()
+        connected = false
+        monitor.noteClientDisconnected()
+        await pumpRunLoop(seconds: 0.2)
+        XCTAssertEqual(pauses.value, 0)
+        await pumpRunLoop(seconds: 0.5)
+        XCTAssertEqual(pauses.value, 1)
+        monitor.stop()
+    }
 }
 
 // MARK: - NightShift backoff + restore-off poll budget
@@ -398,6 +421,21 @@ final class BrightnessMenuThrottleTests: XCTestCase {
         view.flushPendingSend()
         XCTAssertEqual(received, [200, 230])
         XCTAssertEqual(BrightnessMenuItemView.sendThrottleSeconds, 0.05, accuracy: 0.001)
+
+        // Removing from window (menu dismiss) flushes a throttled drag value.
+        drag(to: 150)
+        view.viewDidMoveToWindow()
+        XCTAssertEqual(received, [200, 230, 150])
+    }
+
+    @MainActor
+    func testBrightnessMonitorStartStopAndMinimumIntervalSafety() async {
+        let monitor = BrightnessMonitor(prefsPath: "/nonexistent/betterdisplay.plist", pollS: 0)
+        monitor.start()
+        monitor.start() // idempotent
+        await pumpRunLoop(seconds: 0.1)
+        monitor.stop()
+        monitor.stop() // idempotent
     }
 }
 
@@ -405,7 +443,7 @@ final class BrightnessMenuThrottleTests: XCTestCase {
 
 final class SettingsWindowDetachTests: XCTestCase {
     @MainActor
-    func testWindowStartsDeferredWithoutHostingViewThenAttachesAndDetaches() {
+    func testWindowStartsDeferredWithoutHostingViewThenAttachesAndDetachesOnClose() async {
         let controller = SettingsWindowController(
             settings: DisplaySettings(),
             runtime: DisplayRuntimeState(),
@@ -423,21 +461,41 @@ final class SettingsWindowDetachTests: XCTestCase {
         var hiddenCount = 0
         controller.onWindowHidden = { hiddenCount += 1 }
 
+        // Temporary order-out (e.g. Cmd-H hide, miniaturize) must NOT detach
+        // the hosting view, or restoring the window would show it blank.
+        controller.window?.orderOut(nil)
+        await pumpRunLoop(seconds: 0.05)
+        XCTAssertTrue(controller.isHostingViewAttached)
+        XCTAssertEqual(hiddenCount, 0)
+
+        // Real window close defers SwiftUI dismantle to the next main turn.
         if let window = controller.window {
             controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
         }
+        // Still attached synchronously during windowWillClose.
+        XCTAssertTrue(controller.isHostingViewAttached)
+        await pumpRunLoop(seconds: 0.05)
         XCTAssertFalse(controller.window?.contentView is NSHostingView<SettingsView>)
         XCTAssertFalse(controller.isHostingViewAttached)
         XCTAssertEqual(hiddenCount, 1)
 
-        // Idempotent: a second detach (orderOut after willClose) is a no-op.
+        // Idempotent: a second detach is a no-op.
         controller.detachHostingViewIfNeeded()
         XCTAssertEqual(hiddenCount, 1)
 
-        // Reopening rebuilds the hosting view for a clean refresh.
+        // Reopening rebuilds the hosting view for a clean refresh, and an
+        // immediate attach cancels any pending close detach.
         controller.attachHostingViewIfNeeded()
         XCTAssertTrue(controller.window?.contentView is NSHostingView<SettingsView>)
         XCTAssertTrue(controller.isHostingViewAttached)
+        if let window = controller.window {
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        }
+        controller.attachHostingViewIfNeeded()
+        await pumpRunLoop(seconds: 0.05)
+        XCTAssertTrue(controller.isHostingViewAttached)
+        XCTAssertEqual(hiddenCount, 1)
+
         controller.detachHostingViewIfNeeded()
         XCTAssertEqual(hiddenCount, 2)
     }

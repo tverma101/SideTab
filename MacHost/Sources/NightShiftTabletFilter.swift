@@ -501,6 +501,14 @@ final class NightShiftTabletFilter {
         return done.wait(timeout: .now() + timeout) == .success
     }
 
+    /// Invoke `block` after work already queued on the serial filter queue has
+    /// completed, without blocking the caller's thread.
+    func notifyWhenIdle(on callbackQueue: DispatchQueue = .main, _ block: @escaping () -> Void) {
+        queue.async {
+            callbackQueue.async(execute: block)
+        }
+    }
+
     private func submit(_ command: Command) {
         lock.lock()
         pending = command

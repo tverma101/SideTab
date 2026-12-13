@@ -54,7 +54,11 @@ final class IdleSleepMonitor {
     func start() {
         guard !started else { return }
         started = true
-        if !isClientConnected(), !paused {
+        if isClientConnected() {
+            idleSince = nil
+            return
+        }
+        if !paused {
             idleSince = Date()
             armGraceTimer()
         }
@@ -65,6 +69,7 @@ final class IdleSleepMonitor {
     /// connect lands first. A monitor that is already paused stays silent —
     /// no timer, no wakeups.
     func noteClientDisconnected() {
+        guard started else { return }
         guard !paused else {
             idleSince = nil
             return
@@ -72,7 +77,7 @@ final class IdleSleepMonitor {
         if idleSince == nil {
             idleSince = Date()
         }
-        guard started, graceTimer == nil else { return }
+        guard graceTimer == nil else { return }
         armGraceTimer()
     }
 
@@ -115,14 +120,18 @@ final class IdleSleepMonitor {
 
     private func graceTimerFired() {
         graceTimer = nil
-        guard started, !paused else { return }
+        guard started else { return }
         if isClientConnected() {
-            // A connect landed without cancelling (defensive): stay awake and
-            // drop the idle clock. `noteClientConnected()` is the normal path
-            // and already cancelled this timer.
+            // A connect landed without cancelling (defensive): drop the idle
+            // clock and recover if capture was paused.
             idleSince = nil
+            if paused {
+                paused = false
+                resume()
+            }
             return
         }
+        guard !paused else { return }
         guard let idleSince else { return }
         if Date().timeIntervalSince(idleSince) < graceSecs {
             // Fired early (clock stepped backwards): re-arm for the remainder.
