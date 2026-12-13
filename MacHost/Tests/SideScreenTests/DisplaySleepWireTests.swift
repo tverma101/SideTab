@@ -54,8 +54,26 @@ final class DisplaySleepWireTests: XCTestCase {
         let idle = try await receive(1, from: client)
         XCTAssertEqual(idle, Data([17]))
         server.setDisplaySleeping(false)
-        let afterWake = WirelessTransportPressure.currentGeneration
+        // setDisplaySleeping hops to frameQueue asynchronously, so the wake
+        // lands a moment after the call returns. The wake block retires the
+        // old pressure generation and then resets a new one, so poll for a
+        // *stable* generation (unchanged across a grace interval) rather
+        // than the first change — the first bump is the retire, and using
+        // it would reserve against a budget activated under the next value.
+        var afterWake = beforeSleep
+        for _ in 0..<200 {
+            let observed = WirelessTransportPressure.currentGeneration
+            try await Task.sleep(nanoseconds: 5_000_000)
+            if observed != beforeSleep, WirelessTransportPressure.currentGeneration == observed {
+                afterWake = observed
+                break
+            }
+            afterWake = observed
+        }
         XCTAssertNotEqual(beforeSleep, afterWake)
+        // Let the wake block finish publishing its budget before sending, so
+        // the reserve below cannot race the tail of the same block.
+        try await Task.sleep(nanoseconds: 20_000_000)
         server.sendFrame(Data([0x22]), timestamp: 0, isKeyframe: true, transportGeneration: beforeSleep)
         server.sendFrame(Data([0x33]), timestamp: 0, isKeyframe: false, transportGeneration: afterWake)
         server.sendFrame(Data([0x44]), timestamp: 0, isKeyframe: true, transportGeneration: afterWake)

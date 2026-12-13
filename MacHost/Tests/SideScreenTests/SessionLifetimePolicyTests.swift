@@ -11,7 +11,7 @@ final class SessionLifetimePolicyTests: XCTestCase {
 
     func testWatchdogTicksWellInsideTheDeadline() {
         let tick = SessionLifetimePolicy.watchdogTick
-        XCTAssertEqual(5, tick.components.seconds)
+        XCTAssertEqual(15, tick.components.seconds)
         // A tick that is a large fraction of the budget would end healthy
         // sessions up to that fraction late. Keep it well clear of that.
         XCTAssertLessThan(
@@ -21,7 +21,12 @@ final class SessionLifetimePolicyTests: XCTestCase {
     }
 
     func testWatchdogTickSecondsMatchesTheDurationContract() {
-        XCTAssertEqual(5.0, SessionLifetimePolicy.watchdogTickSeconds, accuracy: 0.000_001)
+        XCTAssertEqual(15.0, SessionLifetimePolicy.watchdogTickSeconds, accuracy: 0.000_001)
+    }
+
+    func testWatchdogLeewayIsTwoSeconds() {
+        XCTAssertEqual(SessionLifetimePolicy.watchdogLeeway, .seconds(2))
+        XCTAssertEqual(2.0, SessionLifetimePolicy.watchdogLeewaySeconds, accuracy: 0.000_001)
     }
 
     // MARK: - The reported bug: a silent session must be ended

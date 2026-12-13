@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Crosses the Network.framework -> VideoToolbox boundary without dropping
 /// already-encoded reference frames. StreamingServer records shallow local
@@ -17,57 +18,52 @@ enum WirelessTransportPressure {
         var bytesInFlight = 0
         var pauseUntilNs: UInt64 = 0
         var lastAvailableSendBuffer: UInt32?
-        var usbSendStartTimesNs: [UInt64] = []
     }
 
-    private static let lock = NSLock()
-    private static var state = State()
+    private static let stateLock = OSAllocatedUnfairLock(initialState: State())
 
     /// Generation of the transport that is live at this instant. Encode
     /// submission captures it so a later VideoToolbox callback can be ignored
     /// once `reset` or `retire` has moved on.
     static var currentGeneration: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return state.generation
+        stateLock.withLock { $0.generation }
     }
 
     /// Start a new video transport generation and return its pressure token.
-    /// Hold `lock` across the USB load-controller transition so a preempted
+    /// Hold the lock across the USB load-controller transition so a preempted
     /// USB reset cannot re-activate the controller after a newer wireless reset
-    /// retired it. Lock hierarchy is strictly `WirelessTransportPressure.lock`
+    /// retired it. Lock hierarchy is strictly `stateLock`
     /// -> `USBAdaptiveLoadController.lock`.
     @discardableResult
     static func reset(wireless: Bool) -> UInt64 {
         let configuredMaxFPS = wireless ? 60 : USBAdaptiveFramePacer.configuredMaxFPS()
-        lock.lock()
-        defer { lock.unlock() }
-        state.generation &+= 1
-        state.wireless = wireless
-        state.ready = false
-        state.sendsInFlight = 0
-        state.bytesInFlight = 0
-        state.pauseUntilNs = 0
-        state.lastAvailableSendBuffer = nil
-        state.usbSendStartTimesNs.removeAll(keepingCapacity: true)
-        let generation = state.generation
+        return stateLock.withLock { state -> UInt64 in
+            state.generation &+= 1
+            state.wireless = wireless
+            state.ready = false
+            state.sendsInFlight = 0
+            state.bytesInFlight = 0
+            state.pauseUntilNs = 0
+            state.lastAvailableSendBuffer = nil
+            let generation = state.generation
 
-        if wireless {
-            USBAdaptiveLoadController.shared.retireCurrent()
-        } else {
-            USBAdaptiveLoadController.shared.reset(
-                generation: generation,
-                maxFPS: configuredMaxFPS
-            )
+            if wireless {
+                USBAdaptiveLoadController.shared.retireCurrent()
+            } else {
+                USBAdaptiveLoadController.shared.reset(
+                    generation: generation,
+                    maxFPS: configuredMaxFPS
+                )
+            }
+            return generation
         }
-        return generation
     }
 
     static func setReady(generation: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard state.generation == generation else { return }
-        state.ready = true
+        stateLock.withLock { state in
+            guard state.generation == generation else { return }
+            state.ready = true
+        }
     }
 
     static func beginSend(
@@ -75,17 +71,12 @@ enum WirelessTransportPressure {
         bytes: Int = 0,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        var usbCount: Int?
-        lock.lock()
-        if state.generation == generation, state.ready {
+        let usbCount: Int? = stateLock.withLock { state -> Int? in
+            guard state.generation == generation, state.ready else { return nil }
             state.sendsInFlight += 1
             state.bytesInFlight += max(0, bytes)
-            if !state.wireless {
-                state.usbSendStartTimesNs.append(nowNs)
-                usbCount = state.sendsInFlight
-            }
+            return state.wireless ? nil : state.sendsInFlight
         }
-        lock.unlock()
 
         if let usbCount {
             USBAdaptiveLoadController.shared.observeSendsInFlight(
@@ -96,35 +87,32 @@ enum WirelessTransportPressure {
         }
     }
 
+    /// Retire one send. The caller passes the start timestamp it captured
+    /// when the send began, so the USB duration is measured for that exact
+    /// send — no shared FIFO queue to pair completions against, and no
+    /// O(n) `removeFirst()` memmove per completion. Completions are not
+    /// guaranteed to run in submission order, so FIFO pairing could charge
+    /// one send's latency to another; the captured timestamp cannot drift.
     static func completeSend(
         generation: UInt64,
         bytes: Int = 0,
-        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        sendStartedNs: UInt64? = nil
     ) {
-        var usbDurationNs: UInt64?
-        var usbInFlightAfter = 0
-
-        lock.lock()
-        guard state.generation == generation else {
-            lock.unlock()
-            return
+        let usbObservation: (durationNs: UInt64, sendsInFlightAfter: Int)? = stateLock.withLock { state -> (UInt64, Int)? in
+            guard state.generation == generation else { return nil }
+            state.sendsInFlight = max(0, state.sendsInFlight - 1)
+            state.bytesInFlight = max(0, state.bytesInFlight - max(0, bytes))
+            guard !state.wireless, let sendStartedNs else { return nil }
+            let durationNs = nowNs >= sendStartedNs ? nowNs - sendStartedNs : 0
+            return (durationNs, state.sendsInFlight)
         }
-        state.sendsInFlight = max(0, state.sendsInFlight - 1)
-        state.bytesInFlight = max(0, state.bytesInFlight - max(0, bytes))
-        if !state.wireless {
-            if !state.usbSendStartTimesNs.isEmpty {
-                let start = state.usbSendStartTimesNs.removeFirst()
-                usbDurationNs = nowNs >= start ? nowNs - start : 0
-            }
-            usbInFlightAfter = state.sendsInFlight
-        }
-        lock.unlock()
 
-        if let usbDurationNs {
+        if let usbObservation {
             USBAdaptiveLoadController.shared.observeSendCompletion(
                 generation: generation,
-                durationNs: usbDurationNs,
-                sendsInFlightAfter: usbInFlightAfter,
+                durationNs: usbObservation.durationNs,
+                sendsInFlightAfter: usbObservation.sendsInFlightAfter,
                 nowNs: nowNs
             )
         }
@@ -143,54 +131,49 @@ enum WirelessTransportPressure {
         frameBytes: Int,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        lock.lock()
-        guard state.generation == generation, state.ready else {
-            lock.unlock()
-            return
+        let forwardToUSBLoadController: Bool = stateLock.withLock { state -> Bool in
+            guard state.generation == generation, state.ready else { return false }
+            state.lastAvailableSendBuffer = availableBytes
+            guard !state.wireless else {
+                let queuedBytes = Int64(availableBytes)
+                let allowance = Int64(max(0, frameBytes)) + Int64(WirelessFreshnessPolicy.maxQueuedBacklogBytes)
+                if queuedBytes > allowance {
+                    let deadline = nowNs &+ WirelessFreshnessPolicy.sendBufferPauseNs
+                    if deadline > state.pauseUntilNs {
+                        state.pauseUntilNs = deadline
+                    }
+                } else {
+                    // Fresh evidence that the TCP queue drained releases an older hold immediately.
+                    state.pauseUntilNs = 0
+                }
+                return false
+            }
+            return true
         }
 
-        state.lastAvailableSendBuffer = availableBytes
-        guard state.wireless else {
-            lock.unlock()
+        if forwardToUSBLoadController {
             USBAdaptiveLoadController.shared.observeSendBuffer(
                 generation: generation,
                 availableBytes: availableBytes,
                 frameBytes: frameBytes,
                 nowNs: nowNs
             )
-            return
-        }
-        defer { lock.unlock() }
-
-        let queuedBytes = Int64(availableBytes)
-        let allowance = Int64(max(0, frameBytes)) + Int64(WirelessFreshnessPolicy.maxQueuedBacklogBytes)
-        if queuedBytes > allowance {
-            let deadline = nowNs &+ WirelessFreshnessPolicy.sendBufferPauseNs
-            if deadline > state.pauseUntilNs {
-                state.pauseUntilNs = deadline
-            }
-        } else {
-            // Fresh evidence that the TCP queue drained releases an older hold immediately.
-            state.pauseUntilNs = 0
         }
     }
 
     static func retire(generation: UInt64) {
-        lock.lock()
-        guard state.generation == generation else {
-            lock.unlock()
-            return
+        let retireUSB: Bool = stateLock.withLock { state -> Bool in
+            guard state.generation == generation else { return false }
+            let retireUSB = !state.wireless
+            state.generation &+= 1
+            state.ready = false
+            state.sendsInFlight = 0
+            state.bytesInFlight = 0
+            state.pauseUntilNs = 0
+            state.lastAvailableSendBuffer = nil
+            state.wireless = false
+            return retireUSB
         }
-        let retireUSB = !state.wireless
-        state.generation &+= 1
-        state.ready = false
-        state.sendsInFlight = 0
-        state.bytesInFlight = 0
-        state.pauseUntilNs = 0
-        state.lastAvailableSendBuffer = nil
-        state.usbSendStartTimesNs.removeAll(keepingCapacity: true)
-        state.wireless = false
-        lock.unlock()
 
         if retireUSB {
             USBAdaptiveLoadController.shared.retire(generation: generation)
@@ -207,12 +190,12 @@ enum WirelessTransportPressure {
     }
 
     static func shouldPauseEncoding(at nowNs: UInt64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard state.wireless, state.ready else { return false }
-        return state.sendsInFlight >= WirelessFreshnessPolicy.maxSenderInFlightFrames ||
-            state.bytesInFlight >= WirelessFreshnessPolicy.maxSenderInFlightBytes ||
-            nowNs < state.pauseUntilNs
+        stateLock.withLock { state in
+            guard state.wireless, state.ready else { return false }
+            return state.sendsInFlight >= WirelessFreshnessPolicy.maxSenderInFlightFrames ||
+                state.bytesInFlight >= WirelessFreshnessPolicy.maxSenderInFlightBytes ||
+                nowNs < state.pauseUntilNs
+        }
     }
 
     /// Lightweight live diagnostics for separating socket pressure from
@@ -225,14 +208,14 @@ enum WirelessTransportPressure {
         pauseUntilNs: UInt64,
         availableSendBuffer: UInt32?
     ) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (
-            state.sendsInFlight,
-            state.bytesInFlight,
-            state.pauseUntilNs,
-            state.lastAvailableSendBuffer
-        )
+        stateLock.withLock { state in
+            (
+                state.sendsInFlight,
+                state.bytesInFlight,
+                state.pauseUntilNs,
+                state.lastAvailableSendBuffer
+            )
+        }
     }
 
     // Test visibility without exposing mutable state to production callers.
@@ -245,16 +228,16 @@ enum WirelessTransportPressure {
         pauseUntilNs: UInt64,
         availableSendBuffer: UInt32?
     ) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (
-            state.generation,
-            state.wireless,
-            state.ready,
-            state.sendsInFlight,
-            state.bytesInFlight,
-            state.pauseUntilNs,
-            state.lastAvailableSendBuffer
-        )
+        stateLock.withLock { state in
+            (
+                state.generation,
+                state.wireless,
+                state.ready,
+                state.sendsInFlight,
+                state.bytesInFlight,
+                state.pauseUntilNs,
+                state.lastAvailableSendBuffer
+            )
+        }
     }
 }
