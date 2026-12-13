@@ -418,8 +418,9 @@ final class NightShiftTabletFilter {
     /// Poll Samsung's own execution log briefly after queueing type 25. This
     /// is bounded, but failure is fail-safe: the user's keys are not rewritten
     /// and the snapshot remains pending for the existing release retry.
-    static let restoreOffPollInterval: TimeInterval = 0.1
-    static let restoreOffPollAttempts = 30
+    /// 0.25 s × 12 keeps the same 3 s ceiling with 60% fewer logcat spawns.
+    static let restoreOffPollInterval: TimeInterval = 0.25
+    static let restoreOffPollAttempts = 12
 
     init(
         listDevices: @escaping () -> String? = NightShiftTabletFilter.adbDevices,

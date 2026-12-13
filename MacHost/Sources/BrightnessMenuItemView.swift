@@ -6,10 +6,19 @@ import Cocoa
 final class BrightnessMenuItemView: NSView {
     var onChange: ((UInt8) -> Void)?
 
+    /// Minimum spacing between `onChange` sends during a continuous drag
+    /// (~20 Hz). The label updates on every tick; only the downstream
+    /// persist + control-channel send is throttled, and the final value is
+    /// flushed on mouse-up.
+    static let sendThrottleSeconds: TimeInterval = 0.05
+
     private let iconView: NSImageView
     private let titleLabel: NSTextField
     private let slider: NSSlider
     private let valueLabel: NSTextField
+    private var lastSentAt: TimeInterval = 0
+    private var pendingLevel: UInt8?
+    private var pendingSend: DispatchWorkItem?
 
     init(level: UInt8) {
         iconView = NSImageView()
@@ -60,7 +69,49 @@ final class BrightnessMenuItemView: NSView {
     @objc private func valueChanged(_ sender: NSSlider) {
         let level = UInt8(NativeBrightnessController.clampedLevel(sender.integerValue))
         updateValueLabel(for: level)
+        sendThrottled(level)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        flushPendingSend()
+        super.mouseUp(with: event)
+    }
+
+    /// Deliver the latest throttled drag value immediately, if any. Called
+    /// on mouse-up so the persisted level always ends at the released
+    /// position, not at the last 20 Hz tick.
+    func flushPendingSend() {
+        pendingSend?.cancel()
+        pendingSend = nil
+        guard let level = pendingLevel else { return }
+        pendingLevel = nil
+        lastSentAt = ProcessInfo.processInfo.systemUptime
         onChange?(level)
+    }
+
+    private func sendThrottled(_ level: UInt8) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastSentAt >= Self.sendThrottleSeconds {
+            lastSentAt = now
+            pendingLevel = nil
+            pendingSend?.cancel()
+            pendingSend = nil
+            onChange?(level)
+            return
+        }
+        pendingLevel = level
+        guard pendingSend == nil else { return }
+        let delay = Self.sendThrottleSeconds - (now - lastSentAt)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingSend = nil
+            guard let latest = self.pendingLevel else { return }
+            self.pendingLevel = nil
+            self.lastSentAt = ProcessInfo.processInfo.systemUptime
+            self.onChange?(latest)
+        }
+        pendingSend = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func updateValueLabel(for level: UInt8) {

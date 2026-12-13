@@ -40,6 +40,15 @@ final class PairedDeviceStore {
 
     private let defaults: UserDefaults
     private let lock = OSAllocatedUnfairLock(initialState: ())
+    /// Raw-blob decode cache, guarded by `lock`. `load()` runs on every
+    /// settings tick and every upsert; decoding the same JSON blob again each
+    /// time is pure waste. The cache is keyed by the raw `Data` itself, so an
+    /// external write (another store instance, a hand-edited defaults write in
+    /// tests) that changes the blob is picked up on the next read. Only
+    /// successful decodes are cached: an undecodable blob must keep returning
+    /// empty without being rewritten, exactly as before.
+    private var cachedRawData: Data?
+    private var cachedDevices: [PairedDevice] = []
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -83,15 +92,27 @@ final class PairedDeviceStore {
     func clear() {
         lock.withLock {
             defaults.removeObject(forKey: Self.userDefaultsKey)
+            cachedRawData = nil
+            cachedDevices = []
         }
     }
 
     private func load() -> [PairedDevice] {
-        guard let data = defaults.data(forKey: Self.userDefaultsKey),
-              let decoded = try? JSONDecoder().decode([PairedDevice].self, from: data) else {
+        guard let data = defaults.data(forKey: Self.userDefaultsKey) else {
+            cachedRawData = nil
+            cachedDevices = []
             return []
         }
-        return Self.capped(decoded.sorted { $0.lastConnected > $1.lastConnected })
+        if cachedRawData == data {
+            return cachedDevices
+        }
+        guard let decoded = try? JSONDecoder().decode([PairedDevice].self, from: data) else {
+            return []
+        }
+        let normalized = Self.capped(decoded.sorted { $0.lastConnected > $1.lastConnected })
+        cachedRawData = data
+        cachedDevices = normalized
+        return normalized
     }
 
     /// An encode failure keeps the previous blob. Writing an empty array instead
@@ -99,6 +120,11 @@ final class PairedDeviceStore {
     private func save(_ devices: [PairedDevice]) {
         guard let encoded = try? JSONEncoder().encode(devices) else { return }
         defaults.set(encoded, forKey: Self.userDefaultsKey)
+        // Prime the cache with the blob just written, normalized the same way
+        // `load()` normalizes a decode, so the read-back after an upsert does
+        // not decode the JSON it just encoded.
+        cachedRawData = encoded
+        cachedDevices = Self.capped(devices.sorted { $0.lastConnected > $1.lastConnected })
     }
 
     /// Keeps the most recently connected rows and drops the rest.

@@ -131,7 +131,7 @@ final class BlueLightStatusProbe {
     }
 }
 
-/// Polls Night Shift at ~1 Hz and reports a new `NightShiftTarget` only when
+/// Polls Night Shift at ~0.5 Hz and reports a new `NightShiftTarget` only when
 /// it changes, so dragging the Mac's slider costs a handful of updates.
 ///
 /// ScreenCaptureKit captures before the display's color transforms, so the
@@ -150,7 +150,7 @@ final class NightShiftMonitor {
 
     private static let sharedProbe = BlueLightStatusProbe()
 
-    init(pollS: TimeInterval = 1.0, probe: (() -> NightShiftReading?)? = nil) {
+    init(pollS: TimeInterval = 2.0, probe: (() -> NightShiftReading?)? = nil) {
         self.pollS = pollS
         self.probe = probe ?? { NightShiftMonitor.sharedProbe?.read() }
     }
@@ -164,7 +164,7 @@ final class NightShiftMonitor {
         let t = Timer(timeInterval: pollS, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        t.tolerance = min(0.25, pollS * 0.25)
+        t.tolerance = pollS >= 2.0 ? 0.5 : pollS * 0.25
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -229,13 +229,32 @@ final class NightShiftMirror {
     private let releaseGrace: TimeInterval
     private var pendingRelease: DispatchWorkItem?
     private var restoreRetry: Timer?
+    /// Consecutive failed hand-backs in the current retry streak. Drives the
+    /// exponential backoff in `restoreRetryDelay(failureCount:)`; reset to 0
+    /// by `stopRestoreRetry()` (new session / success) and when a retry finds
+    /// no pending restores left.
+    private var restoreRetryFailures = 0
     private var reconciliationTimer: Timer?
     private var clientIsConnected = false
     private var activeClientGeneration: UInt64?
     private(set) var isMirroring = false
 
-    /// How often to retry handing back a tablet the last release missed.
+    /// First retry delay when handing back a tablet the last release missed.
+    /// Later misses back off exponentially (15 s → 30 s → 60 s → …) to the
+    /// `restoreRetryMaxInterval` cap instead of spawning `adb` every 15 s
+    /// for as long as a tablet stays unplugged.
     nonisolated static let restoreRetryInterval: TimeInterval = 15
+
+    /// Upper bound for the restore-retry backoff.
+    nonisolated static let restoreRetryMaxInterval: TimeInterval = 300
+
+    /// Delay before retry number `failureCount` (0-based) of a hand-back that
+    /// keeps missing: 15 s, 30 s, 60 s, 120 s, 240 s, then the 300 s cap.
+    nonisolated static func restoreRetryDelay(failureCount: Int) -> TimeInterval {
+        let exponent = min(max(failureCount, 0), 10)
+        let doubled = restoreRetryInterval * pow(2.0, Double(exponent))
+        return min(doubled, restoreRetryMaxInterval)
+    }
 
     /// adb authorization and cold-start failures should heal without waiting
     /// for the next macOS Night Shift transition. Successful mirroring does
@@ -366,16 +385,27 @@ final class NightShiftMirror {
     /// The release finds no tablet when the cable is already out, which
     /// would leave the tablet warm until the next session. Keep retrying
     /// while a saved setting is waiting; each try is one `adb devices`.
+    /// Misses back off exponentially (see `restoreRetryDelay(failureCount:)`)
+    /// and the streak resets on success, on `stopRestoreRetry()` (a new
+    /// session taking the tablet over), or when no snapshot remains pending.
     private func scheduleRestoreRetryIfNeeded() {
         guard restoreRetry == nil, filter.hasPendingRestores else { return }
-        let t = Timer(timeInterval: Self.restoreRetryInterval, repeats: true) { [weak self] _ in
+        let delay = Self.restoreRetryDelay(failureCount: restoreRetryFailures)
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.restoreRetry = nil
                 guard !self.isMirroring, self.filter.hasPendingRestores else {
-                    self.stopRestoreRetry()
+                    self.restoreRetryFailures = 0
                     return
                 }
                 self.filter.release()
+                if self.filter.hasPendingRestores {
+                    self.restoreRetryFailures += 1
+                    self.scheduleRestoreRetryIfNeeded()
+                } else {
+                    self.restoreRetryFailures = 0
+                }
             }
         }
         t.tolerance = 1.0
@@ -386,6 +416,7 @@ final class NightShiftMirror {
     private func stopRestoreRetry() {
         restoreRetry?.invalidate()
         restoreRetry = nil
+        restoreRetryFailures = 0
     }
 
     private func startReconciliationTimer() {
