@@ -26,14 +26,29 @@ enum SessionLifetimePolicy {
 
     /// The watchdog samples well inside the deadline so a session that is alive
     /// right up to the boundary is still ended promptly rather than a full tick
-    /// late — and so the check is cheap enough to run continuously.
-    static let watchdogTick: Duration = .seconds(5)
+    /// late. 15 s keeps the worst-case overshoot at 5% of the 300 s budget
+    /// while cutting wakeups to a third of the previous 5 s cadence — the
+    /// check itself is a couple of lock reads, so the saving is the timer
+    /// wakeup, not the work.
+    static let watchdogTick: Duration = .seconds(15)
+
+    /// Timer leeway handed to `DispatchSourceTimer`. The deadline check does
+    /// not need sub-second precision, so 2 s of leeway lets the kernel coalesce
+    /// the tick with other work instead of waking the CPU on an exact cadence.
+    static let watchdogLeeway: Duration = .seconds(2)
 
     /// `DispatchSourceTimer` schedules in `DispatchTime`, which has no
     /// `Duration` overload. Derived from `watchdogTick` so the timer's cadence
     /// and the tested policy value cannot drift apart.
     static var watchdogTickSeconds: Double {
         let (seconds, attoseconds) = watchdogTick.components
+        return Double(seconds) + Double(attoseconds) / 1e18
+    }
+
+    /// Derived from `watchdogLeeway` for the same reason as
+    /// `watchdogTickSeconds`.
+    static var watchdogLeewaySeconds: Double {
+        let (seconds, attoseconds) = watchdogLeeway.components
         return Double(seconds) + Double(attoseconds) / 1e18
     }
 

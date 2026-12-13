@@ -177,6 +177,11 @@ class ScreenCapture {
         var restartAttempts: UInt64 = 0
     }
     private let sessionLock = OSAllocatedUnfairLock(initialState: SessionState())
+    /// Serializes `VideoEncoder.suspend()` (from `pause`'s async task) against
+    /// `VideoEncoder.resume()` (from synchronous `resume(from:)`). Lock order
+    /// is strictly `encoderLifecycleLock` -> `sessionLock` (released before
+    /// calling into VideoEncoder) -> VideoEncoder locks.
+    private let encoderLifecycleLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     private var encoder: VideoEncoder? {
         get { sessionLock.withLock { $0.encoder } }
@@ -220,6 +225,12 @@ class ScreenCapture {
     /// survive. Internal for tests only.
     func markSessionLiveForTests() {
         sessionLock.withLock { $0.isStreaming = true }
+    }
+
+    /// Test seam: installs an encoder into `sessionLock` so pause/resume tests
+    /// can prove `VideoEncoder.suspend()`/`resume()` wiring without a live display.
+    func installEncoderForTests(_ encoder: VideoEncoder?) {
+        sessionLock.withLock { $0.encoder = encoder }
     }
 
     /// Test seam: seeds/inspects the cached replay buffer so pause tests can
@@ -1739,7 +1750,7 @@ class ScreenCapture {
     }
 
     private func pause(for reason: PauseReason) {
-        let pause = sessionLock.withLock { state -> (generation: UInt64, stream: SCStream?)? in
+        let pause = sessionLock.withLock { state -> (generation: UInt64, stream: SCStream?, encodeQueue: DispatchQueue?)? in
             guard state.isStreaming || reason != .noClient else { return nil }
             let wasPaused = state.idlePaused
             guard state.pauseReasons.insert(reason).inserted else { return nil }
@@ -1755,7 +1766,7 @@ class ScreenCapture {
             state.restartPendingReason = nil
             state.idleGeneration &+= 1
             stateLock.withLock { $0.fallbackActive = false }
-            return (state.idleGeneration, state.stream)
+            return (state.idleGeneration, state.stream, state.encodeQueue)
         }
         guard let pause else { return }
         let gen = pause.generation
@@ -1774,8 +1785,23 @@ class ScreenCapture {
         releaseDisplaySleepAssertion()
         Task {
             await self.stopCapture(pause.stream, label: "idle-pause(gen \(gen))")
-            let stillPaused = sessionLock.withLock { state in
-                state.isStreaming && state.idlePaused && state.idleGeneration == gen
+            if let queue = pause.encodeQueue {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    queue.async { continuation.resume() }
+                }
+            }
+            // Serialize encoder teardown against synchronous `resume(from:)` so
+            // a late pause task cannot suspend a freshly resumed session.
+            let stillPaused = self.encoderLifecycleLock.withLock { _ -> Bool in
+                let active: (paused: Bool, encoder: VideoEncoder?) = self.sessionLock.withLock { state in
+                    guard state.isStreaming && state.idlePaused && state.idleGeneration == gen else {
+                        return (false, nil)
+                    }
+                    return (true, state.encoder)
+                }
+                guard active.paused else { return false }
+                active.encoder?.suspend()
+                return true
             }
             if !stillPaused {
                 // Superseded by a resume, which rebuilds the stream from
@@ -1823,6 +1849,16 @@ class ScreenCapture {
             return (true, true)
         }
         guard shouldRestart else { return removed }
+        // Recreate the VideoToolbox session synchronously before requesting a
+        // keyframe or replaying the cached frame, serialized against pause's
+        // async suspend() so neither can leave the encoder in the wrong state.
+        encoderLifecycleLock.withLock { _ in
+            let encoderToResume: VideoEncoder? = sessionLock.withLock { state in
+                guard state.isStreaming, !state.idlePaused else { return nil }
+                return state.encoder
+            }
+            encoderToResume?.resume()
+        }
         createDisplaySleepAssertion()
         requestKeyframe()
         // SCStream cannot be restarted once stopped (-3807), so a resume has

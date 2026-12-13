@@ -23,20 +23,54 @@ enum HandshakeCodec {
     static let responseMagic: [UInt8] = [0x53, 0x53, 0x57, 0x52]  // "SSWR"
     static let fixedPrefixLen = 4 + 32 + 1                         // magic + token + name_len
 
-    /// Parses the variable-length request `[magic 4][token 32][name_len 1][name N]`.
-    static func parseRequest(_ data: Data) throws -> ParsedHandshake {
-        guard data.count >= fixedPrefixLen else { throw HandshakeError.truncated }
-        let bytes = Array(data)
-        guard Array(bytes[0..<4]) == requestMagic else { throw HandshakeError.invalidMagic }
-        let token = Data(bytes[4..<36])
-        let nameLen = Int(bytes[36])
-        guard nameLen >= 1 && nameLen <= 64 else { throw HandshakeError.invalidName }
-        guard data.count >= fixedPrefixLen + nameLen else { throw HandshakeError.truncated }
-        let nameBytes = Array(bytes[37..<(37 + nameLen)])
-        guard let name = String(bytes: nameBytes, encoding: .utf8), !name.isEmpty else {
-            throw HandshakeError.invalidName
+    /// Validates the fixed prefix and returns the declared device-name length.
+    /// `StreamingServer` reads the request in two phases — it needs the name
+    /// length before it can read the variable tail — so the prefix checks
+    /// live here, next to the full parser, instead of being duplicated inline
+    /// at the receive site. Checks run in `parseRequest` order: a prefix
+    /// shorter than `fixedPrefixLen` is truncated, then magic, then the
+    /// name-length range.
+    static func requestNameLength(inPrefix prefix: Data) throws -> Int {
+        guard prefix.count >= fixedPrefixLen else { throw HandshakeError.truncated }
+        return try prefix.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { throw HandshakeError.truncated }
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            guard bytes[0] == requestMagic[0], bytes[1] == requestMagic[1],
+                  bytes[2] == requestMagic[2], bytes[3] == requestMagic[3] else {
+                throw HandshakeError.invalidMagic
+            }
+            let nameLen = Int(bytes[36])
+            guard (1...64).contains(nameLen) else { throw HandshakeError.invalidName }
+            return nameLen
         }
-        return ParsedHandshake(token: token, deviceName: name)
+    }
+
+    /// Parses the variable-length request `[magic 4][token 32][name_len 1][name N]`.
+    ///
+    /// Reads the bytes in place: the only copies are the token handed back to
+    /// the caller and the decoded name string, both required outputs. The
+    /// previous implementation copied the whole request to `[UInt8]` and then
+    /// sliced token and name out of that copy.
+    static func parseRequest(_ data: Data) throws -> ParsedHandshake {
+        try data.withUnsafeBytes { raw -> ParsedHandshake in
+            guard data.count >= fixedPrefixLen, let base = raw.baseAddress else {
+                throw HandshakeError.truncated
+            }
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            guard bytes[0] == requestMagic[0], bytes[1] == requestMagic[1],
+                  bytes[2] == requestMagic[2], bytes[3] == requestMagic[3] else {
+                throw HandshakeError.invalidMagic
+            }
+            let nameLen = Int(bytes[36])
+            guard (1...64).contains(nameLen) else { throw HandshakeError.invalidName }
+            guard data.count >= fixedPrefixLen + nameLen else { throw HandshakeError.truncated }
+            let token = Data(bytes: bytes.advanced(by: 4), count: 32)
+            let nameBytes = UnsafeBufferPointer(start: bytes.advanced(by: fixedPrefixLen), count: nameLen)
+            guard let name = String(bytes: nameBytes, encoding: .utf8), !name.isEmpty else {
+                throw HandshakeError.invalidName
+            }
+            return ParsedHandshake(token: token, deviceName: name)
+        }
     }
 
     static func encodeResponse(status: HandshakeStatus) -> Data {

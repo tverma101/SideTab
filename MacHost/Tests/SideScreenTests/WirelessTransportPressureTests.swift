@@ -13,7 +13,7 @@ final class WirelessTransportPressureTests: XCTestCase {
         WirelessTransportPressure.beginSend(generation: generation)
         XCTAssertTrue(WirelessTransportPressure.shouldPauseEncoding)
 
-        WirelessTransportPressure.completeSend(generation: generation)
+        WirelessTransportPressure.completeSend(generation: generation, sendStartedNs: 0)
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding)
     }
 
@@ -32,7 +32,8 @@ final class WirelessTransportPressureTests: XCTestCase {
 
         WirelessTransportPressure.completeSend(
             generation: generation,
-            bytes: WirelessFreshnessPolicy.maxSenderInFlightBytes
+            bytes: WirelessFreshnessPolicy.maxSenderInFlightBytes,
+            sendStartedNs: 0
         )
         XCTAssertEqual(0, WirelessTransportPressure.snapshotForTest().bytesInFlight)
         XCTAssertFalse(WirelessTransportPressure.shouldPauseEncoding)
@@ -118,7 +119,7 @@ final class WirelessTransportPressureTests: XCTestCase {
         let newGeneration = WirelessTransportPressure.reset(wireless: true)
         WirelessTransportPressure.setReady(generation: newGeneration)
         WirelessTransportPressure.beginSend(generation: newGeneration)
-        WirelessTransportPressure.completeSend(generation: oldGeneration)
+        WirelessTransportPressure.completeSend(generation: oldGeneration, sendStartedNs: 0)
         WirelessTransportPressure.observeSendBuffer(
             generation: oldGeneration,
             availableBytes: 1_000_000,

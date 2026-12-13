@@ -198,8 +198,23 @@ final class VideoEncoderWireFormatTests: XCTestCase {
         defer { encoder.onEncodedFrame = nil }
 
         XCTAssertTrue(encoder.hasLiveSession, "init must publish a session")
+        // Force the full-rebuild path: a GOP-only change is a session-shape
+        // change, so updateSettings must allocate a new session (where the
+        // injected failure lands) instead of taking the in-place rate path,
+        // which never allocates and so never consumes the seam.
+        let defaults = UserDefaults.standard
+        defer {
+            defaults.removeObject(forKey: "SideScreen_exp_gop")
+            VideoEncoder.failNextSessionCreation = false
+        }
+        defaults.set(999, forKey: "SideScreen_exp_gop")
         VideoEncoder.failNextSessionCreation = true
         encoder.updateSettings(bitrateMbps: 8, quality: "low", gamingBoost: false)
+
+        XCTAssertFalse(
+            VideoEncoder.failNextSessionCreation,
+            "the rebuild attempt must have consumed the injected failure"
+        )
 
         XCTAssertTrue(
             encoder.hasLiveSession,
