@@ -24,34 +24,166 @@ import os
 enum PatternInjector {
     private static let cachedFileImage = OSAllocatedUnfairLock<(path: String, image: RGBImage)?>(initialState: nil)
 
+    /// One-time log signatures for the current session. The renderer runs
+    /// per frame, so an unconditional line per frame floods the log at
+    /// capture rate; each distinct (kind, format, size) logs once instead.
+    private static let logSignature = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let unsupportedSignature = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    /// Pre-rendered static pattern, keyed by everything that changes the
+    /// pixels. The pattern is identical on every frame of a session, so it
+    /// is rendered once into a scratch buffer and blitted per frame.
+    private struct PreRendered: @unchecked Sendable {
+        let key: String
+        let buffer: CVPixelBuffer
+    }
+    private static let preRenderedCache = OSAllocatedUnfairLock<PreRendered?>(initialState: nil)
+
     static func isActive() -> Bool {
         UserDefaults.standard.string(forKey: "SideScreen_exp_pattern") != nil
     }
 
+    /// Pattern kind cached at session start (no per-frame defaults read).
+    static var cachedKind: String {
+        UserDefaults.standard.string(forKey: "SideScreen_exp_pattern") ?? ""
+    }
+
+    /// Pattern PNG file path cached at session start (no per-frame defaults read).
+    static var cachedFilePath: String {
+        UserDefaults.standard.string(forKey: "SideScreen_exp_patternFile") ?? ""
+    }
+
+    /// Drops the cached RGBA PNG (~19.6 MB at 2800×1752) and the pre-rendered
+    /// pattern. Called when pattern mode turns off and on stop.
+    static func releaseCachedPattern() {
+        cachedFileImage.withLock { $0 = nil }
+        preRenderedCache.withLock { $0 = nil }
+    }
+
+    /// Re-arms the once-per-session logs. Call at session start.
+    static func resetSessionLogging() {
+        logSignature.withLock { $0 = nil }
+        unsupportedSignature.withLock { $0 = nil }
+    }
+
     static func fill(_ buffer: CVPixelBuffer) {
-        let kind = UserDefaults.standard.string(forKey: "SideScreen_exp_pattern") ?? ""
-        CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+        let kind = cachedKind
+        fill(buffer, kind: kind, filePath: kind == "file" ? cachedFilePath : "")
+    }
+
+    /// Fill with a session-cached kind and optional cached file path (zero
+    /// per-frame `UserDefaults` reads on the capture hot path).
+    static func fill(_ buffer: CVPixelBuffer, kind: String, filePath: String? = nil) {
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer)
         let fmt = CVPixelBufferGetPixelFormatType(buffer)
         guard VideoColorProfile.isSupportedEightBit420(fmt) else {
-            debugLog("PatternInjector: format 0x\(String(fmt, radix: 16)) unsupported — skipping (10-bit path not supported on rig)")
+            let signature = "unsupported-\(kind)-0x\(String(fmt, radix: 16))"
+            let isNew = unsupportedSignature.withLock { state -> Bool in
+                guard state != signature else { return false }
+                state = signature
+                return true
+            }
+            if isNew {
+                debugLog("PatternInjector: format 0x\(String(fmt, radix: 16)) unsupported — skipping (10-bit path not supported on rig)")
+            }
             return
         }
         let fullRange = VideoColorProfile.isFullRange(fmt)
+        let path = kind == "file" ? (filePath ?? cachedFilePath) : ""
+        let key = "\(kind)|\(path)|\(w)x\(h)|\(fullRange ? "full" : "video")|0x\(String(fmt, radix: 16))"
 
-        // "file" mode: load a PNG (SideScreen_exp_patternFile) and blit it 1:1.
-        // Used for the native-vs-stream chart A/B (2026-08-15).
-        if kind == "file" {
-            let path = UserDefaults.standard.string(forKey: "SideScreen_exp_patternFile") ?? ""
-            guard !path.isEmpty, let rgb = cachedOrLoadPNG(path) else {
-                debugLog("PatternInjector: file mode but no loadable PNG at '\(path)'")
-                return
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+
+        if let cached = preRenderedCache.withLock({ $0 }), cached.key == key {
+            blit(from: cached.buffer, into: buffer)
+        } else {
+            // "file" mode: load a PNG (SideScreen_exp_patternFile) and blit
+            // it 1:1. Used for the native-vs-stream chart A/B (2026-08-15).
+            if kind == "file" {
+                guard !path.isEmpty, let rgb = cachedOrLoadPNG(path) else {
+                    debugLog("PatternInjector: file mode but no loadable PNG at '\(path)'")
+                    return
+                }
+                fillFromRGB(rgb, into: buffer, fullRange: fullRange)
+            } else {
+                fillPattern(kind, buffer: buffer, base: base, fullRange: fullRange)
             }
-            fillFromRGB(rgb, into: buffer, fullRange: fullRange)
-            return
+            if let scratch = renderScratch(kind: kind, path: path, width: w, height: h, format: fmt, fullRange: fullRange) {
+                preRenderedCache.withLock { $0 = PreRendered(key: key, buffer: scratch) }
+            }
         }
-        fillPattern(kind, buffer: buffer, base: base, fullRange: fullRange)
+
+        let isNewLog = logSignature.withLock { state -> Bool in
+            guard state != key else { return false }
+            state = key
+            return true
+        }
+        if isNewLog {
+            debugLog("PatternInjector: injected '\(kind)' \(w)x\(h)")
+        }
+    }
+
+    /// Renders the pattern once into a scratch buffer of the same geometry
+    /// so later frames are a plane blit. Returns nil when the scratch
+    /// cannot be allocated or rendered (the live fill above already ran).
+    private static func renderScratch(
+        kind: String,
+        path: String,
+        width: Int,
+        height: Int,
+        format: OSType,
+        fullRange: Bool
+    ) -> CVPixelBuffer? {
+        // Unknown kinds render nothing; `fillPattern` already logged them.
+        let known: Set<String> = ["gradient", "lowramp", "stepped", "text", "color", "file"]
+        guard known.contains(kind) else { return nil }
+        var scratch: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attrs as CFDictionary, &scratch) == kCVReturnSuccess,
+              let scratch else { return nil }
+        CVPixelBufferLockBaseAddress(scratch, [])
+        defer { CVPixelBufferUnlockBaseAddress(scratch, []) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(scratch, 0) else { return nil }
+        if kind == "file" {
+            guard let rgb = cachedOrLoadPNG(path) else { return nil }
+            fillFromRGB(rgb, into: scratch, fullRange: fullRange)
+        } else {
+            fillPattern(kind, buffer: scratch, base: base, fullRange: fullRange)
+        }
+        return scratch
+    }
+
+    /// Row-wise plane copy from the pre-rendered scratch into a live buffer
+    /// of the same geometry (strides may differ; the covered width is the
+    /// smaller plane width). Caller holds the destination lock; the scratch
+    /// buffer is locked here.
+    private static func blit(from source: CVPixelBuffer, into dest: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(source, [.readOnly])
+        defer { CVPixelBufferUnlockBaseAddress(source, [.readOnly]) }
+        for plane in 0..<2 {
+            guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                  let dstBase = CVPixelBufferGetBaseAddressOfPlane(dest, plane) else { continue }
+            let rows = min(CVPixelBufferGetHeightOfPlane(source, plane), CVPixelBufferGetHeightOfPlane(dest, plane))
+            let srcRow = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+            let dstRow = CVPixelBufferGetBytesPerRowOfPlane(dest, plane)
+            // Plane 1 is interleaved CbCr: width in pixels × 2 bytes.
+            let bytesPerRow: Int
+            if plane == 0 {
+                bytesPerRow = min(CVPixelBufferGetWidthOfPlane(source, plane), CVPixelBufferGetWidthOfPlane(dest, plane))
+            } else {
+                bytesPerRow = min(CVPixelBufferGetWidthOfPlane(source, plane), CVPixelBufferGetWidthOfPlane(dest, plane)) * 2
+            }
+            for row in 0..<rows {
+                memcpy(dstBase + row * dstRow, srcBase + row * srcRow, bytesPerRow)
+            }
+        }
     }
 
     struct RGBImage { let width: Int; let height: Int; let pixels: [UInt8] } // RGBA
@@ -216,7 +348,7 @@ enum PatternInjector {
         } else {
             memset(cbCr, 128, cRow * cH)
         }
-        debugLog("PatternInjector: injected '\(kind)' \(w)x\(h)")
+        // No per-render log here: `fill` logs once per session signature.
     }
 
     static let colorPatches: [(UInt8, UInt8, UInt8)] = [
