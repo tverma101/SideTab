@@ -97,13 +97,13 @@ enum WirelessTransportPressure {
         generation: UInt64,
         bytes: Int = 0,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        sendStartedNs: UInt64? = nil
+        sendStartedNs: UInt64
     ) {
         let usbObservation: (durationNs: UInt64, sendsInFlightAfter: Int)? = stateLock.withLock { state -> (UInt64, Int)? in
             guard state.generation == generation else { return nil }
             state.sendsInFlight = max(0, state.sendsInFlight - 1)
             state.bytesInFlight = max(0, state.bytesInFlight - max(0, bytes))
-            guard !state.wireless, let sendStartedNs else { return nil }
+            guard !state.wireless else { return nil }
             let durationNs = nowNs >= sendStartedNs ? nowNs - sendStartedNs : 0
             return (durationNs, state.sendsInFlight)
         }

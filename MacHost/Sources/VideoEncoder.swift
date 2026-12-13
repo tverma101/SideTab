@@ -43,7 +43,11 @@ enum EncodedColorProfile {
     /// which case it overrides the SDR primaries (the HDR path is by
     /// definition BT.2020). Returns true when anything was written.
     @discardableResult
-    static func apply(to session: VTCompressionSession, hdr: Bool) -> Bool {
+    static func apply(
+        to session: VTCompressionSession,
+        hdr: Bool,
+        sdrPrimaries: Primaries = capturePrimaries
+    ) -> Bool {
         let primaries: CFString
         let transfer: CFString
         let matrix: CFString
@@ -52,7 +56,7 @@ enum EncodedColorProfile {
             transfer = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
             matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
         } else {
-            switch capturePrimaries {
+            switch sdrPrimaries {
             case .bt709:
                 return false
             case .p3D65:
@@ -121,6 +125,7 @@ class VideoEncoder {
     private struct SessionHandle: @unchecked Sendable {
         let session: VTCompressionSession
         let hdrSignalled: Bool
+        let sdrPrimaries: EncodedColorProfile.Primaries
         var targetMbps: Int
         var peakMbps: Int
         let codec: StreamCodec
@@ -308,6 +313,7 @@ class VideoEncoder {
             let fastPath: FastPath = sessionLock.withLock { handle -> FastPath in
                 guard var current = handle else { return .needsRebuild }
                 let shapeUnchanged = current.hdrSignalled == params.hdrSignalled
+                    && (params.hdrSignalled || current.sdrPrimaries == params.sdrPrimaries)
                     && CFEqual(current.profile, params.profile)
                     && current.gopFrames == params.gopFrames
                     && current.allowFrameReordering == params.allowFrameReordering
@@ -321,29 +327,32 @@ class VideoEncoder {
                 if current.targetMbps == resolution.targetMbps && current.peakMbps == resolution.peakMbps {
                     return .noOp
                 }
-                let rateStatus = VTSessionSetProperty(
-                    current.session,
-                    key: kVTCompressionPropertyKey_AverageBitRate,
-                    value: (resolution.targetMbps * 1_000_000) as CFNumber
+                let result = Self.applyInPlaceRateUpdate(
+                    currentPeakMbps: current.peakMbps,
+                    requestedTargetMbps: resolution.targetMbps,
+                    requestedPeakMbps: resolution.peakMbps,
+                    setAverageBitRate: {
+                        VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_AverageBitRate, value: $0)
+                    },
+                    setDataRateLimits: {
+                        VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_DataRateLimits, value: $0)
+                    }
                 )
-                guard rateStatus == noErr else {
+                switch result {
+                case let .averageRateFailed(rateStatus):
                     debugLog("In-place bitrate update failed (status=\(rateStatus)) — rebuilding session")
                     return .needsRebuild
+                case let .applied(targetMbps, peakMbps, limitStatus):
+                    current.targetMbps = targetMbps
+                    current.peakMbps = peakMbps
+                    handle = current
+                    if limitStatus == noErr {
+                        debugLog("Rate control updated in place: avg=\(targetMbps)Mbps cap=\(peakMbps)Mbps/1s")
+                    } else {
+                        debugLog("In-place peak limit rejected (status=\(limitStatus)) — keeping previous cap \(peakMbps)Mbps/1s")
+                    }
+                    return .updatedInPlace
                 }
-                let capBytes = resolution.peakMbps * 1_000_000 / 8
-                let limitStatus = VTSessionSetProperty(
-                    current.session,
-                    key: kVTCompressionPropertyKey_DataRateLimits,
-                    value: [capBytes, 1] as CFArray
-                )
-                if limitStatus != noErr {
-                    debugLog("In-place peak limit rejected (status=\(limitStatus))")
-                }
-                current.targetMbps = resolution.targetMbps
-                current.peakMbps = resolution.peakMbps
-                handle = current
-                debugLog("Rate control updated in place: avg=\(resolution.targetMbps)Mbps cap=\(resolution.peakMbps)Mbps/1s")
-                return .updatedInPlace
             }
             switch fastPath {
             case .noOp, .updatedInPlace:
@@ -358,7 +367,7 @@ class VideoEncoder {
             // VideoToolbox allocation failure would leave the tablet black
             // until the app restarted, with no retry path back to a live
             // session.
-            guard let created = makeConfiguredSession(for: newConfig) else {
+            guard let created = makeConfiguredSession(for: newConfig, params: params) else {
                 debugLog("VideoToolbox session rebuild failed — keeping the current session")
                 return
             }
@@ -456,22 +465,32 @@ class VideoEncoder {
             guard next < current.targetMbps else { return nil }
             handle?.lastSafetyAttemptNs = nowNs
 
-            let rate = (next * 1_000_000) as CFNumber
-            let status = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_AverageBitRate, value: rate)
-            guard status == noErr else {
+            let nextPeak = next + next / 2
+            let result = Self.applyInPlaceRateUpdate(
+                currentPeakMbps: current.peakMbps,
+                requestedTargetMbps: next,
+                requestedPeakMbps: nextPeak,
+                setAverageBitRate: {
+                    VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_AverageBitRate, value: $0)
+                },
+                setDataRateLimits: {
+                    VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_DataRateLimits, value: $0)
+                }
+            )
+            switch result {
+            case let .averageRateFailed(status):
                 debugLog("USB oversized-frame recovery: rate change failed (status=\(status))")
                 return nil
+            case let .applied(targetMbps, peakMbps, limitStatus):
+                if limitStatus != noErr {
+                    debugLog("USB oversized-frame recovery: peak limit rejected (status=\(limitStatus)) — keeping previous cap \(peakMbps)Mbps/1s")
+                }
+                current.targetMbps = targetMbps
+                current.peakMbps = peakMbps
+                current.lastSafetyAttemptNs = nowNs
+                handle = current
+                return targetMbps
             }
-            let limits = [(next + next / 2) * 1_000_000 / 8, 1] as CFArray
-            let limitStatus = VTSessionSetProperty(current.session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
-            if limitStatus != noErr {
-                debugLog("USB oversized-frame recovery: peak limit rejected (status=\(limitStatus))")
-            }
-            current.targetMbps = next
-            current.peakMbps = next + next / 2
-            current.lastSafetyAttemptNs = nowNs
-            handle = current
-            return next
         }
         if let reducedTarget {
             debugLog("USB oversized-frame recovery: encoder target limited to \(reducedTarget)Mbps")
@@ -494,10 +513,60 @@ class VideoEncoder {
     }
 
     /// Removes the in-flight record for `serial` and returns the generation
-    /// captured at submit time plus any HDR lease the callback must free.
-    fileprivate func takeSubmittedFrame(serial: UInt64) -> (transportGeneration: UInt64, hdrLeaseID: UInt64)? {
+    /// captured at submit time, any HDR lease the callback must free, and the
+    /// session epoch the frame was submitted to.
+    fileprivate func takeSubmittedFrame(serial: UInt64) -> (transportGeneration: UInt64, hdrLeaseID: UInt64, sessionEpoch: UInt64)? {
         guard let frame = submittedFrames.withLock({ $0.take(serial: serial) }) else { return nil }
-        return (frame.transportGeneration, frame.hdrLeaseID)
+        return (frame.transportGeneration, frame.hdrLeaseID, frame.epoch)
+    }
+
+    /// True only while `epoch` still matches the currently published
+    /// compression session. Used by the output callback before Annex-B
+    /// conversion and again right before delivery so a stale P-frame from an
+    /// invalidated session can never land after a replacement session's IDR.
+    func isCurrentSessionEpoch(_ epoch: UInt64) -> Bool {
+        epoch != 0 && sessionLock.withLock { $0?.epoch == epoch }
+    }
+
+    /// Delivers a finished encoded frame only when `sessionEpoch` still
+    /// matches the live session. Exposed internally so unit tests can prove
+    /// stale-epoch deliveries are suppressed after a rebuild or suspend.
+    @discardableResult
+    func deliverEncodedFrameIfCurrent(
+        epoch sessionEpoch: UInt64,
+        data: Data,
+        timestamp: UInt64,
+        isKeyframe: Bool,
+        transportGeneration: UInt64
+    ) -> Bool {
+        guard isCurrentSessionEpoch(sessionEpoch) else { return false }
+        noteEncodedOutput()
+        onEncodedFrame?(data, timestamp, isKeyframe, transportGeneration)
+        return true
+    }
+
+    /// Result of applying average-bitrate and peak-cap properties in place.
+    enum InPlaceRateUpdateResult: Equatable {
+        case averageRateFailed(OSStatus)
+        case applied(targetMbps: Int, peakMbps: Int, limitStatus: OSStatus)
+    }
+
+    /// Applies `AverageBitRate` and `DataRateLimits` to a live session. When
+    /// `DataRateLimits` fails, `currentPeakMbps` is preserved so later
+    /// `updateSettings` calls do not falsely treat the rejected cap as active.
+    static func applyInPlaceRateUpdate(
+        currentPeakMbps: Int,
+        requestedTargetMbps: Int,
+        requestedPeakMbps: Int,
+        setAverageBitRate: (CFNumber) -> OSStatus,
+        setDataRateLimits: (CFArray) -> OSStatus
+    ) -> InPlaceRateUpdateResult {
+        let rateStatus = setAverageBitRate((requestedTargetMbps * 1_000_000) as CFNumber)
+        guard rateStatus == noErr else { return .averageRateFailed(rateStatus) }
+        let capBytes = requestedPeakMbps * 1_000_000 / 8
+        let limitStatus = setDataRateLimits([capBytes, 1] as CFArray)
+        let appliedPeakMbps = limitStatus == noErr ? requestedPeakMbps : currentPeakMbps
+        return .applied(targetMbps: requestedTargetMbps, peakMbps: appliedPeakMbps, limitStatus: limitStatus)
     }
 
     private func releaseSubmittedFrame(serial: UInt64) {
@@ -743,6 +812,7 @@ class VideoEncoder {
         let presetMbps: Int
         let hdrRequested: Bool
         let hdrSignalled: Bool
+        let sdrPrimaries: EncodedColorProfile.Primaries
         let profile: CFString
         let gopFrames: Int
         let keyFrameIntervalDurationSeconds: Double
@@ -825,12 +895,14 @@ class VideoEncoder {
 
         // SideScreen_exp_bframes: allow B-frames (default false)
         let allowFrameReordering = UserDefaults.standard.object(forKey: "SideScreen_exp_bframes") as? Bool ?? false
+        let sdrPrimaries = EncodedColorProfile.capturePrimaries
 
         return SessionBuildParams(
             resolution: resolution,
             presetMbps: presetMbps,
             hdrRequested: hdrRequested,
             hdrSignalled: hdrSignalled,
+            sdrPrimaries: sdrPrimaries,
             profile: profile,
             gopFrames: gopFrames,
             keyFrameIntervalDurationSeconds: keyFrameIntervalDurationSeconds,
@@ -841,13 +913,13 @@ class VideoEncoder {
 
     /// Builds a fully configured session without publishing it, so a rebuild can
     /// swap atomically and tear the old session down afterwards.
-    private func makeConfiguredSession(for config: SessionConfig) -> SessionHandle? {
+    private func makeConfiguredSession(for config: SessionConfig, params resolvedParams: SessionBuildParams? = nil) -> SessionHandle? {
         if Self.failNextSessionCreation {
             Self.failNextSessionCreation = false
             debugLog("Injected VideoToolbox session creation failure (test seam)")
             return nil
         }
-        let params = buildParams(for: config)
+        let params = resolvedParams ?? buildParams(for: config)
         var session: VTCompressionSession?
 
         let status = VTCompressionSessionCreate(
@@ -945,9 +1017,9 @@ class VideoEncoder {
         // 10-bit buffers, PQ-encoded, BT.2020. NOTE: HLG transfer breaks the HW
         // encoder (-12902 at encode); PQ is the working combination.
         if params.hdrSignalled {
-            EncodedColorProfile.apply(to: session, hdr: true)
+            EncodedColorProfile.apply(to: session, hdr: true, sdrPrimaries: params.sdrPrimaries)
         } else {
-            EncodedColorProfile.apply(to: session, hdr: false)
+            EncodedColorProfile.apply(to: session, hdr: false, sdrPrimaries: params.sdrPrimaries)
         }
 
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -962,6 +1034,7 @@ class VideoEncoder {
         return SessionHandle(
             session: session,
             hdrSignalled: params.hdrSignalled,
+            sdrPrimaries: params.sdrPrimaries,
             targetMbps: targetMbps,
             peakMbps: peakMbps,
             codec: codec,
@@ -1053,12 +1126,18 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // a buffer until it is reclaimed. The generation captured at submit time
     // is what the USB load controller must see — the generation that is
     // current when this callback runs may already belong to the next session.
-    let submitted: (transportGeneration: UInt64, hdrLeaseID: UInt64)? = {
+    let submitted: (transportGeneration: UInt64, hdrLeaseID: UInt64, sessionEpoch: UInt64)? = {
         guard let sourceFrameRefcon else { return nil }
         return encoder.takeSubmittedFrame(serial: submittedFrameSerial(from: sourceFrameRefcon))
     }()
     if let leaseID = submitted?.hdrLeaseID, leaseID != 0 {
         HDRConverter.release(leaseID: leaseID)
+    }
+
+    // Fence stale callbacks from an invalidated or suspended session before
+    // recording async errors or doing Annex-B byte work.
+    if let submitted, !encoder.isCurrentSessionEpoch(submitted.sessionEpoch) {
+        return
     }
 
     guard status == noErr else {
@@ -1140,8 +1219,13 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         ) else { return }
     }
 
-    encoder.noteEncodedOutput()
-    encoder.onEncodedFrame?(frameData, timestamp, isKeyframe, submitted.transportGeneration)
+    encoder.deliverEncodedFrameIfCurrent(
+        epoch: submitted.sessionEpoch,
+        data: frameData,
+        timestamp: timestamp,
+        isKeyframe: isKeyframe,
+        transportGeneration: submitted.transportGeneration
+    )
 }
 
 extension VideoEncoder {

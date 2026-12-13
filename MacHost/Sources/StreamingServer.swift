@@ -103,8 +103,9 @@ final class FrameSendBudget {
     private let state = OSAllocatedUnfairLock<State?>(initialState: nil)
 
     /// Per-transport admission limits for an activated budget. Wireless
-    /// holds at most 6 frames / 8 MiB of stale payloads; USB 10 frames /
-    /// 16 MiB. Both stay well above the 2-frame encode backpressure
+    /// holds at most 6 frames / 8 MiB of stale payloads; USB 16 frames /
+    /// 16 MiB (133 ms burst headroom at 120 FPS, half the legacy 32 MiB cap).
+    /// Both stay well above the 2-frame encode backpressure
     /// (`WirelessFreshnessPolicy.maxSenderInFlightFrames`), so normal
     /// bursts never trip saturation — the budget only fires when sends
     /// genuinely stall, and the RAM it can pin is bounded by the pipe that
@@ -112,7 +113,7 @@ final class FrameSendBudget {
     static func limits(wireless: Bool?) -> (frames: Int, bytes: Int) {
         switch wireless {
         case .some(true): return (frames: 6, bytes: 8 * 1024 * 1024)
-        case .some(false): return (frames: 10, bytes: 16 * 1024 * 1024)
+        case .some(false): return (frames: 16, bytes: 16 * 1024 * 1024)
         case nil: return (frames: 32, bytes: 32 * 1024 * 1024)
         }
     }
@@ -414,6 +415,8 @@ class StreamingServer {
             return $0.inputGeneration
         }
     }
+    var displaySuspendsInputForTesting: Bool { sessionState.withLock { $0.displaySuspendsInput } }
+    var inputGenerationForTesting: UInt64 { sessionState.withLock { $0.inputGeneration } }
     private var clientSupportsStylus: Bool { sessionState.withLock { $0.clientSupportsStylus } }
 
     /// Identity + generation of the session that is live RIGHT NOW, read under
@@ -1239,21 +1242,29 @@ class StreamingServer {
         WirelessTransportPressure.setReady(generation: framePressureGeneration)
     }
 
-    // Called from the capture lifecycle, not from the frame queue. Async:
-    // the caller does not need a synchronous return, and stalling the
-    // capture/main path behind queued video frames on every sleep/wake
-    // transition is exactly the hitch this avoids. The block re-checks the
-    // current sleeping value, so duplicate or racing calls collapse to the
-    // newest state in queue order.
+    // Called from the capture lifecycle, not from the frame queue. Input
+    // fencing happens synchronously under `sessionState` before returning so
+    // the caller's `releaseActiveInput()` cannot race with incoming touches;
+    // the frame-queue work stays async so the main/capture path never stalls
+    // behind queued video frames, and re-reads the authoritative sleep state
+    // under `sessionState` so concurrent or rapid transitions collapse cleanly.
     func setDisplaySleeping(_ sleeping: Bool) {
+        let changed = sessionState.withLock { state -> Bool in
+            guard !state.stopped, state.displaySuspendsInput != sleeping else { return false }
+            state.displaySuspendsInput = sleeping
+            state.inputGeneration &+= 1
+            if !sleeping { state.lastInboundActivity = .now }
+            return true
+        }
+        guard changed else { return }
         frameQueue.async { [weak self] in
-            guard let self, !self.isStopped, self.frameDisplaySleeping != sleeping else { return }
-            self.frameDisplaySleeping = sleeping
-            self.sessionState.withLock { state in
-                state.displaySuspendsInput = sleeping
-                state.inputGeneration &+= 1
-                if !sleeping { state.lastInboundActivity = .now }
+            guard let self else { return }
+            let targetSleeping: Bool? = self.sessionState.withLock { state in
+                guard !state.stopped else { return nil }
+                return state.displaySuspendsInput
             }
+            guard let targetSleeping, self.frameDisplaySleeping != targetSleeping else { return }
+            self.frameDisplaySleeping = targetSleeping
             self.frameSendGeneration &+= 1
             self.frameSyncRetryScheduled = false
             self.frameSendBudget.reset()
@@ -1263,7 +1274,7 @@ class StreamingServer {
                 self.framePressureGeneration = 0
             }
             guard self.frameTransportReady, let connection = self.frameSendConnection else { return }
-            if sleeping {
+            if targetSleeping {
                 self.publishDisplaySleep(on: connection)
             } else {
                 if self.frameSupportsHostIdle { self.sendDisplayState(idle: false, on: connection) }
@@ -2403,11 +2414,12 @@ class StreamingServer {
         // FIFO of start times to pair against (completions are unordered).
         let sendStartedNs = DispatchTime.now().uptimeNanoseconds
         if pressureGeneration != 0 {
-            // Metadata object is cached per connection (cleared on transport
-            // reset/retire); `availableSendBuffer` itself is read live.
+            // Metadata object is cached per connection once non-nil (cleared
+            // on transport reset/retire); a transient nil lookup is not cached
+            // so later frames retry. `availableSendBuffer` itself is read live.
             if frameTCPMetadataConnection !== connection {
                 frameTCPMetadata = connection.metadata(definition: NWProtocolTCP.definition) as? NWProtocolTCP.Metadata
-                frameTCPMetadataConnection = connection
+                frameTCPMetadataConnection = frameTCPMetadata != nil ? connection : nil
             }
             if let tcpMetadata = frameTCPMetadata {
                 WirelessTransportPressure.observeSendBuffer(
@@ -2560,15 +2572,16 @@ class StreamingServer {
         onStats?(currentSessionEvent(), fps, mbps)
 
         if profiledFrameCount > 0 {
+            let backlog = frameSendBudget.pendingFrames
             let secondsSincePipelineLog = Double(now.uptimeNanoseconds - lastPipelineLogTime.uptimeNanoseconds) / 1_000_000_000
             if Self.shouldLogPipeline(
                 droppedFrames: droppedFrames,
-                backlog: frameSendBudget.pendingFrames,
+                backlog: backlog,
                 verbose: Self.verbosePipelineLogging,
                 secondsSinceLastLog: secondsSincePipelineLog
             ) {
                 let avgAgeMs = Double(totalFrameAgeNs) / Double(profiledFrameCount) / 1_000_000.0
-                debugLog("Pipeline: \(String(format: "%.1f", fps))fps, \(String(format: "%.1f", mbps))Mbps, avg frame age: \(String(format: "%.1f", avgAgeMs))ms, dropped: \(droppedFrames), sendBacklog: \(frameSendBudget.pendingFrames)")
+                debugLog("Pipeline: \(String(format: "%.1f", fps))fps, \(String(format: "%.1f", mbps))Mbps, avg frame age: \(String(format: "%.1f", avgAgeMs))ms, dropped: \(droppedFrames), sendBacklog: \(backlog)")
                 lastPipelineLogTime = now
             }
         }

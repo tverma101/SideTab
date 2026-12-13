@@ -43,10 +43,10 @@ final class EncoderAndServerPerfTests: XCTestCase {
         )
     }
 
-    func testUSBBudgetAdmitsTenFramesThenSaturates() {
+    func testUSBBudgetAdmitsSixteenFramesThenSaturates() {
         let budget = FrameSendBudget()
         budget.reset(generation: 1, transportGeneration: 1, wireless: false)
-        for _ in 0..<10 {
+        for _ in 0..<16 {
             XCTAssertTrue(reserveAccepted(budget, bytes: 1024))
         }
         XCTAssertFalse(reserveAccepted(budget, bytes: 1024))
@@ -62,7 +62,7 @@ final class EncoderAndServerPerfTests: XCTestCase {
     func testTransportLimitsAreDistinctAndAboveEncodeBackpressure() {
         XCTAssertEqual(FrameSendBudget.limits(wireless: true).frames, 6)
         XCTAssertEqual(FrameSendBudget.limits(wireless: true).bytes, 8 * 1024 * 1024)
-        XCTAssertEqual(FrameSendBudget.limits(wireless: false).frames, 10)
+        XCTAssertEqual(FrameSendBudget.limits(wireless: false).frames, 16)
         XCTAssertEqual(FrameSendBudget.limits(wireless: false).bytes, 16 * 1024 * 1024)
         // Still comfortably above the 2-frame encode backpressure so normal
         // bursts never cancel a healthy stream.
@@ -586,5 +586,165 @@ final class EncoderAndServerPerfTests: XCTestCase {
         XCTAssertEqual(encoder.liveSessionEpoch, epochAfterResume)
 
         try encodeOneFrame(encoder, width: width, height: height)
+    }
+
+    func testFailedPeakLimitUpdatePreservesPreviousPeakCap() {
+        let failedPeak = VideoEncoder.applyInPlaceRateUpdate(
+            currentPeakMbps: 30,
+            requestedTargetMbps: 12,
+            requestedPeakMbps: 18,
+            setAverageBitRate: { _ in noErr },
+            setDataRateLimits: { _ in kVTPropertyNotSupportedErr }
+        )
+        XCTAssertEqual(
+            failedPeak,
+            .applied(targetMbps: 12, peakMbps: 30, limitStatus: kVTPropertyNotSupportedErr),
+            "rejected DataRateLimits must preserve the previous peak cap so future updates retry"
+        )
+
+        let succeeded = VideoEncoder.applyInPlaceRateUpdate(
+            currentPeakMbps: 30,
+            requestedTargetMbps: 12,
+            requestedPeakMbps: 18,
+            setAverageBitRate: { _ in noErr },
+            setDataRateLimits: { _ in noErr }
+        )
+        XCTAssertEqual(succeeded, .applied(targetMbps: 12, peakMbps: 18, limitStatus: noErr))
+
+        let failedAvg = VideoEncoder.applyInPlaceRateUpdate(
+            currentPeakMbps: 30,
+            requestedTargetMbps: 12,
+            requestedPeakMbps: 18,
+            setAverageBitRate: { _ in kVTParameterErr },
+            setDataRateLimits: { _ in
+                XCTFail("DataRateLimits must not be called when AverageBitRate fails")
+                return noErr
+            }
+        )
+        XCTAssertEqual(failedAvg, .averageRateFailed(kVTParameterErr))
+    }
+
+    func testStaleSessionEpochDeliveryIsSuppressedAfterRebuildAndSuspend() throws {
+        let width = 320, height = 192
+        try XCTSkipUnless(Self.hasHardwareEncoder(width: width, height: height), "no hardware H.264 encoder")
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "SideScreen_exp_gop")
+        defer { defaults.removeObject(forKey: "SideScreen_exp_gop") }
+
+        let encoder = VideoEncoder(width: width, height: height, codec: .h264, bitrateMbps: 20, quality: "ultralow", frameRate: 30)
+        guard let initialEpoch = encoder.liveSessionEpoch else {
+            throw XCTSkip("encoder session did not start")
+        }
+        var deliveredCount = 0
+        encoder.onEncodedFrame = { _, _, _, _ in deliveredCount += 1 }
+        defer { encoder.onEncodedFrame = nil }
+
+        XCTAssertTrue(encoder.isCurrentSessionEpoch(initialEpoch))
+        XCTAssertFalse(encoder.isCurrentSessionEpoch(0))
+        XCTAssertTrue(encoder.deliverEncodedFrameIfCurrent(
+            epoch: initialEpoch, data: Data([1]), timestamp: 1, isKeyframe: true, transportGeneration: 1
+        ))
+        XCTAssertEqual(deliveredCount, 1)
+
+        // Force a rebuild so initialEpoch becomes stale.
+        defaults.set(999, forKey: "SideScreen_exp_gop")
+        encoder.updateSettings(bitrateMbps: 20, quality: "ultralow", gamingBoost: false)
+        guard let rebuiltEpoch = encoder.liveSessionEpoch else {
+            XCTFail("expected rebuilt session")
+            return
+        }
+        XCTAssertNotEqual(rebuiltEpoch, initialEpoch)
+        XCTAssertFalse(encoder.isCurrentSessionEpoch(initialEpoch))
+        XCTAssertFalse(encoder.deliverEncodedFrameIfCurrent(
+            epoch: initialEpoch, data: Data([2]), timestamp: 2, isKeyframe: false, transportGeneration: 1
+        ), "stale callback from invalidated session must be dropped")
+        XCTAssertEqual(deliveredCount, 1)
+
+        XCTAssertTrue(encoder.deliverEncodedFrameIfCurrent(
+            epoch: rebuiltEpoch, data: Data([3]), timestamp: 3, isKeyframe: true, transportGeneration: 1
+        ))
+        XCTAssertEqual(deliveredCount, 2)
+
+        // Suspending invalidates the live session; deliveries for its epoch stop too.
+        encoder.suspend()
+        XCTAssertFalse(encoder.isCurrentSessionEpoch(rebuiltEpoch))
+        XCTAssertFalse(encoder.deliverEncodedFrameIfCurrent(
+            epoch: rebuiltEpoch, data: Data([4]), timestamp: 4, isKeyframe: false, transportGeneration: 1
+        ))
+        XCTAssertEqual(deliveredCount, 2)
+    }
+
+    func testColorSpacePrimaryChangeForcesSessionRebuild() throws {
+        let width = 320, height = 192
+        try XCTSkipUnless(Self.hasHardwareEncoder(width: width, height: height), "no hardware H.264 encoder")
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "SideScreen_exp_colorSpace")
+        defer { defaults.removeObject(forKey: "SideScreen_exp_colorSpace") }
+
+        let encoder = VideoEncoder(width: width, height: height, codec: .h264, bitrateMbps: 20, quality: "ultralow", frameRate: 30)
+        guard let epochAtStart = encoder.liveSessionEpoch else {
+            throw XCTSkip("encoder session did not start")
+        }
+
+        defaults.set("displayP3", forKey: "SideScreen_exp_colorSpace")
+        encoder.updateSettings(bitrateMbps: 20, quality: "ultralow", gamingBoost: false)
+        XCTAssertTrue(encoder.hasLiveSession)
+        XCTAssertNotEqual(encoder.liveSessionEpoch, epochAtStart, "SDR color-primary change must rebuild the session")
+    }
+
+    func testScreenCapturePauseSuspendsAndResumeRecreatesEncoder() async throws {
+        let width = 320, height = 192
+        try XCTSkipUnless(Self.hasHardwareEncoder(width: width, height: height), "no hardware H.264 encoder")
+        let capture = try await ScreenCapture()
+        let encoder = VideoEncoder(width: width, height: height, codec: .h264, bitrateMbps: 20, quality: "ultralow", frameRate: 30)
+        guard let initialEpoch = encoder.liveSessionEpoch else {
+            throw XCTSkip("encoder session did not start")
+        }
+        capture.markSessionLiveForTests()
+        capture.installEncoderForTests(encoder)
+        defer { capture.stopStreaming() }
+
+        capture.pauseForIdle()
+        // Wait for pause's async Task to finish suspending the encoder.
+        for _ in 0..<100 where !encoder.isSuspendedForTesting {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(encoder.isSuspendedForTesting, "idle pause must suspend VideoEncoder")
+        XCTAssertFalse(encoder.hasLiveSession)
+
+        // resumeFromIdle() must recreate the session synchronously before returning
+        // so an immediate cached-frame replay has a live encoder.
+        capture.resumeFromIdle()
+        XCTAssertFalse(encoder.isSuspendedForTesting, "resume must recreate VideoEncoder synchronously")
+        XCTAssertTrue(encoder.hasLiveSession)
+        XCTAssertNotEqual(encoder.liveSessionEpoch, initialEpoch)
+
+        // Rapid pause + immediate resume must never leave the encoder suspended.
+        capture.pauseForIdle()
+        capture.resumeFromIdle()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(encoder.isSuspendedForTesting)
+        XCTAssertTrue(encoder.hasLiveSession)
+    }
+
+    func testDisplaySleepFencesInputSynchronouslyBeforeReturn() {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let genBefore = server.inputGenerationForTesting
+        XCTAssertFalse(server.displaySuspendsInputForTesting)
+
+        server.setDisplaySleeping(true)
+        XCTAssertTrue(
+            server.displaySuspendsInputForTesting,
+            "displaySuspendsInput must flip synchronously before setDisplaySleeping returns"
+        )
+        XCTAssertEqual(server.inputGenerationForTesting, genBefore &+ 1)
+
+        // Duplicate call is a no-op and must not bump inputGeneration again.
+        server.setDisplaySleeping(true)
+        XCTAssertEqual(server.inputGenerationForTesting, genBefore &+ 1)
+
+        server.setDisplaySleeping(false)
+        XCTAssertFalse(server.displaySuspendsInputForTesting)
+        XCTAssertEqual(server.inputGenerationForTesting, genBefore &+ 2)
     }
 }
