@@ -50,10 +50,13 @@ class ControlChannel(
     @Volatile
     var onBrightnessCommand: ((Int) -> Unit)? = null
 
+    @Volatile
     private var socket: Socket? = null
     /** Socket owned by the current connect attempt so disconnect can cancel it. */
     private var pendingSocket: Socket? = null
+    @Volatile
     private var output: DataOutputStream? = null
+    @Volatile
     private var connectionGeneration = 0L
     private var loopGeneration = 0L
 
@@ -161,7 +164,7 @@ class ControlChannel(
      * runs in debug builds, so release builds skip the `String.format`
      * entirely instead of building a line [DiagLog] then discards.
      */
-    private fun diagLog(msg: () -> String) {
+    private inline fun diagLog(msg: () -> String) {
         if (BuildConfig.DEBUG) DiagLog.log("CC", msg())
     }
 
@@ -255,6 +258,7 @@ class ControlChannel(
                 // MainActivity already calls sendPing once per second. This slower
                 // safety poll is only a backstop for a ping whose caller disappears
                 // before the next tick; 4 wakeups/sec bought no useful latency.
+                var markedInactive = false
                 synchronized(sendLock) {
                     val probe = outstandingPing.get()
                     if (probe != null &&
@@ -269,12 +273,21 @@ class ControlChannel(
                         if (active != null && active.generation == probe.connectionGeneration) {
                             DiagLog.log("CC", "Control pong timeout — reconnecting")
                             markTcpInactive(active.socket)
+                            markedInactive = true
                         } else if (active == null || active.generation != probe.connectionGeneration) {
                             outstandingPing.compareAndSet(probe, null)
                         }
                     }
                 }
-                if (isLoopActive(loopToken)) sleepInterruptibly(HEALTH_POLL_MS)
+                // Reconnect immediately after retiring a timed-out socket instead
+                // of sleeping a full health-poll interval first.
+                if (markedInactive) continue
+                if (isLoopActive(loopToken)) {
+                    // Backgrounding pauses probes and clears the outstanding one,
+                    // so there is nothing to time out; avoid waking the process
+                    // every second until setPingsPaused(false) wakes this loop.
+                    sleepInterruptibly(if (pingsPaused) PAUSED_HEALTH_POLL_MS else HEALTH_POLL_MS)
+                }
             }
         } finally {
             synchronized(connectLock) {
@@ -607,29 +620,31 @@ class ControlChannel(
         }
     }
 
-    private fun activeTransport(): ActiveTransport? =
-        synchronized(connectLock) {
-            val activeSocket = socket ?: return@synchronized null
-            val activeOutput = output ?: return@synchronized null
-            if (!tcpActive) return@synchronized null
-            ActiveTransport(activeSocket, activeOutput, connectionGeneration)
-        }
+    /**
+     * Lock-free transport snapshot for the per-event input path. The socket,
+     * output stream, and generation are published before the volatile
+     * `tcpActive` write in [tryTcp], and the generation is re-checked after
+     * reading them so a concurrent retire cannot hand back a stale transport.
+     */
+    private fun activeTransport(): ActiveTransport? {
+        if (!tcpActive) return null
+        val generation = connectionGeneration
+        val activeSocket = socket ?: return null
+        val activeOutput = output ?: return null
+        if (!tcpActive || connectionGeneration != generation) return null
+        return ActiveTransport(activeSocket, activeOutput, generation)
+    }
 
     private fun isTransportCurrent(transport: ActiveTransport): Boolean =
-        synchronized(connectLock) {
-            tcpActive &&
-                socket === transport.socket &&
-                output === transport.output &&
-                connectionGeneration == transport.generation
-        }
+        tcpActive && connectionGeneration == transport.generation
 
     private fun isTransportCurrent(
         expectedSocket: Socket,
         expectedGeneration: Long,
     ): Boolean =
-        synchronized(connectLock) {
-            tcpActive && socket === expectedSocket && connectionGeneration == expectedGeneration
-        }
+        tcpActive &&
+            connectionGeneration == expectedGeneration &&
+            socket === expectedSocket
 
     private fun declareBrightnessSupport() {
         val transport = activeTransport() ?: return
@@ -724,7 +739,11 @@ class ControlChannel(
     /** Suspend background probes without closing a healthy control socket. */
     fun setPingsPaused(paused: Boolean) {
         pingsPaused = paused
-        if (paused) outstandingPing.set(null)
+        if (paused) {
+            outstandingPing.set(null)
+        } else {
+            wakeConnectionLoop()
+        }
     }
 
     fun requestKeyframe(
@@ -911,6 +930,8 @@ class ControlChannel(
         const val INITIAL_RETRY_MS = 250L
         const val MAX_RETRY_MS = 5_000L
         const val HEALTH_POLL_MS = 1_000L
+        /** Backstop poll while backgrounded: probes are paused, so no timeout can fire. */
+        const val PAUSED_HEALTH_POLL_MS = 5_000L
         const val MIN_STABLE_CONNECTION_NS = 2_000_000_000L
         /**
          * Budget for a control-channel pong.
@@ -940,8 +961,12 @@ class ControlChannel(
          */
         const val CONTROL_WRITE_BLOCK_BUDGET_NS = 10_000_000_000L
 
-        /** How often an armed deadline is checked. Bounds detection overshoot. */
-        const val CONTROL_WRITE_POLL_INTERVAL_MS = 500L
+        /**
+         * How often an armed deadline is checked. Bounds detection overshoot;
+         * 1 s is well inside the 10 s budget and halves the idle ticker wakeups
+         * while the 1 Hz ping keeps the watchdog armed.
+         */
+        const val CONTROL_WRITE_POLL_INTERVAL_MS = 1_000L
     }
 }
 

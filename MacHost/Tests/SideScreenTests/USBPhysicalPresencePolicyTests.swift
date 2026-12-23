@@ -23,6 +23,21 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
         XCTAssertEqual(policy.boundSerial, "original")
     }
 
+    /// Once two consecutive inventories confirm absence, every later absence
+    /// must keep reporting removal. Returning true only on the exact second
+    /// sample let a missed disconnect permanently disable the fallback until
+    /// the tablet returned.
+    func testAbsenceKeepsReportingRemovalAfterTheSecondInventory() {
+        var policy = USBPhysicalPresencePolicy()
+        policy.bind(serial: "original", attachments: nil)
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertTrue(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertTrue(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["original"]))
+        XCTAssertFalse(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+        XCTAssertTrue(policy.adbAttachmentWasRemoved(physicalSerials: ["other"]))
+    }
+
     func testOnlyTheUniqueVideoMappingOwnerCanBindAsPhysicalUSB() {
         let output = """
             List of devices attached

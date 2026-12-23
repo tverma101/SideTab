@@ -66,6 +66,39 @@ internal object DecoderRecoveryPolicy {
     ): InputFrameAction =
         if (frameSize < 0 || frameSize > capacity) InputFrameAction.REJECT else InputFrameAction.QUEUE
 
+    enum class PolledInputAction {
+        /** The frame can be queued to the codec. */
+        QUEUE,
+
+        /** The decode thread was interrupted; hand the input index back first. */
+        RETURN_SLOT,
+
+        /** The codec generation was retired; the index belongs to a dead codec. */
+        DROP,
+    }
+
+    /**
+     * Decide what to do with an input index already polled from the codec.
+     *
+     * A polled index is client-owned until `queueInputBuffer()` returns it, so
+     * abandoning it on an interrupted decode thread leaks one of the codec's
+     * few input slots per frame until the decoder can never be fed again.
+     * [returnSlot] performs that hand-back and is invoked defensively: a slot
+     * return that itself throws must not turn into a decode-loop crash.
+     */
+    fun polledInputAction(
+        stillCurrent: Boolean,
+        interrupted: Boolean,
+        returnSlot: () -> Unit,
+    ): PolledInputAction {
+        if (!stillCurrent) return PolledInputAction.DROP
+        if (interrupted) {
+            runCatching(returnSlot)
+            return PolledInputAction.RETURN_SLOT
+        }
+        return PolledInputAction.QUEUE
+    }
+
     /**
      * What the decoder does with a frame the codec cannot accept, in the exact
      * order it must happen: hand the client-owned input index back to the codec

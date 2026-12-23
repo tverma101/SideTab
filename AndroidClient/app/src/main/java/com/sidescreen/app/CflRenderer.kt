@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES31
+import android.os.Process
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -82,7 +83,7 @@ class CflRenderer {
     @Volatile private var strength = 0.15f
 
     fun setStrength(s: Float) {
-        val v = s.coerceIn(0f, 1f)
+        val v = sanitizeCflStrength(s)
         DiagLog.log(TAG, "strength=$v")
         strength = v
     }
@@ -247,6 +248,7 @@ class CflRenderer {
     // ===================== render loop =====================
 
     private fun renderLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         try {
             if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                 val reason = "render thread eglMakeCurrent failed: ${EGL14.eglGetError()}"
@@ -266,7 +268,13 @@ class CflRenderer {
                 }
                 val t0 = System.nanoTime()
                 try {
-                    if (uploadPlanes(frame.image)) drawFrame()
+                    if (uploadPlanes(frame.image)) {
+                        drawFrame()
+                    } else {
+                        // The stream is not plane-uploadable; stop consuming
+                        // frames instead of spinning until the owner restarts.
+                        running = false
+                    }
                 } catch (e: Exception) {
                     val reason = "render error: ${e.message}"
                     DiagLog.log(TAG, reason)
@@ -344,6 +352,10 @@ class CflRenderer {
             GLES31.glTexSubImage2D(GLES31.GL_TEXTURE_2D, 0, 0, 0, cw, ch, GLES31.GL_RG, GLES31.GL_UNSIGNED_BYTE, uP.buffer)
         } else {
             val vP = planes[2]
+            if (vP.pixelStride != 1) {
+                signalUnavailable("v pixelStride=${vP.pixelStride}")
+                return false
+            }
             GLES31.glActiveTexture(GLES31.GL_TEXTURE1)
             GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, uTex)
             GLES31.glPixelStorei(GLES31.GL_UNPACK_ROW_LENGTH, uP.rowStride)
@@ -722,3 +734,6 @@ class CflRenderer {
         val TEARDOWN_JOIN_BUDGETS_MS = longArrayOf(150, 350)
     }
 }
+
+/** Clamp a user-supplied CfL strength; non-finite values fall back to the default. */
+internal fun sanitizeCflStrength(s: Float): Float = if (s.isFinite()) s.coerceIn(0f, 1f) else 0.15f

@@ -14,4 +14,13 @@ final class NativeBrightnessControllerTests: XCTestCase {
         XCTAssertEqual(level, 128)
         XCTAssertEqual(NativeBrightnessController.normalizedValue(for: level), 128.0 / 255.0, accuracy: 0.0001)
     }
+
+    func testNonFiniteAndOutOfRangeNormalizedValuesClampWithoutTrapping() {
+        let minimum = UInt8(NativeBrightnessController.minimumLevel)
+        XCTAssertEqual(NativeBrightnessController.level(forNormalizedValue: .nan), minimum)
+        XCTAssertEqual(NativeBrightnessController.level(forNormalizedValue: .infinity), minimum)
+        XCTAssertEqual(NativeBrightnessController.level(forNormalizedValue: -.infinity), minimum)
+        XCTAssertEqual(NativeBrightnessController.level(forNormalizedValue: 1e300), 255)
+        XCTAssertEqual(NativeBrightnessController.level(forNormalizedValue: -1e300), minimum)
+    }
 }

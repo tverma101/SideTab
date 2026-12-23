@@ -33,6 +33,9 @@ class QRScannerActivity : AppCompatActivity() {
             )
         }
     private val scanner by scannerDelegate
+    private val uiExecutor by lazy { ContextCompat.getMainExecutor(this) }
+    private val scannerLock = Any()
+    @Volatile private var destroyed = false
     private val analyzerExecutor =
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "SideScreenQrAnalyzer").apply { isDaemon = true }
@@ -82,17 +85,24 @@ class QRScannerActivity : AppCompatActivity() {
                 Toast.makeText(this, "QR scanning unavailable on this device — use USB mode", Toast.LENGTH_LONG).show()
                 finishCanceled()
             }
-        }, ContextCompat.getMainExecutor(this))
+        }, uiExecutor)
     }
 
     private fun analyze(proxy: ImageProxy) {
         val mediaImage = proxy.image
-        if (mediaImage == null || alreadyDelivered.get()) {
+        if (mediaImage == null || destroyed || alreadyDelivered.get()) {
             proxy.close()
             return
         }
 
-        val mainExecutor = ContextCompat.getMainExecutor(this)
+        val scanner =
+            synchronized(scannerLock) {
+                if (destroyed) {
+                    proxy.close()
+                    return
+                }
+                scannerDelegate.value
+            }
         val scanTask =
             try {
                 scanner.process(InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees))
@@ -102,7 +112,7 @@ class QRScannerActivity : AppCompatActivity() {
                 return
             }
         scanTask
-            .addOnSuccessListener(mainExecutor) { barcodes ->
+            .addOnSuccessListener(uiExecutor) { barcodes ->
                 if (isFinishing || isDestroyed) return@addOnSuccessListener
                 val raw = barcodes.firstOrNull { it.rawValue?.startsWith("sidescreen://") == true }?.rawValue
                 if (raw != null && alreadyDelivered.compareAndSet(false, true)) {
@@ -119,7 +129,7 @@ class QRScannerActivity : AppCompatActivity() {
                     }
                 }
             }
-            .addOnFailureListener(mainExecutor) { e ->
+            .addOnFailureListener(uiExecutor) { e ->
                 if (!isDestroyed) {
                     Log.e(TAG, "ML Kit scan error", e)
                 }
@@ -131,9 +141,12 @@ class QRScannerActivity : AppCompatActivity() {
         runCatching { cameraProvider?.unbindAll() }
         cameraProvider = null
         analyzerExecutor.shutdownNow()
-        if (scannerDelegate.isInitialized()) {
-            runCatching { scanner.close() }
-                .onFailure { Log.w(TAG, "ML Kit scanner close failed", it) }
+        synchronized(scannerLock) {
+            destroyed = true
+            if (scannerDelegate.isInitialized()) {
+                runCatching { scanner.close() }
+                    .onFailure { Log.w(TAG, "ML Kit scanner close failed", it) }
+            }
         }
         super.onDestroy()
     }

@@ -127,6 +127,30 @@ final class DisplaySettingsValidationTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.string(forKey: "SideScreen_connectionMode"), "usb")
     }
 
+    func testMalformedQualityFallsBackAndInvalidWritesAreSanitized() {
+        defer { UserDefaults.standard.removeObject(forKey: "SideScreen_quality") }
+        UserDefaults.standard.set("bogus", forKey: "SideScreen_quality")
+        let settings = DisplaySettings()
+        XCTAssertEqual(settings.quality, DisplaySettings.defaultQuality)
+        settings.quality = "not-a-preset"
+        XCTAssertEqual(settings.quality, DisplaySettings.defaultQuality)
+        XCTAssertEqual(
+            UserDefaults.standard.string(forKey: "SideScreen_quality"),
+            DisplaySettings.defaultQuality
+        )
+    }
+
+    func testMalformedResolutionDoesNotTrap() {
+        let settings = DisplaySettings()
+        defer { settings.resolution = DisplaySettings.fixedResolution }
+        settings.resolution = "garbage"
+        XCTAssertEqual(settings.resolutionSize.width, 1920)
+        XCTAssertEqual(settings.resolutionSize.height, 1200)
+        settings.resolution = "1400x"
+        XCTAssertEqual(settings.resolutionSize.width, 1400)
+        XCTAssertEqual(settings.resolutionSize.height, 1200)
+    }
+
     /// The rotation sink publishes an atomic triple, so an off-main reader
     /// cannot pair a new rotation with a stale flip.
     func testTransformSnapshotTracksTheTransform() {

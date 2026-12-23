@@ -19,26 +19,13 @@ echo "🚀 Installing SideTab..."
 echo ""
 
 # Prefer an explicitly configured JDK, then Android Studio or the macOS Java locator.
-if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
-    if [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
-        export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-    elif [ -x "/usr/libexec/java_home" ]; then
-        detected_java_home=$(/usr/libexec/java_home 2>/dev/null || true)
-        if [ -x "$detected_java_home/bin/java" ]; then
-            export JAVA_HOME="$detected_java_home"
-        fi
-    fi
-fi
-
-if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ] && [ -d "$HOME/Library/Android/sdk" ]; then
-    export ANDROID_SDK_ROOT="$HOME/Library/Android/sdk"
-fi
-
-# Check Java
-if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
-    echo "❌ Java 11+ not found. Set JAVA_HOME or install Android Studio."
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/android_env.sh"
+if ! sidescreen_configure_java; then
+    echo "❌ Compatible JDK 17–21 not found. Set JAVA_HOME or install Android Studio." >&2
     exit 1
 fi
+sidescreen_configure_android_sdk
 
 # Check ADB connection first
 echo "📱 Checking ADB connection..."
@@ -61,7 +48,7 @@ echo ""
 # Build Android app
 echo "📦 Building Android app..."
 cd AndroidClient
-./gradlew assembleDebug
+./gradlew --no-daemon assembleDebug
 cd "$ROOT_DIR"
 echo "  ✓ Android app built"
 echo ""
@@ -97,7 +84,7 @@ echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "To start streaming:"
 echo "  1. Start Mac app: open SideScreen.app"
-echo "     (or run: MacHost/.build/release/SideScreen)"
+echo "     (or run: ./scripts/run.sh)"
 echo "  2. Open 'SideTab' app on Android"
 echo "  3. Tap Connect"
 echo ""

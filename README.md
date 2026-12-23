@@ -228,10 +228,10 @@ without creating `SideScreen.app.previous.*` copies. Set
 `SIDESCREEN_INSTALL_ROOT` only for an intentional nonstandard install; on
 macOS 27, copies outside `/Applications` (including `~/Applications`) can
 remain hidden whenever Hidden Bar or another native menu-bar hider collapses
-icons. Successful macOS builds, runs, and installs also move any verified
-stale snapshots left by older installers to the macOS Trash. The Trash is
-not emptied automatically, and unrelated applications are never searched
-or changed.
+icons. Successful macOS runs and installs also move any verified stale snapshots
+left by older installers to the macOS Trash when the system trash tool is
+available. The Trash is not emptied automatically, and unrelated applications
+are never searched or changed.
 </details>
 
 ---

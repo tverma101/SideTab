@@ -176,6 +176,7 @@ final class BrightnessMonitor {
     }
 
     private func send(_ v: Double, display: String) {
+        guard v.isFinite else { return }
         let clamped = max(0.0, min(1.0, v))
         let level = NativeBrightnessController.level(forNormalizedValue: clamped)
         debugLog(String(format: "BrightnessMonitor: Display:%@ v=%.3f -> BRIGHT %d", display, clamped, level))

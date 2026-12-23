@@ -15,6 +15,10 @@ import CoreGraphics
 /// covers that by requesting a keyframe from the freshly built encoder before
 /// restarting the stream, which forces at least one real encode per restart.
 enum CaptureDirtyRectGate {
+    /// Cached CFString key: `object(forKey:)` bridges a Swift String to
+    /// NSString on every frame, and this lookup runs on every complete frame
+    /// (and on every callback for the status key).
+    private static let dirtyRectsKey = SCStreamFrameInfo.dirtyRects.rawValue as CFString
     private static let telemetryLock = NSLock()
     /// Frames whose dirty-rect attachment could not be decoded into rects at
     /// all. Without this, a silently dead optimization is indistinguishable
@@ -39,7 +43,11 @@ enum CaptureDirtyRectGate {
     }
 
     static func frameHasChanges(_ attachments: NSDictionary?) -> Bool? {
-        guard let raw = attachments?.object(forKey: SCStreamFrameInfo.dirtyRects.rawValue) else { return nil }
+        guard let attachments else { return nil }
+        let dictionary = attachments as CFDictionary
+        let key = Unmanaged.passUnretained(dirtyRectsKey).toOpaque()
+        guard let rawPointer = CFDictionaryGetValue(dictionary, key) else { return nil }
+        let raw = Unmanaged<AnyObject>.fromOpaque(rawPointer).takeUnretainedValue()
         // The real attachment is a CFArray of CFDictionary rects — this is how
         // Chromium's production screen_capturer_sck.mm reads it, with
         // CGRectMakeWithDictionaryRepresentation. Apple's published header text

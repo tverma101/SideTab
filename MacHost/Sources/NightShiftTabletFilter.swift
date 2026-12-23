@@ -413,6 +413,7 @@ final class NightShiftTabletFilter {
     private var lastSkipReason: String?
     private var clientScope: ClientScope?
     private var boundClientHardwareSerial: String?
+    private var scopeGeneration: UInt64 = 0
     private var reconciliationNeeded = false
 
     /// Poll Samsung's own execution log briefly after queueing type 25. This
@@ -446,6 +447,7 @@ final class NightShiftTabletFilter {
         // binding so the first command can identify this client; until then a
         // hotplugged lookalike cannot inherit the previous client's ownership.
         boundClientHardwareSerial = nil
+        scopeGeneration &+= 1
         lock.unlock()
     }
 
@@ -533,6 +535,18 @@ final class NightShiftTabletFilter {
         return clientScope
     }
 
+    private func currentClientScopeState() -> (scope: ClientScope?, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (clientScope, scopeGeneration)
+    }
+
+    private func currentScopeGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return scopeGeneration
+    }
+
     private func setReconciliationNeeded(_ value: Bool) {
         lock.lock()
         reconciliationNeeded = value
@@ -545,14 +559,20 @@ final class NightShiftTabletFilter {
         if case .releaseDisconnectedClient = command, snapshots.isEmpty { return }
         switch command {
         case .show, .off:
-            guard let scope = currentClientScope() else {
+            let scopeState = currentClientScopeState()
+            guard let scope = scopeState.scope else {
                 noteSkip("no connected client transport identity")
                 return
             }
+            let scopeGeneration = scopeState.generation
             guard let identity = resolveClientIdentity(scope) else {
                 setReconciliationNeeded(true)
                 return
             }
+            // A replacement client can connect while this command is resolving
+            // adb; setClientScope() clears the binding for the new scope. Never
+            // publish a binding (or apply a write) earned under the old scope.
+            guard currentScopeGeneration() == scopeGeneration else { return }
             if let bound = boundHardwareSerial(), bound != identity.hardwareSerial {
                 // Within one connection the physical answer is not allowed to
                 // change. This is the temporal hotplug substitution guard.
@@ -565,8 +585,11 @@ final class NightShiftTabletFilter {
                 // prior tablet is still under SideTab control. Attempt its
                 // hand-back first; unreachable snapshots remain for the retry.
                 restoreSnapshots(except: identity.hardwareSerial)
-                setBoundHardwareSerial(identity.hardwareSerial)
+                guard setBoundHardwareSerial(identity.hardwareSerial, ifScopeGeneration: scopeGeneration) else {
+                    return
+                }
             }
+            guard currentScopeGeneration() == scopeGeneration else { return }
             guard identity.probe.hasSideTab, identity.probe.settings != nil else {
                 noteSkip("connected client is not a Samsung tablet with SideTab and Eye comfort shield")
                 setReconciliationNeeded(true)
@@ -608,10 +631,13 @@ final class NightShiftTabletFilter {
         return boundClientHardwareSerial
     }
 
-    private func setBoundHardwareSerial(_ value: String?) {
+    @discardableResult
+    private func setBoundHardwareSerial(_ value: String?, ifScopeGeneration expected: UInt64) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        guard scopeGeneration == expected else { return false }
         boundClientHardwareSerial = value
-        lock.unlock()
+        return true
     }
 
     /// Restore every visible snapshot except the active physical client. This

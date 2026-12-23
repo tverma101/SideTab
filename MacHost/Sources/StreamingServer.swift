@@ -349,6 +349,10 @@ class StreamingServer {
         /// teardown queued by a dying video session cannot kill a newer
         /// control connection installed before that block runs.
         var controlEpoch: UInt64 = 0
+        /// Mirrors `controlConnection != nil && controlAuthenticated` under
+        /// the leaf lock so the main-actor status tick can read it without a
+        /// synchronous hop onto controlQueue.
+        var controlConnected = false
         var displaySuspendsInput = false
         var inputGeneration: UInt64 = 0
         var displayWidth = 1920
@@ -452,7 +456,7 @@ class StreamingServer {
     var controlPortNumber: UInt16 { controlPort }
 
     var boundVideoPort: NWEndpoint.Port? { networkQueue.sync { listener?.port } }
-    var hasControlConnection: Bool { controlQueue.sync { controlConnection != nil && controlAuthenticated } }
+    var hasControlConnection: Bool { sessionState.withLock { $0.controlConnected } }
 
     /// Bonjour registration for a pairing token. `noAutoRename` keeps the
     /// instance name equal to the token hash; a renamed advertisement would
@@ -809,12 +813,13 @@ class StreamingServer {
         lastControlTouchNs = 0
         maxControlTouchGapMs = 0
         clientSupportsBrightness = false
+        controlConnection = newConnection
         let installedControlEpoch = sessionState.withLock { state -> UInt64 in
             state.controlEpoch &+= 1
+            state.controlConnected = authenticated
             return state.controlEpoch
         }
         activeControlEpoch = installedControlEpoch
-        controlConnection = newConnection
         oldConnection?.cancel()
 
         let wasAlreadyReady = newConnection.state == .ready
@@ -920,6 +925,7 @@ class StreamingServer {
     private func processControlBuffer(connection: NWConnection) {
         guard controlAuthenticated else {
             controlConnection = nil
+            sessionState.withLock { $0.controlConnected = false }
             connection.cancel()
             return
         }
@@ -1519,6 +1525,7 @@ class StreamingServer {
         guard controlConnection === c else { return }
         controlConnection = nil
         controlAuthenticated = false
+        sessionState.withLock { $0.controlConnected = false }
         c.cancel()
         // connectionReady is cleared for the whole of installConnection, while
         // `connection` already points at the replacement. Treating that window
@@ -2201,8 +2208,8 @@ class StreamingServer {
             return
         }
 
-        DispatchQueue.main.async {
-            guard self.activeInputGeneration == inputGeneration else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeInputGeneration == inputGeneration else { return }
             self.onTouchEvent?(x1, y1, Int(action), pointerCount, x2, y2)
         }
     }
@@ -2213,8 +2220,8 @@ class StreamingServer {
             debugLog("Invalid stylus event payload")
             return
         }
-        DispatchQueue.main.async {
-            guard self.activeInputGeneration == inputGeneration else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeInputGeneration == inputGeneration else { return }
             self.onStylusEvent?(event)
         }
     }
@@ -2594,6 +2601,18 @@ class StreamingServer {
         lastStatsTime = now
     }
 
+    deinit {
+        // Fallback for a server dropped without stop(): cancel the watchdog and
+        // every socket/listener directly (all cancellation is thread-safe and
+        // callbacks hold self weakly, so no queue hop is needed here).
+        sessionWatchdog?.cancel()
+        listener?.cancel()
+        controlListener?.cancel()
+        connection?.cancel()
+        controlConnection?.cancel()
+        contender?.cancel()
+    }
+
     /// Main-thread only (AppDelegate.stopServer is @MainActor). MUST NOT be
     /// called from networkQueue, controlQueue or frameQueue: the blocks below
     /// `sync` onto each of them, so a call from inside one would self-deadlock.
@@ -2607,6 +2626,7 @@ class StreamingServer {
             state.connectionReady = false
             state.startupPublished = false
             state.stylusAckSentOnVideo = false
+            state.controlConnected = false
             state.inputGeneration &+= 1
             state.clientSupportsStylus = false
             // stop() ENDS the live session, so it advances the generation like
@@ -2640,6 +2660,7 @@ class StreamingServer {
             controlInputBuffer.removeAll(keepingCapacity: true)
             controlInputOffset = 0
             controlAuthenticated = false
+            sessionState.withLock { $0.controlConnected = false }
             controlTouchCount = 0
             lastControlTouchNs = 0
             maxControlTouchGapMs = 0

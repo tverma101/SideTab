@@ -289,6 +289,58 @@ class DecoderRecoveryPolicyTest {
         assertEquals(20, returned)
     }
 
+    // MARK: - Abandoned polled input slots
+
+    @Test
+    fun anInterruptedDecodeHandsThePolledInputSlotBack() {
+        var returned = 0
+        val action =
+            DecoderRecoveryPolicy.polledInputAction(
+                stillCurrent = true,
+                interrupted = true,
+                returnSlot = { returned++ },
+            )
+        assertEquals(DecoderRecoveryPolicy.PolledInputAction.RETURN_SLOT, action)
+        assertEquals(1, returned)
+    }
+
+    @Test
+    fun aRetiredCodecDoesNotNeedItsPolledSlotReturned() {
+        var returned = 0
+        val action =
+            DecoderRecoveryPolicy.polledInputAction(
+                stillCurrent = false,
+                interrupted = true,
+                returnSlot = { returned++ },
+            )
+        assertEquals(DecoderRecoveryPolicy.PolledInputAction.DROP, action)
+        assertEquals(0, returned)
+    }
+
+    @Test
+    fun aHealthyDecodeKeepsItsPolledSlotForQueueing() {
+        var returned = 0
+        val action =
+            DecoderRecoveryPolicy.polledInputAction(
+                stillCurrent = true,
+                interrupted = false,
+                returnSlot = { returned++ },
+            )
+        assertEquals(DecoderRecoveryPolicy.PolledInputAction.QUEUE, action)
+        assertEquals(0, returned)
+    }
+
+    @Test
+    fun aFailingSlotHandBackStillAbandonsTheInterruptedFrame() {
+        val action =
+            DecoderRecoveryPolicy.polledInputAction(
+                stillCurrent = true,
+                interrupted = true,
+                returnSlot = { throw IllegalStateException("codec already gone") },
+            )
+        assertEquals(DecoderRecoveryPolicy.PolledInputAction.RETURN_SLOT, action)
+    }
+
     // MARK: - One-shot, hold-until-bound failure delivery
 
     @Test

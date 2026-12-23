@@ -33,6 +33,10 @@ final class NativeBrightnessController {
         self.currentLevel = Self.level(from: defaults)
     }
 
+    deinit {
+        pendingPersist?.cancel()
+    }
+
     var level: UInt8 {
         lock.lock()
         defer { lock.unlock() }
@@ -60,7 +64,11 @@ final class NativeBrightnessController {
     }
 
     static func level(forNormalizedValue value: Double) -> UInt8 {
-        let raw = Int((value * Double(maximumLevel)).rounded())
+        // Int(_:) traps on NaN/infinity and on finite values outside Int's
+        // range; a corrupt or non-finite brightness sample must clamp instead.
+        guard value.isFinite else { return UInt8(minimumLevel) }
+        let clamped = max(0.0, min(1.0, value))
+        let raw = Int((clamped * Double(maximumLevel)).rounded())
         return UInt8(clampedLevel(raw))
     }
 

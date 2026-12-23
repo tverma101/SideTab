@@ -268,16 +268,20 @@ class VideoEncoder {
         // bounded-frame-size profile that keeps encode time flat under motion
         // (the old gamingBoost overrides were no-ops once Quality took over
         // rate control — audit Entry S).
+        let safeFrameRate = max(1, min(frameRate, 240))
         let initialConfig = SessionConfig(
             bitrateMbps: bitrateMbps,
             quality: gamingBoost ? "ultralow" : quality,
             gamingBoost: gamingBoost,
-            frameRate: frameRate
+            frameRate: safeFrameRate
         )
         stateLock.withLock { $0.config = initialConfig }
         self.maxBitrateMbps = maxBitrateMbps.map { max(Self.bitrateFloorMbps, $0) }
         self.wireless = wireless
-        self.hdrEnabled = HDRConverter.enabled
+        // Only HEVC sessions can carry the 10-bit PQ path; an AVC session
+        // never receives pooled 10-bit buffers, so skip the per-frame lease
+        // lookup there.
+        self.hdrEnabled = HDRConverter.isSessionEnabled && codec == .hevc
         let initialSession = makeConfiguredSession(for: initialConfig)
         sessionLock.withLock {
             $0 = initialSession
@@ -601,21 +605,26 @@ class VideoEncoder {
     func encode(
         pixelBuffer: CVPixelBuffer,
         presentationTimeStamp: CMTime,
-        transportGeneration: UInt64 = WirelessTransportPressure.currentGeneration
+        transportGeneration: UInt64 = WirelessTransportPressure.currentGeneration,
+        hdrLeaseID: UInt64? = nil
     ) {
         // A pooled HDR buffer must not go back into the pool until VideoToolbox
         // is done reading it. The lease rides along as sourceFrameRefcon and is
         // released by the output callback; a skipped or failed encode has no
-        // callback, so it releases here.
-        let leaseID = hdrEnabled ? HDRConverter.leaseID(for: pixelBuffer) : nil
+        // callback, so it releases here. Callers that already hold the lease
+        // from `HDRConverter.convertWithLease` pass it directly; the lookup is
+        // only a fallback for callers that only have the buffer.
+        let leaseID = hdrLeaseID ?? (hdrEnabled ? HDRConverter.leaseID(for: pixelBuffer) : nil)
 
         // One lock snapshot for the three facts every encode needs up front.
         // Order is load-bearing and preserved from the separate acquisitions:
         // the call counter increments first (wireless cadence logging), then
         // the force-keyframe request is consumed — recovery/startup keyframes
         // must cut through congestion, so consumption precedes the pressure
-        // gate below — then the config is read.
-        let snapshot = stateLock.withLock { state -> (callNumber: UInt64?, shouldForceKeyframe: Bool, config: SessionConfig) in
+        // gate below — then the frame rate is read. Returning the frame rate
+        // instead of the whole SessionConfig avoids copying its String on
+        // every frame.
+        let snapshot = stateLock.withLock { state -> (callNumber: UInt64?, shouldForceKeyframe: Bool, frameRate: Int) in
             var callNumber: UInt64? = nil
             if wireless {
                 state.encodeCalls &+= 1
@@ -625,7 +634,7 @@ class VideoEncoder {
             if shouldForceKeyframe {
                 state.pendingForceKeyframe = false
             }
-            return (callNumber, shouldForceKeyframe, state.config)
+            return (callNumber, shouldForceKeyframe, state.config.frameRate)
         }
         let callNumber = snapshot.callNumber
         let shouldForceKeyframe = snapshot.shouldForceKeyframe
@@ -639,8 +648,7 @@ class VideoEncoder {
             return
         }
 
-        let config = snapshot.config
-        let duration = CMTime(value: 1, timescale: CMTimeScale(config.frameRate))
+        let duration = CMTime(value: 1, timescale: CMTimeScale(clamping: max(1, snapshot.frameRate)))
         let frameProperties: CFDictionary? = shouldForceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil
@@ -1146,10 +1154,12 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // a buffer until it is reclaimed. The generation captured at submit time
     // is what the USB load controller must see — the generation that is
     // current when this callback runs may already belong to the next session.
-    let submitted: (transportGeneration: UInt64, hdrLeaseID: UInt64, sessionEpoch: UInt64)? = {
-        guard let sourceFrameRefcon else { return nil }
-        return encoder.takeSubmittedFrame(serial: submittedFrameSerial(from: sourceFrameRefcon))
-    }()
+    let submitted: (transportGeneration: UInt64, hdrLeaseID: UInt64, sessionEpoch: UInt64)?
+    if let sourceFrameRefcon {
+        submitted = encoder.takeSubmittedFrame(serial: submittedFrameSerial(from: sourceFrameRefcon))
+    } else {
+        submitted = nil
+    }
     if let leaseID = submitted?.hdrLeaseID, leaseID != 0 {
         HDRConverter.release(leaseID: leaseID)
     }
@@ -1174,7 +1184,10 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // wire. Everything else on the host either hands off to a platform API or
     // is already SIMD, so this is where any Swift-vs-C/Rust difference would
     // actually show up if it exists at all.
-    let annexSignpost = FramePipelineSignpost.vtOutputCallback.beginInterval("annexb")
+    // VideoToolbox may deliver output callbacks concurrently, so this
+    // interval needs a unique ID rather than the exclusive default.
+    let annexID = FramePipelineSignpost.vtOutputCallback.makeSignpostID()
+    let annexSignpost = FramePipelineSignpost.vtOutputCallback.beginInterval("annexb", id: annexID)
     defer { FramePipelineSignpost.vtOutputCallback.endInterval("annexb", annexSignpost) }
 
     let timestamp = frameTimestampNanoseconds(sampleBuffer)

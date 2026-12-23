@@ -46,6 +46,10 @@ final class IdleSleepMonitor {
         self.graceSecs = graceSecs
     }
 
+    deinit {
+        graceTimer?.invalidate()
+    }
+
     /// Arm the grace window if no client is connected yet. The timer is added
     /// to the main run loop (in `.common` so it fires while a menu is open),
     /// and RunLoop is documented as not thread-safe — adding a timer to

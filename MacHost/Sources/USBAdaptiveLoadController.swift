@@ -401,6 +401,17 @@ final class USBAdaptiveLoadController {
             return
         }
 
+        // At the lowest tier a downshift is impossible. Letting pressure
+        // samples reset the healthy-completion/ramp clock here pinned the
+        // controller at 60 FPS forever: every sample wiped the evidence the
+        // upward probe needs, and no step-down was ever logged. The
+        // adjustment cooldown and healthy-completion requirement still gate
+        // the upward probe, and a failed probe at the next tier re-applies
+        // pressure with a ramp penalty.
+        guard let tier = state.levels.firstIndex(of: state.targetFPS), tier > 0 else {
+            return
+        }
+
         state.lastPressureNs = nowNs
         state.healthyCompletions = 0
 

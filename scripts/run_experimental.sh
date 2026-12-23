@@ -90,21 +90,36 @@ ditto --rsrc --extattr --qtn "$SOURCE_APP" "$STAGED_APP"
 # Re-sign with a requirement scoped to the experimental identity, mirroring what
 # sign_mac_app.sh does for the live app. Without this the ad-hoc signature's
 # CDHash changes on every rebuild and macOS forgets the Screen Recording grant.
-IDENTITY="${SIDESCREEN_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*Apple Development.*\)"/\1/p' | head -1)}"
+IDENTITY="${SIDESCREEN_CODESIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
-    echo "No codesigning identity found; falling back to ad-hoc." >&2
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Apple Development:.*\)"/\1/p' | head -1 || true)
+fi
+if [ -z "$IDENTITY" ]; then
+    echo "No Apple Development identity found; falling back to ad-hoc." >&2
     IDENTITY="-"
+elif [ "$IDENTITY" != "-" ]; then
+    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' /usr/bin/security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+        echo "Login keychain is locked or unavailable; unlock it first:" >&2
+        echo "  security unlock-keychain ~/Library/Keychains/login.keychain-db" >&2
+        echo "Or set SIDESCREEN_CODESIGN_IDENTITY=- for an ad-hoc build." >&2
+        exit 1
+    fi
 fi
 ENTITLEMENTS="$ROOT_DIR/MacHost/SideScreen.entitlements"
 REQ="=designated => identifier \"$EXP_BUNDLE_ID\" and info[CFBundleName] = \"$EXP_NAME\""
-if [ "$IDENTITY" = "-" ]; then
-    codesign --force --sign - --timestamp=none -r "$REQ" "$STAGED_APP"
+if [ -f "$ENTITLEMENTS" ]; then
+    if ! codesign --force --sign "$IDENTITY" --timestamp=none -r "$REQ" \
+        --entitlements "$ENTITLEMENTS" "$STAGED_APP"; then
+        if [ "$IDENTITY" = "-" ]; then
+            exit 1
+        fi
+        echo "Signing with $IDENTITY failed; falling back to ad-hoc." >&2
+        codesign --force --sign - --timestamp=none -r "$REQ" \
+            --entitlements "$ENTITLEMENTS" "$STAGED_APP"
+    fi
 else
     codesign --force --sign "$IDENTITY" --timestamp=none -r "$REQ" "$STAGED_APP"
-fi
-if [ -f "$ENTITLEMENTS" ]; then
-    codesign --force --sign "$IDENTITY" --timestamp=none --entitlements "$ENTITLEMENTS" "$STAGED_APP" 2>/dev/null \
-        || codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$STAGED_APP"
 fi
 codesign --verify --deep --strict "$STAGED_APP" && echo "    signature valid"
 

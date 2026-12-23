@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -54,6 +55,31 @@ import kotlinx.coroutines.withContext
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
+private inline fun mainDiag(msg: () -> String) {
+    if (BuildConfig.DEBUG) DiagLog.log("MA", msg())
+}
+
+internal fun checklistUiSignature(
+    developerModeEnabled: Boolean,
+    adbEnabled: Boolean,
+    usbConnected: Boolean,
+    macServerAvailable: Boolean?,
+    readiness: ConnectionReadinessState,
+): Int {
+    var signature = 0
+    if (developerModeEnabled) signature = signature or 1
+    if (adbEnabled) signature = signature or 2
+    if (usbConnected) signature = signature or 4
+    signature =
+        signature or
+            when (macServerAvailable) {
+                true -> 8
+                false -> 16
+                null -> 0
+            }
+    return signature or (readiness.ordinal shl 5)
+}
+
 // Debug A/B hook action: adb shell am broadcast -a com.sidescreen.app.VSR_CMD
 //   --ez enabled true --es mode sgsr [--ef sharpness 0.8] [--ef edge_threshold 0.03]
 //   --ez enabled true --es mode cfl [--ef cfl_strength 0.15]
@@ -96,14 +122,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
     @Volatile private var videoDecoder: VideoDecoder? = null
-    private var sgsrRenderer: SgsrRenderer? = null
-    private var cflRenderer: CflRenderer? = null
+    @Volatile private var sgsrRenderer: SgsrRenderer? = null
+    @Volatile private var cflRenderer: CflRenderer? = null
     @Volatile private var streamClient: StreamClient? = null
     private var currentSurfaceHolder: SurfaceHolder? = null
     private var currentTextureSurface: Surface? = null
     private var decoderUsingTextureView = false
-    private var displayWidth = 0 // 0 = no config received yet
-    private var displayHeight = 0 // 0 = no config received yet
+    @Volatile private var displayWidth = 0 // 0 = no config received yet
+    @Volatile private var displayHeight = 0 // 0 = no config received yet
     private var displayRotation = 0 // 0, 90, 180, 270 degrees
     private var displayFlipHorizontal = false
     private var displayFlipVertical = false
@@ -215,10 +241,21 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var lastSentStylusY = 0f
 
-    // Checklist status handler
-    private val checklistHandler = Handler(Looper.getMainLooper())
-    private var checklistRunnable: Runnable? = null
-    private var isConnected = false // Track connection state to prevent checklist conflicts
+    // Checklist updates are event-driven: sticky USB/battery broadcasts and a
+    // Settings.Global ContentObserver replace the old 2-second polling loop.
+    private var checklistObserver: ContentObserver? = null
+    private var lastChecklistSignature: Int? = null
+    private var usbStateConnected: Boolean? = null
+    private var usbStateConfigured: Boolean? = null
+    private var usbDevicePresent: Boolean? = null
+    private var batteryCharging: Boolean? = null
+    private val powerManager by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
+    private val usbManager by lazy { getSystemService(Context.USB_SERVICE) as UsbManager }
+    private val gles31Supported by lazy {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        am.deviceConfigurationInfo.reqGlEsVersion >= 0x30001
+    }
+    @Volatile private var isConnected = false // Track connection state to prevent checklist conflicts
 
     @Volatile
     private var hostVideoIdle = false
@@ -243,11 +280,49 @@ class MainActivity : AppCompatActivity() {
     // Foreground is tracked explicitly because the Lifecycle state is not yet
     // STARTED while onStart() itself runs.
     private var powerStateReceiver: BroadcastReceiver? = null
-    private var activityInForeground = false
+    @Volatile private var activityInForeground = false
     @Volatile private var videoPlaybackAllowed = false
     private var externallyPowered = false
     private var powerSaveMode = false
+    private var screenInteractive = true
     private var lastPowerPolicySignature: String? = null
+    private var keepScreenOnApplied = false
+    private val holderFrameRateCache = FrameRateRequestCache()
+    private val textureFrameRateCache = FrameRateRequestCache()
+    private val predictionScratch = FloatArray(2)
+
+    private class FrameRateRequestCache {
+        private var surface: Surface? = null
+        private var rateHz: Float = Float.NaN
+        private var seamlessOnly: Boolean = false
+        private var applied: Boolean = false
+
+        fun matches(
+            surface: Surface,
+            rateHz: Float,
+            seamlessOnly: Boolean,
+        ): Boolean =
+            applied &&
+                this.surface === surface &&
+                this.rateHz == rateHz &&
+                this.seamlessOnly == seamlessOnly
+
+        fun record(
+            surface: Surface,
+            rateHz: Float,
+            seamlessOnly: Boolean,
+        ) {
+            this.surface = surface
+            this.rateHz = rateHz
+            this.seamlessOnly = seamlessOnly
+            applied = true
+        }
+
+        fun reset() {
+            surface = null
+            applied = false
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -404,6 +479,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun registerPowerStateReceiver() {
         if (powerStateReceiver != null) return
+        screenInteractive = powerManager.isInteractive
+        powerSaveMode = powerManager.isPowerSaveMode
         val filter =
             IntentFilter().apply {
                 addAction(Intent.ACTION_BATTERY_CHANGED)
@@ -425,30 +502,67 @@ class MainActivity : AppCompatActivity() {
             }
         // BATTERY_CHANGED is sticky, so registration also delivers the
         // current plug state.
-        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val sticky = ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        sticky?.let { intent ->
+            when (intent.action) {
+                Intent.ACTION_BATTERY_CHANGED -> updateBatteryCharging(intent)
+                USB_STATE_ACTION -> updateUsbSticky(intent)
+            }
+        }
         powerStateReceiver = receiver
     }
 
+    private fun updateBatteryCharging(intent: Intent) {
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        batteryCharging =
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    private fun updateUsbSticky(intent: Intent) {
+        usbStateConnected = intent.getBooleanExtra("connected", false)
+        usbStateConfigured = intent.getBooleanExtra("configured", false)
+        // The USB device list can change with the same broadcast; refresh it
+        // lazily on the next checklist evaluation instead of every poll.
+        usbDevicePresent = null
+    }
+
     private fun updatePowerState(intent: Intent?) {
-        if (intent?.action == USB_STATE_ACTION) {
+        val action = intent?.action
+        if (intent != null && action == USB_STATE_ACTION) {
+            updateUsbSticky(intent)
             updateUsbCableState(intent)
+            if (!isConnected && videoPlaybackAllowed && prefs.connectionMode == ConnectionMode.USB) {
+                startChecklistUpdates()
+            }
             return
         }
         val wasPowered = externallyPowered
-        when (intent?.action) {
+        val wasCharging = batteryCharging
+        when (action) {
             Intent.ACTION_POWER_CONNECTED -> externallyPowered = true
             Intent.ACTION_POWER_DISCONNECTED -> externallyPowered = false
-            Intent.ACTION_BATTERY_CHANGED ->
+            Intent.ACTION_BATTERY_CHANGED -> {
                 if (intent.hasExtra(BatteryManager.EXTRA_PLUGGED)) {
                     externallyPowered = isExternalPower(intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0))
                 }
+                updateBatteryCharging(intent)
+            }
+            Intent.ACTION_SCREEN_ON -> screenInteractive = true
+            Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+            PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> powerSaveMode = powerManager.isPowerSaveMode
         }
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val interactive = powerManager.isInteractive
+        val interactive = screenInteractive
         val wasVideoPlaybackAllowed = videoPlaybackAllowed
         videoPlaybackAllowed = activityInForeground && interactive
-        powerSaveMode = powerManager.isPowerSaveMode
-        applyPowerPolicy()
+        // BATTERY_CHANGED can arrive frequently while charging; the power
+        // decision only changes when plug state or playback eligibility does.
+        if (action != Intent.ACTION_BATTERY_CHANGED ||
+            wasPowered != externallyPowered ||
+            wasVideoPlaybackAllowed != videoPlaybackAllowed
+        ) {
+            applyPowerPolicy()
+        }
 
         if (!interactive) {
             stopChecklistUpdates()
@@ -460,8 +574,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!isConnected) {
-            if (videoPlaybackAllowed && intent?.action == Intent.ACTION_SCREEN_ON && prefs.connectionMode == ConnectionMode.USB) {
-                startChecklistUpdates()
+            if (videoPlaybackAllowed && prefs.connectionMode == ConnectionMode.USB) {
+                when {
+                    // BATTERY_CHANGED can arrive frequently while charging; the
+                    // checklist only depends on whether charging actually changed.
+                    action == Intent.ACTION_BATTERY_CHANGED && batteryCharging == wasCharging -> Unit
+                    action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> Unit
+                    else -> startChecklistUpdates()
+                }
             }
             return
         }
@@ -475,7 +595,7 @@ class MainActivity : AppCompatActivity() {
                 pauseVideoPlayback()
             }
             if (autoDisconnectJob?.isActive != true) scheduleAutoDisconnect("screen-off")
-        } else if (videoPlaybackAllowed && intent?.action == Intent.ACTION_SCREEN_ON && resumeVideoPlayback()) {
+        } else if (videoPlaybackAllowed && action == Intent.ACTION_SCREEN_ON && resumeVideoPlayback()) {
             // If the host woke from standby while the tablet screen was off,
             // decoder creation was deferred until the screen became interactive.
             if (!hostVideoIdle && videoDecoder == null) {
@@ -547,13 +667,12 @@ class MainActivity : AppCompatActivity() {
         if (!::binding.isInitialized) return
         val displayObj = displayForPowerPolicy()
         val panelMax = maxSupportedRefreshRate(displayObj)
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val decision =
             PowerPolicy.decide(
                 PowerPolicyInput(
                     streaming = isConnected && streamClient != null && !hostVideoIdle,
                     foreground = activityInForeground,
-                    interactive = powerManager.isInteractive,
+                    interactive = screenInteractive,
                     externallyPowered = externallyPowered,
                     powerSaveMode = powerSaveMode,
                     maxRefreshRateHz = panelMax,
@@ -561,10 +680,13 @@ class MainActivity : AppCompatActivity() {
                 ),
             )
 
-        if (decision.keepScreenOn) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (decision.keepScreenOn != keepScreenOnApplied) {
+            if (decision.keepScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            keepScreenOnApplied = decision.keepScreenOn
         }
 
         // A window-level preference can force a non-seamless mode switch, so
@@ -581,10 +703,12 @@ class MainActivity : AppCompatActivity() {
             window.attributes = attributes
         }
 
-        listOfNotNull(
-            currentSurfaceHolder?.surface?.takeIf { it.isValid },
-            currentTextureSurface?.takeIf { it.isValid },
-        ).forEach { applyFrameRateRequest(it, decision) }
+        currentSurfaceHolder?.surface?.takeIf { it.isValid }?.let {
+            applyFrameRateRequest(it, decision, holderFrameRateCache)
+        }
+        currentTextureSurface?.takeIf { it.isValid }?.let {
+            applyFrameRateRequest(it, decision, textureFrameRateCache)
+        }
 
         if (wifiLowLatencyLock.set(decision.wifiLowLatency)) {
             mainDiag("Wi-Fi low-latency lock: ${if (decision.wifiLowLatency) "acquired" else "released"}")
@@ -623,9 +747,11 @@ class MainActivity : AppCompatActivity() {
     private fun applyFrameRateRequest(
         surface: Surface,
         decision: PowerPolicyDecision,
+        cache: FrameRateRequestCache,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val rate = decision.requestedRefreshRateHz
+        if (cache.matches(surface, rate, decision.seamlessOnly)) return
         try {
             when {
                 rate == 0f ->
@@ -653,6 +779,10 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: IllegalArgumentException) {
             mainDiag("Frame-rate request rejected: ${e.message}")
+        } catch (e: IllegalStateException) {
+            mainDiag("Frame-rate request failed on released surface: ${e.message}")
+        } finally {
+            cache.record(surface, rate, decision.seamlessOnly)
         }
     }
 
@@ -731,6 +861,7 @@ class MainActivity : AppCompatActivity() {
                         releaseVideoPipeline()
                     }
                     currentSurfaceHolder = null
+                    holderFrameRateCache.reset()
                 }
             },
         )
@@ -764,6 +895,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     currentTextureSurface?.release()
                     currentTextureSurface = null
+                    textureFrameRateCache.reset()
                     return true
                 }
 
@@ -849,6 +981,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatus(status: String) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            // The checklist caches its last rendered state; an explicit status
+            // change must be allowed to be replaced by the next checklist run.
+            lastChecklistSignature = null
             binding.statusText.text = status
         }
     }
@@ -879,12 +1015,10 @@ class MainActivity : AppCompatActivity() {
                         newX = newX.coerceIn(0f, maxX)
                         newY = newY.coerceIn(0f, maxY)
 
-                        view
-                            .animate()
-                            .x(newX)
-                            .y(newY)
-                            .setDuration(0)
-                            .start()
+                        // Direct placement: a zero-duration ViewPropertyAnimator
+                        // still schedules a Choreographer frame per move event.
+                        view.x = newX
+                        view.y = newY
                     }
                     true
                 }
@@ -1063,8 +1197,8 @@ class MainActivity : AppCompatActivity() {
         val vsrStatus = view.findViewById<TextView>(R.id.vsrStatus)
 
         vsrSwitch.isChecked = prefs.vsrEnabled
-        vsrSwitch.isEnabled = supportsGles31()
-        if (!supportsGles31()) {
+        vsrSwitch.isEnabled = gles31Supported
+        if (!gles31Supported) {
             vsrStatus.text = "Requires OpenGL ES 3.1"
         }
 
@@ -1472,11 +1606,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun shouldUseTextureView(): Boolean = displayFlipHorizontal || displayFlipVertical
 
-    private fun supportsGles31(): Boolean {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        return am.deviceConfigurationInfo.reqGlEsVersion >= 0x30001
-    }
-
     /** Recreate the video path (decoder + optional VSR renderer) with current prefs. */
     private fun restartVideoPath() {
         if (!isConnected) return
@@ -1493,12 +1622,24 @@ class MainActivity : AppCompatActivity() {
         inFlightPipelineKey = null
         codecNegotiationJob?.cancel()
         codecNegotiationJob = null
-        videoDecoder?.release()
-        videoDecoder = null
-        sgsrRenderer?.release()
-        sgsrRenderer = null
-        cflRenderer?.release()
-        cflRenderer = null
+        // CfL's decoder callback thread can be blocked in submitImage waiting
+        // for the render thread. Release the CfL renderer first so it drains
+        // pending frames and unblocks that callback before codec.stop() runs.
+        // Surface/SGSR output is the opposite: stop the decoder before tearing
+        // down the surface it renders into.
+        if (cflRenderer != null) {
+            cflRenderer?.release()
+            cflRenderer = null
+            sgsrRenderer?.release()
+            sgsrRenderer = null
+            videoDecoder?.release()
+            videoDecoder = null
+        } else {
+            videoDecoder?.release()
+            videoDecoder = null
+            sgsrRenderer?.release()
+            sgsrRenderer = null
+        }
         decoderUsingTextureView = false
     }
 
@@ -1515,6 +1656,7 @@ class MainActivity : AppCompatActivity() {
         streamHeight: Int,
     ) {
         binding.surfaceView.post {
+            if (isFinishing || isDestroyed) return@post
             val panelWidth = binding.root.width
             val panelHeight = binding.root.height
             val nearNative =
@@ -1532,10 +1674,10 @@ class MainActivity : AppCompatActivity() {
                 params.height = targetHeight
                 binding.surfaceView.layoutParams = params
             }
-            mainDiag(
+            mainDiag {
                 "Surface mapping: ${if (nearNative) "1:1" else "fill"} " +
-                    "stream=${streamWidth}x$streamHeight panel=${panelWidth}x$panelHeight",
-            )
+                    "stream=${streamWidth}x$streamHeight panel=${panelWidth}x$panelHeight"
+            }
         }
     }
 
@@ -1662,7 +1804,7 @@ class MainActivity : AppCompatActivity() {
                         MediaFormat.MIMETYPE_VIDEO_HEVC
                     },
                 useTextureView = useTextureView,
-                gles31 = supportsGles31(),
+                gles31 = gles31Supported,
                 vsrEnabled = prefs.vsrEnabled,
                 vsrMode = prefs.vsrMode,
                 cflStrength = prefs.cflStrength,
@@ -1893,13 +2035,11 @@ class MainActivity : AppCompatActivity() {
         request: VideoPipelineRequest,
     ) {
         val decoder = pipeline.decoder
-        videoDecoder = decoder
         // A fresh pipeline gets its own chance to prove output progression.
         outputProgressPosted = false
         sgsrRenderer = pipeline.sgsr
         cflRenderer = pipeline.cfl
 
-        streamClient?.let { client -> bindDecoderCallbacks(client, activeConnectionGeneration) }
         pipeline.cfl?.let { renderer ->
             // Every renderer-bound callback below is identity-gated. MediaCodec
             // and EGL callbacks can both arrive after release(), and an ungated
@@ -1953,6 +2093,18 @@ class MainActivity : AppCompatActivity() {
             mainDiag("decoder reported stall (recovery is driven by onDecoderFailure)")
         }
         decoder.onDecoderFailure = { reason -> handleDecoderFailure(decoder, reason) }
+        streamClient?.let { client ->
+            val generation = activeConnectionGeneration
+            decoder.onKeyframeRequired = { force, reason ->
+                if (isCurrentConnection(client, generation)) {
+                    client.requestKeyframe(force = force, reason = reason)
+                }
+            }
+        }
+        // Publish last: the volatile write makes every callback and renderer
+        // reference above visible to the socket and codec threads before they
+        // can observe this decoder.
+        videoDecoder = decoder
         streamClient?.requestKeyframe(force = true, reason = "decoder initialized")
         mainDiag("Decoder initialized OK ${request.width}x${request.height} mime=${request.mime}, texture=${request.useTextureView}")
         log(
@@ -2063,7 +2215,7 @@ class MainActivity : AppCompatActivity() {
         if (displayWidth > 0 && displayHeight > 0) {
             client.requestKeyframe(reason = "decoder not ready")
         }
-        mainDiag("FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe")
+        mainDiag { "FRAME DROPPED: decoder not ready; requested refresh=$isKeyframe" }
     }
 
     private fun applyHostVideoStandby(idle: Boolean) {
@@ -2142,7 +2294,9 @@ class MainActivity : AppCompatActivity() {
         client.onLatencyMeasured = { rttMs ->
             if (isCurrentConnection(client, generation)) {
                 runOnUiThread {
-                    if (isCurrentConnection(client, generation)) {
+                    if (isCurrentConnection(client, generation) &&
+                        binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
+                    ) {
                         binding.streamStatusBarBinding.latencyText.text = getString(R.string.metric_latency_ms, rttMs)
                     }
                 }
@@ -2246,7 +2400,7 @@ class MainActivity : AppCompatActivity() {
         client.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
             runOnUiThread {
                 if (!isCurrentConnection(client, generation)) return@runOnUiThread
-                mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
+                mainDiag { "onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical" }
                 warnIfAvcOnlyWithoutNegotiation()
                 displayWidth = width
                 displayHeight = height
@@ -2266,7 +2420,9 @@ class MainActivity : AppCompatActivity() {
         client.onStats = { fps, mbps ->
             if (isCurrentConnection(client, generation)) {
                 runOnUiThread {
-                    if (isCurrentConnection(client, generation)) {
+                    if (isCurrentConnection(client, generation) &&
+                        binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
+                    ) {
                         binding.streamStatusBarBinding.fpsText.text = getString(R.string.metric_fps_value, fps)
                         binding.streamStatusBarBinding.bitrateText.text = getString(R.string.metric_bitrate_mbps, mbps)
                     }
@@ -2312,7 +2468,7 @@ class MainActivity : AppCompatActivity() {
             dropBelongsToCurrentSession &&
                 activeConnectionGeneration == droppedGeneration &&
                 activityInForeground &&
-                (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+                screenInteractive &&
                 prefs.connectionMode == ConnectionMode.USB
         if (eligible) usbReconnectPolicy.rearmAfterReplug()
         if (!usbReconnectPolicy.shouldAttemptResume(eligible, now)) {
@@ -2350,7 +2506,7 @@ class MainActivity : AppCompatActivity() {
                     dropBelongsToCurrentSession &&
                         activeConnectionGeneration == expectedGeneration &&
                         activityInForeground &&
-                        (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+                        screenInteractive &&
                         prefs.connectionMode == ConnectionMode.USB &&
                         streamClient == null
                 // Screen-off, background, and a user Disconnect make this
@@ -2638,6 +2794,7 @@ class MainActivity : AppCompatActivity() {
             binding.settingsButton.visibility = View.GONE
             binding.streamStatusBarBinding.statusBar.visibility = View.GONE
             applyDirectPixelMapping(0, 0)
+            binding.surfaceView.visibility = View.INVISIBLE
             binding.textureView.visibility = View.GONE
             applyTextureTransform()
             if (wirelessSession && ::wirelessController.isInitialized) {
@@ -2685,6 +2842,9 @@ class MainActivity : AppCompatActivity() {
         event: MotionEvent,
     ) {
         val action = event.actionMasked
+        // One tool-type scan serves both the mode filter and the ownership
+        // branches below; this runs at up to 240 Hz on the UI thread.
+        val stylusIndex = findStylusPointerIndex(event)
 
         // Resolve the input mode against this event BEFORE any classification or
         // ownership work. Deciding "is this the pen?" first is what made a
@@ -2693,7 +2853,7 @@ class MainActivity : AppCompatActivity() {
         // the whole contact, so a pen resting on the tablet silenced touch.
         if (!InputFilterPolicy.shouldForward(
                 mode = inputMode,
-                hasStylusPointer = eventHasStylusPointer(event),
+                hasStylusPointer = stylusIndex >= 0,
                 stylusOwnsGesture = activeStylusPointerId != MotionEvent.INVALID_POINTER_ID,
             )
         ) {
@@ -2710,8 +2870,6 @@ class MainActivity : AppCompatActivity() {
             // leaking into system edge gestures.
             return
         }
-
-        val stylusIndex = findStylusPointerIndex(event)
 
         // A pen touching the display must start a direct mouse stroke. If a
         // finger gesture was already pending, close that gesture before
@@ -2784,7 +2942,7 @@ class MainActivity : AppCompatActivity() {
         // parser has no finiteness guard. Normalise through the shared helper so
         // touch and stylus cannot disagree.
         if (!PointerCoordinates.isUsable(view.width, view.height)) {
-            mainDiag("touch ignored — surface has no measured size (${view.width}x${view.height})")
+            mainDiag { "touch ignored — surface has no measured size (${view.width}x${view.height})" }
             return
         }
         val x = PointerCoordinates.normalize(event.x, view.width, displayFlipHorizontal)
@@ -2813,8 +2971,8 @@ class MainActivity : AppCompatActivity() {
             MotionEvent.ACTION_MOVE -> {
                 if (pointerCount == 1) {
                     inputPredictor.addSample(x, y)
-                    val (px, py) = inputPredictor.predictPosition(12f)
-                    sendTouchToHost(px, py, TOUCH_ACTION_MOVE, 1)
+                    inputPredictor.predictInto(12f, predictionScratch)
+                    sendTouchToHost(predictionScratch[0], predictionScratch[1], TOUCH_ACTION_MOVE, 1)
                 } else {
                     sendTouchToHost(x, y, TOUCH_ACTION_MOVE, pointerCount, x2, y2)
                 }
@@ -2854,14 +3012,6 @@ class MainActivity : AppCompatActivity() {
         if (!InputFilterPolicy.sendsStylusHover(inputMode)) return true
         sendStylusSample(view, event, stylusIndex, StylusProtocol.ACTION_HOVER)
         return true
-    }
-
-    /** Whether any pointer in this event is a pen or eraser. */
-    private fun eventHasStylusPointer(event: MotionEvent): Boolean {
-        for (index in 0 until event.pointerCount) {
-            if (isStylusTool(event.getToolType(index))) return true
-        }
-        return false
     }
 
     private fun inputModeButtonId(mode: InputMode): Int =
@@ -3050,13 +3200,14 @@ class MainActivity : AppCompatActivity() {
         flipHorizontal: Boolean,
         flipVertical: Boolean,
     ) {
-        requestedOrientation =
+        setRequestedOrientationIfChanged(
             when (rotation) {
                 90 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
                 270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
                 else -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            }
+            },
+        )
 
         binding.surfaceView.rotation = 0f
         updateVideoSurfaceVisibility()
@@ -3070,6 +3221,12 @@ class MainActivity : AppCompatActivity() {
                 else -> "Landscape"
             }}${if (flipHorizontal || flipVertical) " mirrored" else ""}",
         )
+    }
+
+    private fun setRequestedOrientationIfChanged(orientation: Int) {
+        if (requestedOrientation != orientation) {
+            requestedOrientation = orientation
+        }
     }
 
     private fun applyTextureTransform() {
@@ -3090,7 +3247,7 @@ class MainActivity : AppCompatActivity() {
      * Reset orientation to follow device sensor (when disconnected)
      */
     private fun resetOrientationToSensor() {
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        setRequestedOrientationIfChanged(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR)
     }
 
     private fun log(message: String) {
@@ -3100,12 +3257,13 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         activityInForeground = true
-        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        val interactive = powerManager.isInteractive
+        screenInteractive = interactive
         videoPlaybackAllowed = interactive
-        mainDiag(
+        mainDiag {
             "onStart connected=$isConnected interactive=$interactive display=${displayWidth}x$displayHeight " +
-                "client=${streamClient != null}",
-        )
+                "client=${streamClient != null}"
+        }
         if (isConnected) {
             if (interactive) {
                 // Some Android builds recreate the SurfaceView without delivering a
@@ -3135,10 +3293,10 @@ class MainActivity : AppCompatActivity() {
         brightnessController.restore()
         stopChecklistUpdates()
         applyPowerPolicy()
-        mainDiag(
+        mainDiag {
             "onStop connected=$isConnected display=${displayWidth}x$displayHeight " +
-                "client=${streamClient != null}",
-        )
+                "client=${streamClient != null}"
+        }
         pauseVideoPlayback()
         // Backgrounding ends automatic USB recovery: a resume that lands while
         // the tablet is away is exactly the unattended session the auto-disconnect
@@ -3208,6 +3366,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activityInForeground = false
+        videoPlaybackAllowed = false
         revealHandler.removeCallbacks(hideSettingsButtonRunnable)
         settingsDialog?.dismiss()
         settingsDialog = null
@@ -3230,9 +3390,9 @@ class MainActivity : AppCompatActivity() {
             vsrCmdReceiver = null
         }
         wirelessController.close()
-        super.onDestroy()
         stopChecklistUpdates()
         cleanup()
+        super.onDestroy()
     }
 
     // ==================== Connection Checklist ====================
@@ -3241,31 +3401,42 @@ class MainActivity : AppCompatActivity() {
         // An idle disconnect can arrive after onStop. It must not restart the
         // foreground checklist until the tablet can actually display it.
         if (!videoPlaybackAllowed) return
-        // Stop any existing runnable first to prevent duplicates. This loop
-        // updates device-local prerequisites only; it never opens a network
-        // socket. The Mac status is learned only from an explicit Connect.
-        checklistRunnable?.let {
-            checklistHandler.removeCallbacks(it)
-        }
-
-        checklistRunnable =
-            object : Runnable {
-                override fun run() {
-                    updateChecklist()
-                    checklistHandler.postDelayed(this, 2000) // Update local state every 2 seconds
+        // Updates are event-driven: USB/battery broadcasts arrive through the
+        // power receiver, and developer-settings changes arrive through this
+        // observer. The old 2-second Handler poll woke the UI and queried two
+        // sticky broadcasts plus Settings.Global even when nothing changed.
+        if (checklistObserver == null) {
+            val observer =
+                object : ContentObserver(Handler(Looper.getMainLooper())) {
+                    override fun onChange(selfChange: Boolean) {
+                        updateChecklist()
+                    }
                 }
-            }
-        checklistHandler.post(checklistRunnable!!)
+            val resolver = contentResolver
+            resolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+                false,
+                observer,
+            )
+            resolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.ADB_ENABLED),
+                false,
+                observer,
+            )
+            checklistObserver = observer
+        }
+        updateChecklist()
     }
 
     private fun stopChecklistUpdates() {
-        checklistRunnable?.let {
-            checklistHandler.removeCallbacks(it)
-            checklistRunnable = null
+        checklistObserver?.let { observer ->
+            runCatching { contentResolver.unregisterContentObserver(observer) }
+            checklistObserver = null
         }
     }
 
     private fun updateChecklist() {
+        if (isFinishing || isDestroyed) return
         // Skip while connected or while an explicit connection attempt is in
         // flight. There are no automatic network probes here: a Mac status is
         // known only after the user has pressed Connect/Reconnect.
@@ -3278,7 +3449,6 @@ class MainActivity : AppCompatActivity() {
                 Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
                 0,
             ) == 1
-        updateChecklistItem(binding.checkDeveloperMode, isDeveloperModeEnabled)
 
         // Check USB Debugging (ADB enabled)
         val isAdbEnabled =
@@ -3287,22 +3457,49 @@ class MainActivity : AppCompatActivity() {
                 Settings.Global.ADB_ENABLED,
                 0,
             ) == 1
-        updateChecklistItem(binding.checkUsbDebugging, isAdbEnabled)
 
         // In device/peripheral mode Android does not expose the Mac as a
         // UsbManager device. Read the protected sticky USB-state broadcast so
         // a data-only ADB cable is not reported as disconnected just because
-        // the tablet is not charging and has no USB host peripherals.
-        val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
-        val usbState =
-            runCatching {
-                registerReceiver(null, IntentFilter(USB_STATE_ACTION))
-            }.getOrNull()
+        // the tablet is not charging and has no USB host peripherals. The
+        // power receiver keeps these cached after the first query.
+        if (usbStateConnected == null && usbStateConfigured == null) {
+            queryUsbSticky()?.let(::updateUsbSticky)
+            if (usbStateConnected == null && usbStateConfigured == null) {
+                usbStateConnected = false
+                usbStateConfigured = false
+            }
+        }
+        if (batteryCharging == null) {
+            batteryCharging = queryBatterySticky()?.let(::isChargingIntent) ?: false
+        }
+        if (usbDevicePresent == null) {
+            usbDevicePresent = runCatching { usbManager.deviceList.isNotEmpty() }.getOrDefault(false)
+        }
         val isUsbConnected =
-            usbState?.getBooleanExtra("connected", false) == true ||
-                usbState?.getBooleanExtra("configured", false) == true ||
-                usbManager.deviceList.isNotEmpty() ||
-                isCharging()
+            usbStateConnected == true ||
+                usbStateConfigured == true ||
+                usbDevicePresent == true ||
+                batteryCharging == true
+
+        val readiness =
+            ConnectionReadinessPolicy.evaluate(
+                localPrerequisitesReady = isDeveloperModeEnabled && isAdbEnabled && isUsbConnected,
+                macServerAvailable = macServerKnownAvailable,
+            )
+        val signature =
+            checklistUiSignature(
+                developerModeEnabled = isDeveloperModeEnabled,
+                adbEnabled = isAdbEnabled,
+                usbConnected = isUsbConnected,
+                macServerAvailable = macServerKnownAvailable,
+                readiness = readiness,
+            )
+        if (signature == lastChecklistSignature) return
+        lastChecklistSignature = signature
+
+        updateChecklistItem(binding.checkDeveloperMode, isDeveloperModeEnabled)
+        updateChecklistItem(binding.checkUsbDebugging, isAdbEnabled)
         updateChecklistItem(binding.checkUsbConnected, isUsbConnected)
 
         // Do not probe the Mac here. A short health-check socket is still an
@@ -3317,11 +3514,23 @@ class MainActivity : AppCompatActivity() {
                     null -> R.string.ui_mac_server_not_checked
                 },
             )
+        updateMainStatus(readiness)
+    }
 
-        val localPrerequisitesReady = isDeveloperModeEnabled && isAdbEnabled && isUsbConnected
-        updateMainStatus(
-            ConnectionReadinessPolicy.evaluate(localPrerequisitesReady, macServerKnownAvailable),
-        )
+    private fun queryUsbSticky(): Intent? =
+        runCatching {
+            registerReceiver(null, IntentFilter(USB_STATE_ACTION))
+        }.getOrNull()
+
+    private fun queryBatterySticky(): Intent? =
+        runCatching {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+
+    private fun isChargingIntent(intent: Intent): Boolean {
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
     }
 
     private fun updateMainStatus(state: ConnectionReadinessState) {
@@ -3353,14 +3562,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun isCharging(): Boolean {
-        val intentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val batteryStatus = registerReceiver(null, intentFilter)
-        val status = batteryStatus?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
-        return status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == android.os.BatteryManager.BATTERY_STATUS_FULL
-    }
-
     private companion object {
         // Wire action codes. Duplicated here rather than reaching into
         // StreamClient's private constants; the host's parser
@@ -3379,8 +3580,8 @@ class MainActivity : AppCompatActivity() {
      * standby, or screen-off.
      */
     private fun applyBacklight(value: Int) {
-        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
-        val canApply = isConnected && activityInForeground && interactive && !hostVideoIdle
-        brightnessController.applyHostBrightness(value, canApply = canApply)
+        brightnessController.applyHostBrightness(value) {
+            isConnected && videoPlaybackAllowed && !hostVideoIdle
+        }
     }
 }

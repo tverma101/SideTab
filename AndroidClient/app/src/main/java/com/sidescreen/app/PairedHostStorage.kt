@@ -17,6 +17,7 @@ class PairedHostStorage(context: Context) {
         context.getSharedPreferences("paired_host", Context.MODE_PRIVATE)
     private val mutationLock = Any()
     private val keyLock = Any()
+    private var cachedKey: SecretKey? = null
     private var mutationGeneration = 0L
 
     data class Entry(
@@ -285,23 +286,28 @@ class PairedHostStorage(context: Context) {
     }
 
     private fun key(): SecretKey = synchronized(keyLock) {
+        cachedKey?.let { return@synchronized it }
         val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@synchronized it }
-        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
-            init(
-                KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        val existing = store.getKey(KEY_ALIAS, null) as? SecretKey
+        val key =
+            existing ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
+                init(
+                    KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setUserAuthenticationRequired(false)
+                        .build(),
                 )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setUserAuthenticationRequired(false)
-                    .build(),
-            )
-        }.generateKey()
+            }.generateKey()
+        cachedKey = key
+        key
     }
 
     private fun deleteKey() = synchronized(keyLock) {
+        cachedKey = null
         try {
             val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (store.containsAlias(KEY_ALIAS)) {

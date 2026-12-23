@@ -16,13 +16,19 @@ if [ -z "$ADB_BIN" ]; then
 fi
 
 SKIP_BUILD=0
-if [ "${1:-}" = "--skip-build" ]; then
-    SKIP_BUILD=1
-elif [ "$#" -gt 0 ]; then
-    echo "❌ Unknown option: $1"
-    echo "   Usage: ./scripts/install_android.sh [--skip-build]"
-    exit 2
-fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        *)
+            echo "❌ Unknown option: $1"
+            echo "   Usage: ./scripts/install_android.sh [--skip-build]"
+            exit 2
+            ;;
+    esac
+done
 
 echo "📱 Installing Android app..."
 

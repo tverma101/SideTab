@@ -24,17 +24,28 @@ import os
 enum PatternInjector {
     private static let cachedFileImage = OSAllocatedUnfairLock<(path: String, image: RGBImage)?>(initialState: nil)
 
+    /// Everything that changes the rendered pixels. Compared field-by-field
+    /// instead of building a formatted key string on every frame.
+    private struct Signature: Equatable {
+        let kind: String
+        let path: String
+        let width: Int
+        let height: Int
+        let format: OSType
+        let fullRange: Bool
+    }
+
     /// One-time log signatures for the current session. The renderer runs
     /// per frame, so an unconditional line per frame floods the log at
     /// capture rate; each distinct (kind, format, size) logs once instead.
-    private static let logSignature = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let logSignature = OSAllocatedUnfairLock<Signature?>(initialState: nil)
     private static let unsupportedSignature = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     /// Pre-rendered static pattern, keyed by everything that changes the
     /// pixels. The pattern is identical on every frame of a session, so it
     /// is rendered once into a scratch buffer and blitted per frame.
     private struct PreRendered: @unchecked Sendable {
-        let key: String
+        let signature: Signature
         let buffer: CVPixelBuffer
     }
     private static let preRenderedCache = OSAllocatedUnfairLock<PreRendered?>(initialState: nil)
@@ -91,13 +102,20 @@ enum PatternInjector {
         }
         let fullRange = VideoColorProfile.isFullRange(fmt)
         let path = kind == "file" ? (filePath ?? cachedFilePath) : ""
-        let key = "\(kind)|\(path)|\(w)x\(h)|\(fullRange ? "full" : "video")|0x\(String(fmt, radix: 16))"
+        let signature = Signature(
+            kind: kind,
+            path: path,
+            width: w,
+            height: h,
+            format: fmt,
+            fullRange: fullRange
+        )
 
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
 
-        if let cached = preRenderedCache.withLock({ $0 }), cached.key == key {
+        if let cached = preRenderedCache.withLock({ $0 }), cached.signature == signature {
             blit(from: cached.buffer, into: buffer)
         } else {
             // "file" mode: load a PNG (SideScreen_exp_patternFile) and blit
@@ -112,13 +130,13 @@ enum PatternInjector {
                 fillPattern(kind, buffer: buffer, base: base, fullRange: fullRange)
             }
             if let scratch = renderScratch(kind: kind, path: path, width: w, height: h, format: fmt, fullRange: fullRange) {
-                preRenderedCache.withLock { $0 = PreRendered(key: key, buffer: scratch) }
+                preRenderedCache.withLock { $0 = PreRendered(signature: signature, buffer: scratch) }
             }
         }
 
         let isNewLog = logSignature.withLock { state -> Bool in
-            guard state != key else { return false }
-            state = key
+            guard state != signature else { return false }
+            state = signature
             return true
         }
         if isNewLog {

@@ -46,19 +46,27 @@ jobs:
 
       - name: Build release arm64
         working-directory: MacHost
-        run: swift build -c release --arch arm64
+        run: swift build -c release --arch arm64 --scratch-path .build/SideScreen-arm64
 
       - name: Build release x86_64
         working-directory: MacHost
-        run: swift build -c release --arch x86_64
+        run: swift build -c release --arch x86_64 --scratch-path .build/SideScreen-x86_64
 
       - name: Assemble universal binary
         working-directory: MacHost
         run: |
+          set -euo pipefail
+          arm64_bin="$(swift build -c release --arch arm64 --scratch-path .build/SideScreen-arm64 --show-bin-path)/SideScreen"
+          x86_64_bin="$(swift build -c release --arch x86_64 --scratch-path .build/SideScreen-x86_64 --show-bin-path)/SideScreen"
           mkdir -p .build/release-universal
-          lipo -create \
-            .build/arm64-apple-macosx/release/SideScreen \
-            .build/x86_64-apple-macosx/release/SideScreen \
-            -output .build/release-universal/SideScreen
-          lipo -archs .build/release-universal/SideScreen | grep -q arm64
-          lipo -archs .build/release-universal/SideScreen | grep -q x86_64
+          lipo -create "$arm64_bin" "$x86_64_bin" -output .build/release-universal/SideScreen
+          archs="$(lipo -archs .build/release-universal/SideScreen)"
+          echo "Universal architectures: $archs"
+          case " $archs " in
+            *" arm64 "*) ;;
+            *) echo "Universal binary is missing arm64" >&2; exit 1 ;;
+          esac
+          case " $archs " in
+            *" x86_64 "*) ;;
+            *) echo "Universal binary is missing x86_64" >&2; exit 1 ;;
+          esac

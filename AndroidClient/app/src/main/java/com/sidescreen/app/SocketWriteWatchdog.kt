@@ -165,8 +165,13 @@ internal class SocketWriteWatchdog(
 
     private companion object {
         const val DEFAULT_POLL_INTERVAL_MS = 1_000L
-        /** Idle polls before an unused watchdog stops its repeating task. */
-        const val IDLE_POLLS_BEFORE_STOP = 60
+        /**
+         * Idle polls before an unused watchdog stops its repeating task. Kept
+         * short so a backgrounded or quiet channel does not keep waking the
+         * process for a full minute after its last write; the next [arm]
+         * reschedules the ticker on demand.
+         */
+        const val IDLE_POLLS_BEFORE_STOP = 10
 
         /**
          * One scheduler thread is shared by every watchdog in the process. The

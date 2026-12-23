@@ -56,6 +56,30 @@ class BrightnessOwnershipStateTest {
     }
 
     @Test
+    fun restoreInvalidatesAnInFlightWindowApply() {
+        val state = BrightnessOwnershipState()
+        val applyGeneration = state.markWindowOverrideApplied()
+        assertTrue(state.isCurrentGeneration(applyGeneration))
+
+        state.consumeRestore()
+
+        assertFalse(state.isCurrentGeneration(applyGeneration))
+        assertFalse(state.windowOverrideActive)
+    }
+
+    @Test
+    fun aNewWindowApplySupersedesAPendingRestore() {
+        val state = BrightnessOwnershipState()
+        state.markWindowOverrideApplied()
+        state.consumeRestore()
+
+        val newGeneration = state.markWindowOverrideApplied()
+
+        assertTrue(state.isCurrentGeneration(newGeneration))
+        assertTrue(state.windowOverrideActive)
+    }
+
+    @Test
     fun windowBrightnessClampsIntoSafePositiveRange() {
         assertEquals(0.01f, BrightnessOwnershipState.windowBrightnessFor(-10), 0.0001f)
         assertEquals(0.01f, BrightnessOwnershipState.windowBrightnessFor(0), 0.0001f)

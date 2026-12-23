@@ -156,7 +156,7 @@ enum HDRConverter {
     /// A stale pool size still reports true because convert() resizes the pool
     /// on demand; a pool whose allocation failed reports false.
     static func isTenBitPQActive(width: Int, height: Int) -> Bool {
-        guard setupEnabled.withLock({ $0 }), enabled else { return false }
+        guard setupEnabled.withLock({ $0 }) else { return false }
         switch poolLock.withLock({ $0.geometry }) {
         case .unbuilt:
             return true
@@ -172,14 +172,34 @@ enum HDRConverter {
 
     // MARK: - Setup
 
-    /// Warm the LUTs and size the pool. The LUTs are size-independent and are
-    /// built once; the pool is NOT size-independent, so it is rebuilt whenever
-    /// the requested geometry differs from the current pool's geometry.
-    static func ensureSetup(width: Int, height: Int) {
+    /// Samples the HDR preference for a new session and, when enabled, warms
+    /// the LUTs and sizes the pool. Returns the sampled session flag so the
+    /// capture pipeline and the encoder agree on whether frames are converted.
+    /// A pool that could not be allocated disables HDR for the whole session
+    /// (capture stops converting and the encoder does not signal PQ) instead
+    /// of skipping every frame forever; the next session retries the pool.
+    @discardableResult
+    static func ensureSetup(width: Int, height: Int) -> Bool {
         // LUTs and the enabled flag are built/sampled once here, at session
         // setup. `convert` must not re-read defaults or rebuild tables per
         // frame.
-        setupEnabled.withLock { $0 = enabled }
+        let isEnabled = enabled
+        setupEnabled.withLock { $0 = isEnabled }
+        guard isEnabled else { return false }
+        ensurePool(width: width, height: height)
+        let available = poolLock.withLock { $0.geometry != .unavailable }
+        if !available {
+            setupEnabled.withLock { $0 = false }
+            return false
+        }
+        return true
+    }
+
+    /// Sizes the pool for the session's cached HDR flag without re-reading
+    /// defaults. Restarts call this so a mid-session preference toggle cannot
+    /// desynchronise capture conversion from the encoder's VUI.
+    static func ensurePool(width: Int, height: Int) {
+        guard setupEnabled.withLock({ $0 }) else { return }
         buildLUTsIfNeeded()
         let geometry: PoolGeometry? = poolLock.withLock { state -> PoolGeometry? in
             pruneRetired(&state)
@@ -190,6 +210,20 @@ enum HDRConverter {
         if let geometry {
             debugLog("HDRConverter: pool \(width)x\(height) (\(geometry)), LUTs ready")
         }
+    }
+
+    /// The HDR flag sampled by the most recent `ensureSetup`. VideoEncoder
+    /// uses this instead of re-reading defaults so its lease tracking matches
+    /// the capture pipeline's session-cached decision.
+    static var isSessionEnabled: Bool {
+        setupEnabled.withLock { $0 }
+    }
+
+    /// Test seam: clears the session-sampled flag and pool so tests cannot
+    /// leak HDR session state into one another.
+    static func resetSessionForTest() {
+        setupEnabled.withLock { $0 = false }
+        releasePool()
     }
 
     private static func buildLUTsIfNeeded() {
@@ -271,15 +305,20 @@ enum HDRConverter {
                 rebuildPool(&state, width: width, height: height)
             }
             // A lease whose output callback never arrived (session invalidated
-            // mid-flight) would otherwise wedge the pool permanently.
-            let expired = state.leases.filter { now &- $0.value.startedNs > leaseDrainNs }
-            for (id, lease) in expired {
-                state.leases.removeValue(forKey: id)
-                state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
-                state.free.append(lease.buffer)
+            // mid-flight) would otherwise wedge the pool permanently. Collect
+            // IDs first instead of `Dictionary.filter`, which allocated a new
+            // dictionary on every frame even when nothing had expired.
+            var expiredIDs: [UInt64] = []
+            for (id, lease) in state.leases where now &- lease.startedNs > leaseDrainNs {
+                expiredIDs.append(id)
             }
-            if !expired.isEmpty {
-                debugLog("HDRConverter: reclaimed \(expired.count) 10-bit buffer(s) with no encode completion")
+            if !expiredIDs.isEmpty {
+                for id in expiredIDs {
+                    guard let lease = state.leases.removeValue(forKey: id) else { continue }
+                    state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
+                    state.free.append(lease.buffer)
+                }
+                debugLog("HDRConverter: reclaimed \(expiredIDs.count) 10-bit buffer(s) with no encode completion")
             }
             guard let buffer = state.free.popLast() else {
                 state.skippedFrames &+= 1

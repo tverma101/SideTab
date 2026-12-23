@@ -167,6 +167,21 @@ final class IdleSleepMonitorEfficiencyTests: XCTestCase {
     }
 
     @MainActor
+    func testDroppingMonitorBeforeGraceDoesNotPause() async {
+        let pauses = Counter()
+        var monitor: IdleSleepMonitor? = IdleSleepMonitor(
+            isClientConnected: { false },
+            pause: { pauses.value += 1 },
+            resume: {},
+            graceSecs: 0.15
+        )
+        monitor?.start()
+        monitor = nil
+        await pumpRunLoop(seconds: 0.3)
+        XCTAssertEqual(pauses.value, 0)
+    }
+
+    @MainActor
     func testDisconnectWhileStoppedDoesNotSeedStaleIdleTimestamp() async {
         let pauses = Counter()
         var connected = true
@@ -501,6 +516,38 @@ final class SettingsWindowDetachTests: XCTestCase {
     }
 }
 
+// MARK: - WirelessSectionModel pairing-token cache
+
+final class WirelessSectionModelTokenCacheTests: XCTestCase {
+    @MainActor
+    func testQRRefreshLoadsPairingTokenOnceWhenServerStopped() async {
+        _ = NSApplication.shared
+        let model = WirelessSectionModel()
+        let lock = NSLock()
+        var loads = 0
+        let token = WirelessAuth.generateToken()
+        model.loadToken = {
+            lock.lock()
+            loads += 1
+            lock.unlock()
+            return token
+        }
+        let settings = DisplaySettings()
+
+        model.refreshQR(settings: settings)
+        await pumpRunLoop(seconds: 0.2)
+        let firstLoads = lock.withLock { loads }
+        XCTAssertEqual(firstLoads, 1)
+
+        // A second 5 s QR tick reuses the cached token instead of paying
+        // another synchronous Keychain read.
+        model.refreshQR(settings: settings)
+        await pumpRunLoop(seconds: 0.2)
+        let secondLoads = lock.withLock { loads }
+        XCTAssertEqual(secondLoads, 1)
+    }
+}
+
 // MARK: - AppDelegate status-timer lifecycle, stats rounding, bounds cache
 
 final class AppDelegateTimerLifecycleTests: XCTestCase {
@@ -524,6 +571,95 @@ final class AppDelegateTimerLifecycleTests: XCTestCase {
         app.runtime.isRunning = false
         app.updateStatusRefreshTimer()
         XCTAssertNil(app.statusRefreshTimer)
+    }
+
+    func testStatusRefreshIntervalPolicy() {
+        // Visible settings always use the 2 s checklist cadence.
+        XCTAssertEqual(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: true, running: false, connectionMode: .usb, repairingReplug: false
+            ),
+            2
+        )
+        XCTAssertEqual(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: true, running: true, connectionMode: .wireless, repairingReplug: false
+            ),
+            2
+        )
+        // Hidden USB running uses the 10 s background cadence, or 2 s during
+        // the short post-replug recovery window.
+        XCTAssertEqual(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: false, running: true, connectionMode: .usb, repairingReplug: false
+            ),
+            10
+        )
+        XCTAssertEqual(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: false, running: true, connectionMode: .usb, repairingReplug: true
+            ),
+            2
+        )
+        // Hidden wireless has no background work; stopped hosts own no timer.
+        XCTAssertNil(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: false, running: true, connectionMode: .wireless, repairingReplug: false
+            )
+        )
+        XCTAssertNil(
+            AppDelegate.statusRefreshInterval(
+                settingsVisible: false, running: false, connectionMode: .usb, repairingReplug: false
+            )
+        )
+    }
+
+    @MainActor
+    func testHiddenUSBRunningUsesTenSecondTimer() {
+        let app = AppDelegate()
+        defer { app.stopStatusRefreshTimerIfNeeded() }
+        app.settings.connectionMode = .usb
+        app.runtime.isRunning = true
+        app.updateStatusRefreshTimer()
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 10, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testHiddenWirelessRunningOwnsNoStatusTimer() {
+        let app = AppDelegate()
+        defer { app.stopStatusRefreshTimerIfNeeded() }
+        app.settings.connectionMode = .wireless
+        app.runtime.isRunning = true
+        app.updateStatusRefreshTimer()
+        XCTAssertNil(app.statusRefreshTimer)
+
+        // Switching a running hidden USB host to wireless stops its timer.
+        app.settings.connectionMode = .usb
+        app.updateStatusRefreshTimer()
+        XCTAssertNotNil(app.statusRefreshTimer)
+        app.settings.connectionMode = .wireless
+        app.updateStatusRefreshTimer()
+        XCTAssertNil(app.statusRefreshTimer)
+    }
+
+    @MainActor
+    func testReplugRecoveryUsesTwoSecondTimerAndExpiresBackToTenSeconds() {
+        let app = AppDelegate()
+        defer { app.stopStatusRefreshTimerIfNeeded() }
+        app.settings.connectionMode = .usb
+        app.runtime.isRunning = true
+        app.updateStatusRefreshTimer()
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 10, accuracy: 0.001)
+
+        app.usbReplugRecoveryUntil = .now + .seconds(8)
+        app.updateStatusRefreshTimer()
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 2, accuracy: 0.001)
+
+        // An expired recovery window is cleared and returns to 10 s.
+        app.usbReplugRecoveryUntil = .now - .seconds(1)
+        app.updateStatusRefreshTimer()
+        XCTAssertNil(app.usbReplugRecoveryUntil)
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 10, accuracy: 0.001)
     }
 
     func testPerformanceRoundingToTenths() {

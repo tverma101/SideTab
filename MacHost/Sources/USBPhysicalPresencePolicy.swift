@@ -32,7 +32,7 @@ struct USBPhysicalPresencePolicy {
             return false
         }
         consecutiveAbsences += 1
-        return consecutiveAbsences == 2
+        return consecutiveAbsences >= 2
     }
 
     static func registryAttachments() -> [UInt64: String]? {

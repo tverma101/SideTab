@@ -16,7 +16,9 @@ echo "🚀 Starting SideTab..."
 
 # Keep the user-facing install directory free of snapshots left by older
 # installers. The helper is scoped to SideScreen.app.previous.* only.
-"$SCRIPT_DIR/cleanup_old_app_copies.sh" --apply
+if [ -x /usr/bin/trash ]; then
+    "$SCRIPT_DIR/cleanup_old_app_copies.sh" --apply
+fi
 
 # Kill any existing instance
 pkill -x SideScreen 2>/dev/null || true

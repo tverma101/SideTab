@@ -157,6 +157,41 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
         XCTAssertEqual(controller.motionTargetFPS(maxFPS: 90, nowNs: 100 * ms), 60)
     }
 
+    /// At the 60-FPS floor a downshift is impossible. Pressure samples there
+    /// must not keep wiping the healthy-completion/ramp clock, or the
+    /// controller can never climb back to 90 even when sends are healthy.
+    func testPressureAtLowestTierDoesNotBlockHealthyRampBackUp() {
+        let controller = USBAdaptiveLoadController()
+        controller.reset(generation: 60, maxFPS: 120)
+
+        controller.observeSendsInFlight(generation: 60, count: 3, nowNs: 100 * ms)
+        controller.observeSendsInFlight(generation: 60, count: 3, nowNs: 400 * ms)
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 400 * ms), 60)
+
+        // Sustained healthy completions interleaved with mild pressure at the
+        // floor. Before the fix each pressure sample reset healthyCompletions
+        // to zero, so the 12-completion threshold was never reached.
+        var t: UInt64 = 500
+        for _ in 0..<3 {
+            for _ in 0..<5 {
+                controller.observeSendCompletion(
+                    generation: 60,
+                    durationNs: 2 * ms,
+                    sendsInFlightAfter: 0,
+                    nowNs: t * ms
+                )
+                t += 20
+            }
+            controller.observeSendsInFlight(generation: 60, count: 2, nowNs: t * ms)
+            controller.observeSendsInFlight(generation: 60, count: 2, nowNs: (t + 20) * ms)
+            t += 40
+        }
+
+        // 2 s after the downshift adjustment, with healthy completions
+        // accumulated, the controller must probe 90 again.
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 2_500 * ms), 90)
+    }
+
     func testStaleGenerationCannotAffectReplacementSession() {
         let controller = USBAdaptiveLoadController()
         controller.reset(generation: 10, maxFPS: 120)

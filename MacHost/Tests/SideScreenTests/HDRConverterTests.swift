@@ -5,6 +5,11 @@ import XCTest
 /// Locks the HDR transfer-function contract: a PQ container is full 0..1023,
 /// SDR white lands on 100 nits, and the two planes use one range convention.
 final class HDRConverterTests: XCTestCase {
+    override func tearDown() {
+        HDRConverter.resetSessionForTest()
+        super.tearDown()
+    }
+
     /// ST 2084 EOTF, the exact inverse of HDRConverter.pqSignal.
     private func pqNits(_ signal: Double) -> Double {
         let m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0
@@ -107,7 +112,42 @@ final class HDRConverterTests: XCTestCase {
     // MARK: - Signalling contract
 
     func testPQIsNotSignalledWhenHDRIsDisabled() {
+        let key = "SideScreen_exp_hdr"
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(false, forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        XCTAssertFalse(HDRConverter.ensureSetup(width: 1920, height: 1080))
         XCTAssertFalse(HDRConverter.isTenBitPQActive(width: 1920, height: 1080))
+    }
+
+    func testPoolAllocationFailureDisablesHDRForTheSession() {
+        let key = "SideScreen_exp_hdr"
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            HDRConverter.resetSessionForTest()
+        }
+        // 0x0 cannot allocate a 10-bit pool. Capture and encoder must agree
+        // on 8-bit SDR for the session instead of skipping every frame.
+        XCTAssertFalse(HDRConverter.ensureSetup(width: 0, height: 0))
+        XCTAssertFalse(HDRConverter.isSessionEnabled)
+        XCTAssertFalse(HDRConverter.isTenBitPQActive(width: 0, height: 0))
+
+        // The next session retries the pool and succeeds at a valid size.
+        XCTAssertTrue(HDRConverter.ensureSetup(width: 32, height: 16))
+        XCTAssertTrue(HDRConverter.isSessionEnabled)
+        XCTAssertTrue(HDRConverter.isTenBitPQActive(width: 32, height: 16))
     }
 
     // MARK: - Plane conversion
