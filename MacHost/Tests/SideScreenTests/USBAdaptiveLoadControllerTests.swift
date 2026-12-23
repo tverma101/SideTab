@@ -157,6 +157,42 @@ final class USBAdaptiveLoadControllerTests: XCTestCase {
         XCTAssertEqual(controller.motionTargetFPS(maxFPS: 90, nowNs: 100 * ms), 60)
     }
 
+    func testPressureAtLowestTierDoesNotEraseHealthyRampProgress() {
+        let controller = USBAdaptiveLoadController()
+        controller.reset(generation: 30, maxFPS: 120)
+        controller.observeSendsInFlight(generation: 30, count: 3, nowNs: 100 * ms)
+        controller.observeSendsInFlight(generation: 30, count: 3, nowNs: 400 * ms)
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 400 * ms), 60)
+
+        for i in 0..<6 {
+            controller.observeSendCompletion(
+                generation: 30,
+                durationNs: 2 * ms,
+                sendsInFlightAfter: 0,
+                nowNs: (500 + UInt64(i) * 20) * ms
+            )
+        }
+        XCTAssertEqual(controller.snapshotForTest().healthyCompletions, 6)
+
+        // A pressure sample while already at the 60 tier cannot downshift, so
+        // it must not throw away the healthy-completion progress toward a ramp.
+        controller.observeSendsInFlight(generation: 30, count: 3, nowNs: 700 * ms)
+        XCTAssertEqual(controller.snapshotForTest().healthyCompletions, 6)
+
+        for i in 0..<6 {
+            controller.observeSendCompletion(
+                generation: 30,
+                durationNs: 2 * ms,
+                sendsInFlightAfter: 0,
+                nowNs: (800 + UInt64(i) * 20) * ms
+            )
+        }
+        XCTAssertEqual(controller.snapshotForTest().healthyCompletions, 12)
+        // 60 -> 90 still requires two pressure-free seconds after the 700ms sample.
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 2_600 * ms), 60)
+        XCTAssertEqual(controller.motionTargetFPS(maxFPS: 120, nowNs: 2_800 * ms), 90)
+    }
+
     func testStaleGenerationCannotAffectReplacementSession() {
         let controller = USBAdaptiveLoadController()
         controller.reset(generation: 10, maxFPS: 120)

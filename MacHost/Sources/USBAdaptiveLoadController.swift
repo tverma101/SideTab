@@ -402,7 +402,13 @@ final class USBAdaptiveLoadController {
         }
 
         state.lastPressureNs = nowNs
-        state.healthyCompletions = 0
+        // A pressure sample at the lowest tier cannot downshift, so it must
+        // not erase the healthy-completion progress toward a ramp. Otherwise
+        // any occasional pressure at 60 silently resets the ramp counter and
+        // the controller never climbs back even on a healthy path.
+        if state.levels.first != state.targetFPS {
+            state.healthyCompletions = 0
+        }
 
         if state.lastRampUpNs > 0,
            Self.elapsed(from: state.lastRampUpNs, to: nowNs) < Self.postRampPenaltyWindowNs {
