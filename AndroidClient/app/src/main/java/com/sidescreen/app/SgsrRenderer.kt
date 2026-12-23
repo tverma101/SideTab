@@ -451,15 +451,29 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         running = false
         synchronized(frameLock) { frameLock.notifyAll() }
         val thread = renderThread
-        try {
-            if (thread != null && thread !== Thread.currentThread()) thread.join(150)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        if (thread == null) teardownGl()
-        if (thread != null && !thread.isAlive && renderThread === thread) renderThread = null
-        if (thread?.isAlive == true) {
-            DiagLog.log("SGSR", "render thread is still stopping; EGL cleanup remains on that thread")
+        if (thread == null) {
+            teardownGl()
+        } else if (thread !== Thread.currentThread()) {
+            var stopped = false
+            var waitedMs = 0L
+            for (budget in TEARDOWN_JOIN_BUDGETS_MS) {
+                try {
+                    thread.join(budget)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                waitedMs += budget
+                if (!thread.isAlive) {
+                    stopped = true
+                    break
+                }
+            }
+            if (stopped) {
+                if (renderThread === thread) renderThread = null
+            } else {
+                DiagLog.log("SGSR", "render thread still stopping after ${waitedMs}ms; EGL cleanup remains on that thread")
+            }
         }
         onStats = null
     }
@@ -877,6 +891,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         private const val TAG = "SgsrRenderer"
         private const val STAT_WINDOW = 60
         private const val MAX_DRAIN = 8
+        private val TEARDOWN_JOIN_BUDGETS_MS = longArrayOf(150, 350)
         private const val SGSR1_EDGE_SHARPNESS_MAX = 2.0f
         private const val SGSR1_SHADER_ASSET = "sgsr1_shader_mobile_edge_direction.frag"
         private val VERSION_DIRECTIVE = Regex("#version 310 es")

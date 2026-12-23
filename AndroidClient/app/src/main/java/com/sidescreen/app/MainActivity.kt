@@ -1622,12 +1622,24 @@ class MainActivity : AppCompatActivity() {
         inFlightPipelineKey = null
         codecNegotiationJob?.cancel()
         codecNegotiationJob = null
-        videoDecoder?.release()
-        videoDecoder = null
-        sgsrRenderer?.release()
-        sgsrRenderer = null
-        cflRenderer?.release()
-        cflRenderer = null
+        // CfL's decoder callback thread can be blocked in submitImage waiting
+        // for the render thread. Release the CfL renderer first so it drains
+        // pending frames and unblocks that callback before codec.stop() runs.
+        // Surface/SGSR output is the opposite: stop the decoder before tearing
+        // down the surface it renders into.
+        if (cflRenderer != null) {
+            cflRenderer?.release()
+            cflRenderer = null
+            sgsrRenderer?.release()
+            sgsrRenderer = null
+            videoDecoder?.release()
+            videoDecoder = null
+        } else {
+            videoDecoder?.release()
+            videoDecoder = null
+            sgsrRenderer?.release()
+            sgsrRenderer = null
+        }
         decoderUsingTextureView = false
     }
 
