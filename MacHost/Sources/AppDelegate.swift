@@ -60,9 +60,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     /// Owned by `updateStatusRefreshTimer()`: armed only while the settings
     /// window is visible or the server is running, so a menu-bar-resident,
-    /// stopped host has no 2 s wakeups at all. Internal (not private) so the
-    /// lifecycle tests can observe it.
+    /// stopped host has no status wakeups at all. Internal (not private) so
+    /// the lifecycle tests can observe it.
     var statusRefreshTimer: Timer?
+    /// One-shot timer that ends the 8 s post-replug 2 s refresh window and
+    /// returns a hidden USB host to its 10 s background cadence.
+    private var replugRecoveryEndTimer: Timer?
     private var screenParametersObserver: NSObjectProtocol?
     /// Per-session `CGDisplayBounds` cache (invalidated on screen-parameter
     /// changes and server teardown) instead of WindowServer IPC per
@@ -89,6 +92,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// for the 2 s settings tick: the connected-client removal check only
     /// needs the same 10 s cadence as the adb fallback.
     private var lastRegistryProbeAt: ContinuousClock.Instant?
+    /// Visible checklist cadence, hidden USB background cadence, and the
+    /// shorter post-replug recovery cadence. Kept as named constants so the
+    /// timer interval and the in-tick gate cannot drift apart.
+    static let visibleStatusRefreshInterval: TimeInterval = 2
+    static let hiddenStatusRefreshInterval: TimeInterval = 10
+    static let replugRecoveryStatusRefreshInterval: TimeInterval = 2
+    static let usbReplugRecoveryWindow: TimeInterval = 8
+    /// Periodic USB/surface probes are throttled just under the hidden 10 s
+    /// timer so a tick that lands a few milliseconds early cannot skip a
+    /// whole cycle and double the effective cadence.
+    private static let periodicProbeInterval: Duration = .seconds(9)
+    private static let hiddenStatusRefreshGateNs: UInt64 = 9_000_000_000
+    private static let replugRecoveryStatusRefreshGateNs: UInt64 = 1_500_000_000
     private var replugProbeInFlight = false
     private var replugProbeStartedAt: Date?
     private var replugProbeGeneration: UInt64 = 0
@@ -102,7 +118,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastUSBPresenceProbe: ContinuousClock.Instant?
     private var lastUSBControlRepair: ContinuousClock.Instant?
     private var usbReplugDetectionArmed = false
-    private var usbReplugRecoveryUntil: ContinuousClock.Instant?
+    /// Internal so lifecycle tests can simulate the post-replug recovery
+    /// window without an IOKit walk.
+    var usbReplugRecoveryUntil: ContinuousClock.Instant?
     /// Prevent overlapping adb subprocess probes when a device or adb server
     /// is slow to answer. The status UI is best-effort; it must never queue
     /// work faster than the connection backend can finish it. The start time
@@ -234,14 +252,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             probeUSBPhysicalPresenceIfDue(server: server)
             repairMissingUSBControl(server: server)
         }
-        // Replug detection runs every tick (it is the background self-heal for
-        // a re-cabled tablet), but the IOKit registry walk itself is off-main
-        // and single-flight — see `startReplugRegistryProbeIfNeeded`.
-        if settings.connectionMode == .usb, !runtime.clientConnected, usbReplugDetectionArmed,
-           let serial = usbPresencePolicy.boundSerial, let oldID = usbPresencePolicy.boundRegistryID {
-            startReplugRegistryProbeIfNeeded(serial: serial, oldRegistryID: oldID)
-        }
-
         // A hidden, disconnected service still checks for a replug so it can
         // repair adb reverse, but it does not need the visible checklist's
         // two-second cadence. Skip actively streaming sessions; a standby
@@ -251,7 +261,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if runtime.clientConnected && !usbDisplaySleeping { return }
             let now = DispatchTime.now().uptimeNanoseconds
             let repairingReplug = usbReplugRecoveryUntil.map { ContinuousClock.now < $0 } ?? false
-            let refreshInterval: UInt64 = repairingReplug ? 2_000_000_000 : 10_000_000_000
+            let refreshInterval: UInt64 = repairingReplug
+                ? Self.replugRecoveryStatusRefreshGateNs
+                : Self.hiddenStatusRefreshGateNs
             if lastBackgroundStatusRefreshNs > 0,
                now >= lastBackgroundStatusRefreshNs,
                now - lastBackgroundStatusRefreshNs < refreshInterval {
@@ -260,12 +272,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             lastBackgroundStatusRefreshNs = now
         }
 
+        // Replug detection runs at the visible 2 s cadence or the hidden 10 s
+        // cadence (the hidden gate above returns early when not due). The
+        // IOKit registry walk itself is off-main and single-flight — see
+        // `startReplugRegistryProbeIfNeeded`.
+        if settings.connectionMode == .usb, !runtime.clientConnected, usbReplugDetectionArmed,
+           let serial = usbPresencePolicy.boundSerial, let oldID = usbPresencePolicy.boundRegistryID {
+            startReplugRegistryProbeIfNeeded(serial: serial, oldRegistryID: oldID)
+        }
+
         // Permission/LAN surface state (screen-recording preflight,
         // accessibility trust, LAN address) refreshes off the main actor at
         // a 10 s cadence, forced immediately when the settings window is
         // presented. None of the three needs 2 s freshness, and none of them
         // should pay TCC/interface IPC on the main-actor tick.
-        let cadenceDue = lastSurfaceProbeAt.map { ContinuousClock.now - $0 >= .seconds(10) } ?? true
+        let cadenceDue = lastSurfaceProbeAt.map { ContinuousClock.now - $0 >= Self.periodicProbeInterval } ?? true
         let surfaceProbeDue = forceSurfaceProbe || cadenceDue
         if surfaceProbeDue {
             startSurfaceProbeIfNeeded(forced: forceSurfaceProbe)
@@ -370,7 +391,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let now = ContinuousClock.now
         guard usbPresenceProbeInFlight != event,
-              lastUSBPresenceProbe.map({ now - $0 >= .seconds(10) }) ?? true else { return }
+              lastUSBPresenceProbe.map({ now - $0 >= Self.periodicProbeInterval }) ?? true else { return }
         let needsBinding = usbPresencePolicy.boundSerial == nil
         let port = Int(server.videoPortNumber)
         usbPresenceProbeInFlight = event
@@ -409,7 +430,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             debugLog("⏱️ USB registry probe watchdog fired — the previous walk never returned")
             registryProbeGeneration &+= 1
         } else if let last = lastRegistryProbeAt,
-                  ContinuousClock.now - last < .seconds(10) {
+                  ContinuousClock.now - last < Self.periodicProbeInterval {
             return
         }
         guard let boundID = usbPresencePolicy.boundRegistryID else { return }
@@ -469,8 +490,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                       let attachments,
                       attachments.contains(where: { $0.key != oldRegistryID && $0.value == serial }) else { return }
                 self.usbReplugDetectionArmed = false
-                self.usbReplugRecoveryUntil = .now + .seconds(8)
+                self.usbReplugRecoveryUntil = .now + .seconds(Self.usbReplugRecoveryWindow)
                 self.lastBackgroundStatusRefreshNs = 0
+                self.updateStatusRefreshTimer()
+                self.scheduleReplugRecoveryEnd()
             }
         }
     }
@@ -522,29 +545,60 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The 2 s status timer exists only while it has work: the settings
-    /// window is visible (2 s checklist cadence) or the server is running
-    /// (background replug/presence self-heal at the throttled 10 s checklist
-    /// cadence inside `refreshStatusIndicators`). Menu-bar resident and
-    /// stopped, it owns no timer — zero idle wakeups.
+    /// Desired status-refresh cadence, or nil when no timer should exist.
+    /// Visible settings need the 2 s checklist; a hidden USB server only has
+    /// background replug/presence/control self-heal (10 s, or 2 s during the
+    /// short post-replug recovery window); a hidden wireless server has no
+    /// background work at all, so it owns no timer.
+    static func statusRefreshInterval(
+        settingsVisible: Bool,
+        running: Bool,
+        connectionMode: ConnectionMode,
+        repairingReplug: Bool
+    ) -> TimeInterval? {
+        if settingsVisible { return visibleStatusRefreshInterval }
+        guard running, connectionMode == .usb else { return nil }
+        return repairingReplug ? replugRecoveryStatusRefreshInterval : hiddenStatusRefreshInterval
+    }
+
+    /// The status timer exists only while it has work: the settings window is
+    /// visible (2 s checklist cadence), a hidden USB server is running
+    /// (background replug/presence self-heal at the 10 s cadence, 2 s during
+    /// replug recovery), or a hidden wireless server is running (no timer —
+    /// zero idle wakeups). Menu-bar resident and stopped, it owns no timer.
     @MainActor
     func updateStatusRefreshTimer() {
-        if runtime.isRunning || settingsWindow?.window?.isVisible == true {
-            startStatusRefreshTimerIfNeeded()
-        } else {
-            stopStatusRefreshTimerIfNeeded()
+        let settingsVisible = settingsWindow?.window?.isVisible == true
+        let repairingReplug = usbReplugRecoveryUntil.map { ContinuousClock.now < $0 } ?? false
+        if !repairingReplug {
+            usbReplugRecoveryUntil = nil
+            replugRecoveryEndTimer?.invalidate()
+            replugRecoveryEndTimer = nil
         }
+        guard let interval = Self.statusRefreshInterval(
+            settingsVisible: settingsVisible,
+            running: runtime.isRunning,
+            connectionMode: settings.connectionMode,
+            repairingReplug: repairingReplug
+        ) else {
+            stopStatusRefreshTimerIfNeeded()
+            return
+        }
+        if let timer = statusRefreshTimer, timer.timeInterval == interval { return }
+        stopStatusRefreshTimerIfNeeded()
+        startStatusRefreshTimerIfNeeded(interval: interval)
     }
 
     @MainActor
-    func startStatusRefreshTimerIfNeeded() {
+    func startStatusRefreshTimerIfNeeded(interval: TimeInterval = visibleStatusRefreshInterval) {
         guard statusRefreshTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refreshStatusIndicators()
             }
         }
-        timer.tolerance = 0.5
+        timer.tolerance = min(1.0, interval * 0.25)
+        RunLoop.main.add(timer, forMode: .default)
         statusRefreshTimer = timer
     }
 
@@ -554,11 +608,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusRefreshTimer = nil
     }
 
+    /// Ends the post-replug 2 s refresh window and returns a hidden USB host
+    /// to its 10 s background cadence.
+    @MainActor
+    private func scheduleReplugRecoveryEnd() {
+        replugRecoveryEndTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.usbReplugRecoveryWindow, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.replugRecoveryEndTimer = nil
+                self.usbReplugRecoveryUntil = nil
+                self.updateStatusRefreshTimer()
+            }
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        replugRecoveryEndTimer = timer
+    }
+
     @MainActor
     private func repairMissingUSBControl(server: StreamingServer) {
-        guard let serial = usbPresencePolicy.boundSerial, !server.hasControlConnection else { return }
+        guard let serial = usbPresencePolicy.boundSerial else { return }
         let now = ContinuousClock.now
-        guard lastUSBControlRepair.map({ now - $0 >= .seconds(10) }) ?? true else { return }
+        guard lastUSBControlRepair.map({ now - $0 >= Self.periodicProbeInterval }) ?? true else { return }
+        guard !server.hasControlConnection else { return }
         lastUSBControlRepair = now
         scheduleADBReverseRepair(serial: serial, controlOnly: true)
     }
@@ -1301,6 +1374,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.lastUSBControlRepair = nil
                     self.usbReplugDetectionArmed = false
                     self.usbReplugRecoveryUntil = nil
+                    self.updateStatusRefreshTimer()
                     if sessionMode == .usb, let server {
                         self.probeUSBPhysicalPresenceIfDue(server: server)
                     }
@@ -2240,11 +2314,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Stop momentum scrolling
         stopMomentumScroll()
 
-        // The 2 s checklist timer is scheduled on the main run loop and is not
-        // tied to cancellables: left alone it kept firing (and could spawn adb)
-        // for the whole termination sequence.
+        // The status timers are scheduled on the main run loop and are not
+        // tied to cancellables: left alone they kept firing (and could spawn
+        // adb) for the whole termination sequence.
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = nil
+        replugRecoveryEndTimer?.invalidate()
+        replugRecoveryEndTimer = nil
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)
             self.screenParametersObserver = nil

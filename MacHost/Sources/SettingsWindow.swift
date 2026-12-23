@@ -1775,6 +1775,13 @@ final class WirelessSectionModel: ObservableObject {
     /// work by Apple's account, so it is resolved once here rather than per tick.
     private var macName: String?
     private var refreshTimer: Timer?
+    /// Pairing token resolved once per model lifetime when no live server owns
+    /// one. Without this, every 5 s QR tick while the server is stopped paid a
+    /// synchronous Keychain read (and a transient read failure minted a new
+    /// token, changing the QR mid-session).
+    private var cachedToken: Data?
+    /// Injectable token loader for tests; production reads/mints the Keychain.
+    var loadToken: () -> Data = { WirelessAuth.loadOrCreate() }
 
     deinit {
         refreshTimer?.invalidate()
@@ -1839,6 +1846,8 @@ final class WirelessSectionModel: ObservableObject {
         // switch the QR mid-session — `loadOrCreate` mints a replacement on any
         // read failure, and the mint is a ~9 ms synchronous securityd IPC.
         let liveToken = (NSApp.delegate as? AppDelegate)?.streamingServer?.expectedAuthToken
+        let cachedToken = self.cachedToken
+        let loadToken = self.loadToken
         qrRequest += 1
         let request = qrRequest
         // Snapshot of the payload the view currently shows (read on the main
@@ -1846,7 +1855,7 @@ final class WirelessSectionModel: ObservableObject {
         // built payload in the background BEFORE any CoreImage raster work.
         let previousPayload = renderedPayload
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let token = liveToken ?? WirelessAuth.loadOrCreate()
+            let token = liveToken ?? cachedToken ?? loadToken()
             let hosts = LANAddressResolver.preferredHosts()
             let payload = hosts.first.flatMap {
                 PairingURL.build(
@@ -1869,6 +1878,11 @@ final class WirelessSectionModel: ObservableObject {
                 : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: WirelessSection.qrSize) }
             DispatchQueue.main.async {
                 guard let self, self.qrRequest == request else { return }
+                if let liveToken {
+                    self.cachedToken = liveToken
+                } else if self.cachedToken == nil {
+                    self.cachedToken = token
+                }
                 if payloadUnchanged {
                     // Already showing exactly this QR; nothing to publish.
                     // If an interleaved refresh cleared the image meanwhile
@@ -1880,10 +1894,11 @@ final class WirelessSectionModel: ObservableObject {
                 }
                 guard let payload, let raster else {
                     self.renderedPayload = nil
-                    self.qrImage = nil
-                    self.qrBlockedReason = payload == nil
+                    if self.qrImage != nil { self.qrImage = nil }
+                    let reason = payload == nil
                         ? WirelessSection.noAddressReason
                         : WirelessSection.renderFailedReason
+                    if self.qrBlockedReason != reason { self.qrBlockedReason = reason }
                     return
                 }
                 guard payload != self.renderedPayload else { return }
@@ -1892,7 +1907,7 @@ final class WirelessSectionModel: ObservableObject {
                     cgImage: raster,
                     size: NSSize(width: WirelessSection.qrSize, height: WirelessSection.qrSize)
                 )
-                self.qrBlockedReason = nil
+                if self.qrBlockedReason != nil { self.qrBlockedReason = nil }
             }
         }
     }
@@ -1906,6 +1921,7 @@ final class WirelessSectionModel: ObservableObject {
             let freshToken = WirelessAuth.reset()
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.cachedToken = freshToken
                 store.clear()
                 (NSApp.delegate as? AppDelegate)?.adoptPairingToken(freshToken)
                 self.refreshQR(settings: settings)
@@ -1915,6 +1931,7 @@ final class WirelessSectionModel: ObservableObject {
     }
 
     func refreshPaired(store: PairedDeviceStore) {
-        pairedDevices = store.all()
+        let devices = store.all()
+        if pairedDevices != devices { pairedDevices = devices }
     }
 }
