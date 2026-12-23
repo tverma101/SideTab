@@ -8,12 +8,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -24,6 +20,7 @@ import java.net.SocketTimeoutException
 import java.util.Locale
 import javax.net.SocketFactory
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 /** Own the socket even if Android rejects binding it to a retired network. */
@@ -90,8 +87,10 @@ class StreamClient(
     )
 
     private val transportLock = Any()
+    @Volatile
     private var socket: Socket? = null
     private var inputStream: DataInputStream? = null
+    @Volatile
     private var outputStream: DataOutputStream? = null
 
     /** Every installed/retired video TCP transport gets a different identity. */
@@ -219,8 +218,20 @@ class StreamClient(
                 priority = Thread.MAX_PRIORITY
             }
         }
-    private val touchDispatcher = touchExecutor.asCoroutineDispatcher()
-    private val touchScope = CoroutineScope(touchDispatcher)
+
+    /**
+     * Queue a short non-suspending write/drain task on the single TouchThread.
+     * A direct executor task avoids allocating a coroutine + continuation for
+     * every 120-240 Hz touch/S Pen sample; the executor's queue is bounded by
+     * the coalescer and is dropped on shutdown.
+     */
+    private fun executeOnTouchThread(block: () -> Unit) {
+        if (touchExecutor.isShutdown) return
+        try {
+            touchExecutor.execute { block() }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
 
     // High-rate MOVE/HOVER samples are replaceable; boundary events are not.
     // A blocked Wi-Fi write therefore retains at most one future finger move
@@ -266,16 +277,16 @@ class StreamClient(
                         staleAfterNs = VIDEO_PROBE_INTERVAL_NS,
                     )
                 if (readPathAlive) {
-                    diagLog(
+                    diagLog {
                         "Video write blocked but inbound bytes are still arriving on generation=" +
-                            "$generation — holding the transport and re-checking",
-                    )
+                            "$generation — holding the transport and re-checking"
+                    }
                     true
                 } else {
-                    diagLog(
+                    diagLog {
                         "Video write blocked with no inbound bytes on generation=$generation — " +
-                            "closing the socket to release the writer",
-                    )
+                            "closing the socket to release the writer"
+                    }
                     try {
                         socket.close()
                     } catch (_: Exception) {
@@ -336,7 +347,7 @@ class StreamClient(
                 s.keepAlive = true
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                 val generation = installConnectedSocket(s)
-                diagLog("USB socket opened to $host:$port control=$controlPort generation=$generation")
+                diagLog { "USB socket opened to $host:$port control=$controlPort generation=$generation" }
                 connectControlChannel(generation)
                 // The local adb reverse listener can accept TCP even when
                 // nothing is listening on the Mac. Wait for video or HOST_IDLE
@@ -445,13 +456,13 @@ class StreamClient(
                     if (connectionAttemptCancelled) break
 
                     val wasReconnect = everConnected
-                    diagLog(
+                    diagLog {
                         if (wasReconnect) {
                             "Wireless retry transport opened to ${connectedHost ?: host}:$port control=$controlPort generation=$generation"
                         } else {
                             "Wireless connected to ${connectedHost ?: host}:$port control=$controlPort generation=$generation"
-                        },
-                    )
+                        }
+                    }
                     connectControlChannel(generation)
 
                     var receivedSyncFrame = false
@@ -895,26 +906,27 @@ class StreamClient(
         }
     }
 
-    private fun currentTransport(): TransportSnapshot? =
-        synchronized(transportLock) {
-            if (!isConnected) return@synchronized null
-            val activeSocket = socket ?: return@synchronized null
-            val activeOutput = outputStream ?: return@synchronized null
-            TransportSnapshot(transportGeneration, activeSocket, activeOutput)
-        }
+    /**
+     * Lock-free transport snapshot for the per-event input path. The socket,
+     * output stream, and generation are published before the volatile
+     * `isConnected` write in [installConnectedSocket], and the generation is
+     * re-checked after reading them so a concurrent retire cannot hand back a
+     * stale transport.
+     */
+    private fun currentTransport(): TransportSnapshot? {
+        if (!isConnected) return null
+        val generation = transportGeneration
+        val activeSocket = socket ?: return null
+        val activeOutput = outputStream ?: return null
+        if (!isConnected || transportGeneration != generation) return null
+        return TransportSnapshot(generation, activeSocket, activeOutput)
+    }
 
     private fun isTransportCurrent(snapshot: TransportSnapshot): Boolean =
-        synchronized(transportLock) {
-            isConnected &&
-                transportGeneration == snapshot.generation &&
-                socket === snapshot.socket &&
-                outputStream === snapshot.output
-        }
+        isConnected && transportGeneration == snapshot.generation
 
     private fun isTransportGenerationCurrent(generation: Long): Boolean =
-        synchronized(transportLock) {
-            isConnected && transportGeneration == generation
-        }
+        isConnected && transportGeneration == generation
 
     private fun registerPendingSocket(candidate: Socket): Boolean =
         synchronized(transportLock) {
@@ -963,7 +975,7 @@ class StreamClient(
                 activeInput to activeSocket
             } ?: throw IOException("Missing stream input")
             withStandbyAwareVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
-                diagLog("Video startup timed out waiting for a sync frame (generation=$generation)")
+                diagLog { "Video startup timed out waiting for a sync frame (generation=$generation)" }
             }) { onStartupSignal ->
                 readVideoMessages(input, generation, onStartupSignal, onSync, onReady)
             }
@@ -1018,10 +1030,10 @@ class StreamClient(
                     val transform = input.readInt()
                     val config = DisplayConfig.fromWire(width, height, transform)
                         ?: throw IOException("Invalid display config ${width}x$height transform=$transform")
-                    diagLog(
+                    diagLog {
                         "Display config: ${config.width}x${config.height} @ ${config.rotation}°, " +
-                            "h=${config.flipHorizontal}, v=${config.flipVertical}",
-                    )
+                            "h=${config.flipHorizontal}, v=${config.flipVertical}"
+                    }
                     onDisplaySize?.invoke(
                         config.width,
                         config.height,
@@ -1054,7 +1066,7 @@ class StreamClient(
                     val codecId = input.readByte().toInt()
                     streamCodecIsHevc = codecId == 0
                     codecNegotiated = true
-                    diagLog("Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}")
+                    diagLog { "Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}" }
                     onCodecSelected?.invoke(streamCodecIsHevc)
                 }
 
@@ -1085,7 +1097,7 @@ class StreamClient(
 
                 MESSAGE_SERVER_SUPPORTS_STYLUS -> {
                     stylusSupported = true
-                    diagLog("Mac host accepted S Pen stylus events")
+                    diagLog { "Mac host accepted S Pen stylus events" }
                 }
 
                 else -> {
@@ -1104,10 +1116,10 @@ class StreamClient(
                     // separable in diagnostics, and the reconnect path
                     // re-establishes a cleanly framed stream.
                     desyncedMessageCount += 1
-                    diagLog(
+                    diagLog {
                         "Video stream desync on message type ${type.toInt()} " +
-                            "(occurrence $desyncedMessageCount) — reconnecting for a clean frame",
-                    )
+                            "(occurrence $desyncedMessageCount) — reconnecting for a clean frame"
+                    }
                     throw VideoStreamDesyncException(type.toInt())
                 }
             }
@@ -1137,12 +1149,12 @@ class StreamClient(
         // epoch both discards obsolete motion and makes any already-queued drain
         // unable to consume samples from the next gesture.
         touchMoveCoalescer.advanceBoundary()
-        touchScope.launch { sendTouchNow(write) }
+        executeOnTouchThread { sendTouchNow(write) }
     }
 
     private fun scheduleTouchMoveDrain(epoch: Long) {
         if (touchExecutor.isShutdown) return
-        touchScope.launch {
+        executeOnTouchThread {
             // An explicit loop, not `repeat`: a null take means this epoch's
             // motion is exhausted and the burst is over. `return@repeat` in the
             // old form fell through to the next iteration and burned a slot
@@ -1212,12 +1224,12 @@ class StreamClient(
         }
 
         stylusMotionCoalescer.advanceBoundary()
-        touchScope.launch { sendStylusNow(write) }
+        executeOnTouchThread { sendStylusNow(write) }
     }
 
     private fun scheduleStylusMotionDrain(epoch: Long) {
         if (touchExecutor.isShutdown) return
-        touchScope.launch {
+        executeOnTouchThread {
             var sent = 0
             while (sent < COALESCED_INPUT_BURST) {
                 val write = stylusMotionCoalescer.takeLatest(epoch) ?: break
@@ -1268,18 +1280,18 @@ class StreamClient(
         if (!shouldSend) return
 
         val flags = if (force) KEYFRAME_REQUEST_FLAG_FORCE else 0
-        diagLog("Requesting keyframe: reason=$reason, force=$force")
-        touchScope.launch {
-            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@launch
+        diagLog { "Requesting keyframe: reason=$reason, force=$force" }
+        executeOnTouchThread {
+            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@executeOnTouchThread
             if (
                 controlChannel.requestKeyframe(
                     force,
                     expectedSessionGeneration = transport.generation,
                 )
             ) {
-                return@launch
+                return@executeOnTouchThread
             }
-            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@launch
+            if (hostVideoIdle || livenessPaused || !isTransportCurrent(transport)) return@executeOnTouchThread
 
             try {
                 inBandKeyframePacket[0] = MESSAGE_KEYFRAME_REQUEST.toByte()
@@ -1376,8 +1388,8 @@ class StreamClient(
         if (!shouldProbeVideo) return
 
         val queuedAt = now
-        touchScope.launch {
-            if (livenessPaused || !isTransportCurrent(transport)) return@launch
+        executeOnTouchThread {
+            if (livenessPaused || !isTransportCurrent(transport)) return@executeOnTouchThread
             val writeTime = System.nanoTime()
             val probeWasReserved = synchronized(videoProbeLock) {
                 if (livenessPaused || videoProbeOutstanding != null) {
@@ -1391,10 +1403,10 @@ class StreamClient(
                     true
                 }
             }
-            if (!probeWasReserved) return@launch
+            if (!probeWasReserved) return@executeOnTouchThread
 
             try {
-                diagLog(String.format(Locale.US, "VIDEO PING dispatch=%.2fms", (writeTime - queuedAt) / 1e6))
+                diagLog { String.format(Locale.US, "VIDEO PING dispatch=%.2fms", (writeTime - queuedAt) / 1e6) }
                 inBandPingPacket[0] = MESSAGE_PING.toByte()
                 putLongLE(inBandPingPacket, 1, writeTime)
                 writeInBand(transport, inBandPingPacket, 0, inBandPingPacket.size)
@@ -1519,10 +1531,10 @@ class StreamClient(
             staleAfterNs = VIDEO_PROBE_INTERVAL_NS,
         )
         if (readPathAlive) {
-            diagLog(
+            diagLog {
                 "Video transport write failed: $reason — read path still alive, " +
-                    "dropping packet instead of reconnecting",
-            )
+                    "dropping packet instead of reconnecting"
+            }
             return
         }
         failVideoTransport(transport, "$reason (read path also idle)", error)
@@ -1535,12 +1547,12 @@ class StreamClient(
     ) {
         if (!isTransportCurrent(transport)) return
         if (error == null) {
-            diagLog("Video transport unhealthy: $reason — forcing reconnect")
+            diagLog { "Video transport unhealthy: $reason — forcing reconnect" }
         } else {
-            diagLog(
+            diagLog {
                 "Video transport unhealthy: $reason " +
-                    "(${error.javaClass.simpleName}: ${error.message}) — forcing reconnect",
-            )
+                    "(${error.javaClass.simpleName}: ${error.message}) — forcing reconnect"
+            }
         }
         try {
             transport.socket.close()
@@ -1671,7 +1683,7 @@ class StreamClient(
         val offsetNs = controlChannel.hostClockOffsetNs ?: return
         val captureToArrivalNs = System.nanoTime() - (hostCaptureUptimeNs - offsetNs)
         if (captureToArrivalNs < 0L) {
-            diagLog("Host capture timestamp is ahead of the local clock by ${-captureToArrivalNs / 1_000_000}ms; offset estimate is stale")
+            diagLog { "Host capture timestamp is ahead of the local clock by ${-captureToArrivalNs / 1_000_000}ms; offset estimate is stale" }
             return
         }
         hostCaptureAgeSumNs += captureToArrivalNs
@@ -1798,8 +1810,7 @@ class StreamClient(
         // close in cleanupTransport(); the watchdog must not outlive the client.
         videoWriteWatchdog.shutdown()
         if (touchExecutor.isShutdown) return
-        touchScope.cancel()
-        touchDispatcher.close()
+        touchExecutor.shutdownNow()
     }
 
     private fun putFloatLE(
@@ -1840,14 +1851,12 @@ class StreamClient(
         return value
     }
 
-    private fun diagLog(msg: String) = DiagLog.log("SC", msg)
-
     /**
-     * Lazy overload for hot paths: the supplier only runs in debug builds,
-     * so per-frame interpolation and `String.format` costs are skipped
-     * entirely in release instead of being built and discarded.
+     * Lazy diagnostic logger: the supplier only runs in debug builds, so
+     * per-frame interpolation and `String.format` costs are skipped entirely
+     * in release instead of being built and discarded.
      */
-    private fun diagLog(msg: () -> String) {
+    private inline fun diagLog(msg: () -> String) {
         if (BuildConfig.DEBUG) DiagLog.log("SC", msg())
     }
 
