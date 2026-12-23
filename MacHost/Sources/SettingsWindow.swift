@@ -1,4 +1,5 @@
 import Cocoa
+import Combine
 import SwiftUI
 
 // MARK: - Frosted GroupBox Component
@@ -1585,31 +1586,8 @@ struct WirelessSection: View {
     @ObservedObject var settings: DisplaySettings
     @ObservedObject var runtime: DisplayRuntimeState
     let pairedDeviceStore: PairedDeviceStore
-    @State private var qrImage: NSImage?
-    /// Last payload actually rasterised. A tick that produces the same string
-    /// skips the render entirely instead of handing SwiftUI a new image every
-    /// five seconds forever.
-    @State private var renderedPayload: String?
-    /// Why there is no QR, when there is none.
-    @State private var qrBlockedReason: String?
-    /// Monotonic request id: a slow pass can finish after a newer one, and its
-    /// result must not overwrite the current one.
-    @State private var qrRequest = 0
-    @State private var pairedDevices: [PairedDevice] = []
+    @StateObject private var model = WirelessSectionModel()
     @State private var showResetConfirm = false
-    /// `Host.current()` is a per-session constant, and reading it is main-thread
-    /// work by Apple's account, so it is resolved once here rather than per tick.
-    @State private var macName: String?
-    /// Used to force the relative-time labels to recompute every tick even when
-    /// the underlying lastConnected timestamp hasn't changed (e.g. while a
-    /// device is disconnected and we still want "5 minutes ago" to count up).
-    @State private var nowTick: Date = Date()
-    /// 5 s refresh timer, owned by the view lifecycle: started in `onAppear`,
-    /// invalidated in `onDisappear`. The previous `Timer.publish(...).autoconnect()`
-    /// publisher kept firing (and waking the main run loop) while the window
-    /// was hidden; with the hosting view detached on close, `onDisappear`
-    /// also runs at that point, so a hidden window owns no timer at all.
-    @State private var refreshTimer: Timer?
 
     static let qrSize: CGFloat = 180
 
@@ -1630,7 +1608,7 @@ struct WirelessSection: View {
             }
             FrostedGroupBox(title: "Pair Device", icon: "qrcode") {
                 VStack(spacing: 8) {
-                    if let qr = qrImage {
+                    if let qr = model.qrImage {
                         Image(nsImage: qr)
                             .interpolation(.none)
                             .resizable()
@@ -1648,7 +1626,7 @@ struct WirelessSection: View {
                             Image(systemName: "wifi.slash")
                                 .font(.system(size: 22))
                                 .foregroundColor(.secondary)
-                            Text(qrBlockedReason ?? "Generating QR…")
+                            Text(model.qrBlockedReason ?? "Generating QR…")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
@@ -1657,7 +1635,7 @@ struct WirelessSection: View {
                         .frame(height: Self.qrSize)
                         .padding(8)
                     }
-                    if qrImage != nil {
+                    if model.qrImage != nil {
                         Text("Scan this QR from SideTab Android (Wireless tab)")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
@@ -1675,17 +1653,17 @@ struct WirelessSection: View {
             }
 
             FrostedGroupBox(
-                title: "Paired Devices (\(pairedDevices.count))",
+                title: "Paired Devices (\(model.pairedDevices.count))",
                 icon: "ipad.and.iphone",
                 content: {
-                if pairedDevices.isEmpty {
+                if model.pairedDevices.isEmpty {
                     Text("No devices paired yet.")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     VStack(spacing: 6) {
-                        ForEach(pairedDevices) { device in
+                        ForEach(model.pairedDevices) { device in
                             let isLive = runtime.currentWirelessDevice == device.name
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -1694,7 +1672,7 @@ struct WirelessSection: View {
                                         Circle()
                                             .fill(isLive ? Color.green : Color.secondary)
                                             .frame(width: 6, height: 6)
-                                        Text(isLive ? "Connected" : relativeTimeString(from: device.lastConnected, to: nowTick))
+                                        Text(isLive ? "Connected" : relativeTimeString(from: device.lastConnected, to: model.nowTick))
                                             .font(.system(size: 10))
                                             .foregroundColor(isLive ? .green : .secondary)
                                     }
@@ -1702,7 +1680,7 @@ struct WirelessSection: View {
                                 Spacer()
                                 Button("Forget") {
                                     pairedDeviceStore.forget(id: device.id)
-                                    refreshPaired()
+                                    model.refreshPaired(store: pairedDeviceStore)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1723,8 +1701,8 @@ struct WirelessSection: View {
             },
             trailing: {
                 Button(action: {
-                    nowTick = Date()
-                    refreshPaired()
+                    model.nowTick = Date()
+                    model.refreshPaired(store: pairedDeviceStore)
                 }) {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12, weight: .semibold))
@@ -1734,27 +1712,18 @@ struct WirelessSection: View {
             })
         }
         .onAppear {
-            if macName == nil {
-                // An empty `name=` is not the same as an absent one to the
-                // client, so fall back rather than send a blank.
-                let host = Host.current().localizedName ?? ""
-                macName = host.isEmpty ? "Mac" : host
-            }
-            refreshQR()
-            refreshPaired()
-            nowTick = Date()
-            startRefreshTimer()
+            model.onAppear(settings: settings, pairedDeviceStore: pairedDeviceStore)
         }
         .onDisappear {
-            stopRefreshTimer()
+            model.onDisappear()
         }
         // One-parameter onChange(of:perform:) works on macOS 13+. The
         // two-parameter form requires macOS 14 and would block Ventura.
         // Deprecation is a compile-time warning only on Xcode 15+ SDKs.
-        .onChange(of: settings.port) { _ in refreshQR() }
+        .onChange(of: settings.port) { _ in model.refreshQR(settings: settings) }
         .alert("Reset Token?", isPresented: $showResetConfirm) {
             Button("Cancel", role: .cancel) { }
-            Button("Reset", role: .destructive) { resetToken() }
+            Button("Reset", role: .destructive) { model.resetToken(settings: settings, store: pairedDeviceStore) }
         } message: {
             Text(runtime.isRunning
                  ? "This forgets every paired device and mints a new pairing token. The server keeps running and advertises the new token. Paired tablets need to scan the new QR before they can reconnect."
@@ -1762,21 +1731,88 @@ struct WirelessSection: View {
         }
     }
 
+    fileprivate static let noAddressReason = "No LAN address on this Mac. Connect to Wi-Fi or Ethernet, then scan the QR — a pairing code needs an address the tablet can reach."
+    fileprivate static let renderFailedReason = "Could not render the pairing QR. Try refreshing."
+
+    private func relativeTimeString(from past: Date, to now: Date) -> String {
+        let elapsed = max(0, now.timeIntervalSince(past))
+        if elapsed < 30 { return "just now" }
+        if elapsed < 60 { return "\(Int(elapsed)) seconds ago" }
+        if elapsed < 3600 {
+            let m = Int(elapsed / 60)
+            return "\(m) minute\(m == 1 ? "" : "s") ago"
+        }
+        if elapsed < 86400 {
+            let h = Int(elapsed / 3600)
+            return "\(h) hour\(h == 1 ? "" : "s") ago"
+        }
+        let d = Int(elapsed / 86400)
+        return "\(d) day\(d == 1 ? "" : "s") ago"
+    }
+}
+
+/// Owns the 5 s refresh timer and the QR/paired-device state for
+/// `WirelessSection`. Keeping the timer in a reference-type model lets the
+/// timer closure capture the model weakly, so the run loop never keeps the
+/// SwiftUI view graph alive after the section disappears.
+final class WirelessSectionModel: ObservableObject {
+    @Published var qrImage: NSImage?
+    /// Why there is no QR, when there is none.
+    @Published var qrBlockedReason: String?
+    @Published var pairedDevices: [PairedDevice] = []
+    /// Used to force the relative-time labels to recompute every tick even when
+    /// the underlying lastConnected timestamp hasn't changed (e.g. while a
+    /// device is disconnected and we still want "5 minutes ago" to count up).
+    @Published var nowTick: Date = Date()
+    /// Last payload actually rasterised. A tick that produces the same string
+    /// skips the render entirely instead of handing SwiftUI a new image every
+    /// five seconds forever.
+    private var renderedPayload: String?
+    /// Monotonic request id: a slow pass can finish after a newer one, and its
+    /// result must not overwrite the current one.
+    private var qrRequest = 0
+    /// `Host.current()` is a per-session constant, and reading it is main-thread
+    /// work by Apple's account, so it is resolved once here rather than per tick.
+    private var macName: String?
+    private var refreshTimer: Timer?
+
+    deinit {
+        refreshTimer?.invalidate()
+    }
+
+    func onAppear(settings: DisplaySettings, pairedDeviceStore: PairedDeviceStore) {
+        if macName == nil {
+            // An empty `name=` is not the same as an absent one to the
+            // client, so fall back rather than send a blank.
+            let host = Host.current().localizedName ?? ""
+            macName = host.isEmpty ? "Mac" : host
+        }
+        refreshQR(settings: settings)
+        refreshPaired(store: pairedDeviceStore)
+        nowTick = Date()
+        startRefreshTimer(settings: settings, store: pairedDeviceStore)
+    }
+
+    func onDisappear() {
+        stopRefreshTimer()
+    }
+
     /// 5 s lifecycle timer for QR/paired refresh. Default run-loop mode (not
     /// `.common`) so it does not fire while the window is dragged or a menu
     /// is tracked — the two moments a main-thread stall is most visible —
     /// and it keeps the hidden-window guard as a second line of defence for
     /// the miniaturized case (where `onDisappear` does not run).
-    private func startRefreshTimer() {
+    private func startRefreshTimer(settings: DisplaySettings, store: PairedDeviceStore) {
         guard refreshTimer == nil else { return }
-        let timer = Timer(timeInterval: 5, repeats: true) { _ in
-            DispatchQueue.main.async { [self] in
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
                 guard NSApp.windows.contains(where: { $0.isVisible && $0.title == "SideTab" }) else { return }
-                nowTick = Date()
+                self.nowTick = Date()
                 // Refresh the address list while the window remains open so a
                 // Wi-Fi roam updates both the preferred host and its fallbacks.
-                refreshQR()
-                refreshPaired()
+                self.refreshQR(settings: settings)
+                self.refreshPaired(store: store)
             }
         }
         timer.tolerance = 1
@@ -1793,7 +1829,7 @@ struct WirelessSection: View {
     /// actually changed. The payload string is compared BEFORE rasterizing:
     /// a tick that resolves the same hosts/token skips the CoreImage render
     /// entirely instead of rasterizing an identical QR every five seconds.
-    private func refreshQR() {
+    func refreshQR(settings: DisplaySettings) {
         let port = settings.port
         let name = macName ?? "Mac"
         // The running listener owns the token: StreamingServer snapshots it
@@ -1809,7 +1845,7 @@ struct WirelessSection: View {
         // thread, where `refreshQR` is called). Compared against the freshly
         // built payload in the background BEFORE any CoreImage raster work.
         let previousPayload = renderedPayload
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let token = liveToken ?? WirelessAuth.loadOrCreate()
             let hosts = LANAddressResolver.preferredHosts()
             let payload = hosts.first.flatMap {
@@ -1830,9 +1866,9 @@ struct WirelessSection: View {
             // wrapper around the already-rasterised bitmap.
             let raster = payloadUnchanged
                 ? nil
-                : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: Self.qrSize) }
+                : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: WirelessSection.qrSize) }
             DispatchQueue.main.async {
-                guard qrRequest == request else { return }
+                guard let self, self.qrRequest == request else { return }
                 if payloadUnchanged {
                     // Already showing exactly this QR; nothing to publish.
                     // If an interleaved refresh cleared the image meanwhile
@@ -1845,53 +1881,40 @@ struct WirelessSection: View {
                 guard let payload, let raster else {
                     self.renderedPayload = nil
                     self.qrImage = nil
-                    self.qrBlockedReason = payload == nil ? Self.noAddressReason : Self.renderFailedReason
+                    self.qrBlockedReason = payload == nil
+                        ? WirelessSection.noAddressReason
+                        : WirelessSection.renderFailedReason
                     return
                 }
                 guard payload != self.renderedPayload else { return }
                 self.renderedPayload = payload
-                self.qrImage = NSImage(cgImage: raster, size: NSSize(width: Self.qrSize, height: Self.qrSize))
+                self.qrImage = NSImage(
+                    cgImage: raster,
+                    size: NSSize(width: WirelessSection.qrSize, height: WirelessSection.qrSize)
+                )
                 self.qrBlockedReason = nil
             }
         }
     }
 
-    private static let noAddressReason = "No LAN address on this Mac. Connect to Wi-Fi or Ethernet, then scan the QR — a pairing code needs an address the tablet can reach."
-    private static let renderFailedReason = "Could not render the pairing QR. Try refreshing."
-
     /// Mints a new token off the main thread, forgets every paired device, and
     /// pushes the minted token directly into any running listener.
-    private func resetToken() {
-        DispatchQueue.global(qos: .userInitiated).async {
+    func resetToken(settings: DisplaySettings, store: PairedDeviceStore) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // SecItemDelete + SecItemAdd is one synchronous securityd round trip
             // that measured ~9 ms on the main thread — 56% of a 60 Hz frame.
             let freshToken = WirelessAuth.reset()
             DispatchQueue.main.async {
-                pairedDeviceStore.clear()
+                guard let self else { return }
+                store.clear()
                 (NSApp.delegate as? AppDelegate)?.adoptPairingToken(freshToken)
-                refreshQR()
-                refreshPaired()
+                self.refreshQR(settings: settings)
+                self.refreshPaired(store: store)
             }
         }
     }
 
-    private func refreshPaired() {
-        pairedDevices = pairedDeviceStore.all()
-    }
-
-    private func relativeTimeString(from past: Date, to now: Date) -> String {
-        let elapsed = max(0, now.timeIntervalSince(past))
-        if elapsed < 30 { return "just now" }
-        if elapsed < 60 { return "\(Int(elapsed)) seconds ago" }
-        if elapsed < 3600 {
-            let m = Int(elapsed / 60)
-            return "\(m) minute\(m == 1 ? "" : "s") ago"
-        }
-        if elapsed < 86400 {
-            let h = Int(elapsed / 3600)
-            return "\(h) hour\(h == 1 ? "" : "s") ago"
-        }
-        let d = Int(elapsed / 86400)
-        return "\(d) day\(d == 1 ? "" : "s") ago"
+    func refreshPaired(store: PairedDeviceStore) {
+        pairedDevices = store.all()
     }
 }
