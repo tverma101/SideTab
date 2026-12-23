@@ -33,6 +33,10 @@ final class NativeBrightnessController {
         self.currentLevel = Self.level(from: defaults)
     }
 
+    deinit {
+        pendingPersist?.cancel()
+    }
+
     var level: UInt8 {
         lock.lock()
         defer { lock.unlock() }

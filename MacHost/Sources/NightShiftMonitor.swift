@@ -177,6 +177,10 @@ final class NightShiftMonitor {
         lastEmitted = nil
     }
 
+    deinit {
+        timer?.invalidate()
+    }
+
     func tick() {
         let reading = probe()
         if let reading, reading != lastLogged {
@@ -462,6 +466,12 @@ final class NightShiftMirror {
     private func stopReconciliationTimer() {
         reconciliationTimer?.invalidate()
         reconciliationTimer = nil
+    }
+
+    deinit {
+        pendingRelease?.cancel()
+        restoreRetry?.invalidate()
+        reconciliationTimer?.invalidate()
     }
 
     /// Bounded so a wedged adb cannot hold up quitting.

@@ -2594,6 +2594,18 @@ class StreamingServer {
         lastStatsTime = now
     }
 
+    deinit {
+        // Fallback for a server dropped without stop(): cancel the watchdog and
+        // every socket/listener directly (all cancellation is thread-safe and
+        // callbacks hold self weakly, so no queue hop is needed here).
+        sessionWatchdog?.cancel()
+        listener?.cancel()
+        controlListener?.cancel()
+        connection?.cancel()
+        controlConnection?.cancel()
+        contender?.cancel()
+    }
+
     /// Main-thread only (AppDelegate.stopServer is @MainActor). MUST NOT be
     /// called from networkQueue, controlQueue or frameQueue: the blocks below
     /// `sync` onto each of them, so a call from inside one would self-deadlock.

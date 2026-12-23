@@ -85,6 +85,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var registryProbeInFlight = false
     private var registryProbeStartedAt: Date?
     private var registryProbeGeneration: UInt64 = 0
+    /// IOKit registry walks are cheap compared with adb, but not free enough
+    /// for the 2 s settings tick: the connected-client removal check only
+    /// needs the same 10 s cadence as the adb fallback.
+    private var lastRegistryProbeAt: ContinuousClock.Instant?
     private var replugProbeInFlight = false
     private var replugProbeStartedAt: Date?
     private var replugProbeGeneration: UInt64 = 0
@@ -404,10 +408,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard BackgroundProbeWatchdog.isStale(startedAt: registryProbeStartedAt, now: Date()) else { return }
             debugLog("⏱️ USB registry probe watchdog fired — the previous walk never returned")
             registryProbeGeneration &+= 1
+        } else if let last = lastRegistryProbeAt,
+                  ContinuousClock.now - last < .seconds(10) {
+            return
         }
         guard let boundID = usbPresencePolicy.boundRegistryID else { return }
         registryProbeInFlight = true
         registryProbeStartedAt = Date()
+        lastRegistryProbeAt = .now
         registryProbeGeneration &+= 1
         let generation = registryProbeGeneration
         Task.detached(priority: .utility) { [weak self, weak server] in
@@ -1289,6 +1297,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.usbPresenceSession = sessionMode == .usb ? event : nil
                     self.usbPresencePolicy = USBPhysicalPresencePolicy()
                     self.lastUSBPresenceProbe = nil
+                    self.lastRegistryProbeAt = nil
                     self.lastUSBControlRepair = nil
                     self.usbReplugDetectionArmed = false
                     self.usbReplugRecoveryUntil = nil
@@ -1569,6 +1578,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         usbPresenceProbeInFlight = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()
         lastUSBPresenceProbe = nil
+        lastRegistryProbeAt = nil
         lastUSBControlRepair = nil
         usbReplugDetectionArmed = false
         usbReplugRecoveryUntil = nil
