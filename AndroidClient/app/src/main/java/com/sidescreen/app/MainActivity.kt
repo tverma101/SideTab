@@ -96,14 +96,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
     @Volatile private var videoDecoder: VideoDecoder? = null
-    private var sgsrRenderer: SgsrRenderer? = null
-    private var cflRenderer: CflRenderer? = null
+    @Volatile private var sgsrRenderer: SgsrRenderer? = null
+    @Volatile private var cflRenderer: CflRenderer? = null
     @Volatile private var streamClient: StreamClient? = null
     private var currentSurfaceHolder: SurfaceHolder? = null
     private var currentTextureSurface: Surface? = null
     private var decoderUsingTextureView = false
-    private var displayWidth = 0 // 0 = no config received yet
-    private var displayHeight = 0 // 0 = no config received yet
+    @Volatile private var displayWidth = 0 // 0 = no config received yet
+    @Volatile private var displayHeight = 0 // 0 = no config received yet
     private var displayRotation = 0 // 0, 90, 180, 270 degrees
     private var displayFlipHorizontal = false
     private var displayFlipVertical = false
@@ -218,7 +218,7 @@ class MainActivity : AppCompatActivity() {
     // Checklist status handler
     private val checklistHandler = Handler(Looper.getMainLooper())
     private var checklistRunnable: Runnable? = null
-    private var isConnected = false // Track connection state to prevent checklist conflicts
+    @Volatile private var isConnected = false // Track connection state to prevent checklist conflicts
 
     @Volatile
     private var hostVideoIdle = false
@@ -243,7 +243,7 @@ class MainActivity : AppCompatActivity() {
     // Foreground is tracked explicitly because the Lifecycle state is not yet
     // STARTED while onStart() itself runs.
     private var powerStateReceiver: BroadcastReceiver? = null
-    private var activityInForeground = false
+    @Volatile private var activityInForeground = false
     @Volatile private var videoPlaybackAllowed = false
     private var externallyPowered = false
     private var powerSaveMode = false
@@ -849,6 +849,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatus(status: String) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             binding.statusText.text = status
         }
     }
@@ -1515,6 +1516,7 @@ class MainActivity : AppCompatActivity() {
         streamHeight: Int,
     ) {
         binding.surfaceView.post {
+            if (isFinishing || isDestroyed) return@post
             val panelWidth = binding.root.width
             val panelHeight = binding.root.height
             val nearNative =
@@ -1893,13 +1895,11 @@ class MainActivity : AppCompatActivity() {
         request: VideoPipelineRequest,
     ) {
         val decoder = pipeline.decoder
-        videoDecoder = decoder
         // A fresh pipeline gets its own chance to prove output progression.
         outputProgressPosted = false
         sgsrRenderer = pipeline.sgsr
         cflRenderer = pipeline.cfl
 
-        streamClient?.let { client -> bindDecoderCallbacks(client, activeConnectionGeneration) }
         pipeline.cfl?.let { renderer ->
             // Every renderer-bound callback below is identity-gated. MediaCodec
             // and EGL callbacks can both arrive after release(), and an ungated
@@ -1953,6 +1953,18 @@ class MainActivity : AppCompatActivity() {
             mainDiag("decoder reported stall (recovery is driven by onDecoderFailure)")
         }
         decoder.onDecoderFailure = { reason -> handleDecoderFailure(decoder, reason) }
+        streamClient?.let { client ->
+            val generation = activeConnectionGeneration
+            decoder.onKeyframeRequired = { force, reason ->
+                if (isCurrentConnection(client, generation)) {
+                    client.requestKeyframe(force = force, reason = reason)
+                }
+            }
+        }
+        // Publish last: the volatile write makes every callback and renderer
+        // reference above visible to the socket and codec threads before they
+        // can observe this decoder.
+        videoDecoder = decoder
         streamClient?.requestKeyframe(force = true, reason = "decoder initialized")
         mainDiag("Decoder initialized OK ${request.width}x${request.height} mime=${request.mime}, texture=${request.useTextureView}")
         log(
@@ -3208,6 +3220,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activityInForeground = false
+        videoPlaybackAllowed = false
         revealHandler.removeCallbacks(hideSettingsButtonRunnable)
         settingsDialog?.dismiss()
         settingsDialog = null
@@ -3230,9 +3244,9 @@ class MainActivity : AppCompatActivity() {
             vsrCmdReceiver = null
         }
         wirelessController.close()
-        super.onDestroy()
         stopChecklistUpdates()
         cleanup()
+        super.onDestroy()
     }
 
     // ==================== Connection Checklist ====================
