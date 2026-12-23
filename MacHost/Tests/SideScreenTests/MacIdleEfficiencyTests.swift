@@ -459,8 +459,12 @@ final class BrightnessMenuThrottleTests: XCTestCase {
 final class SettingsWindowDetachTests: XCTestCase {
     @MainActor
     func testWindowStartsDeferredWithoutHostingViewThenAttachesAndDetachesOnClose() async {
+        let suite = "SettingsWindowDetachTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DisplaySettings(defaults: defaults, keyPrefix: "SideScreenTest_")
         let controller = SettingsWindowController(
-            settings: DisplaySettings(),
+            settings: settings,
             runtime: DisplayRuntimeState(),
             performance: DisplayPerformanceState()
         )
@@ -532,7 +536,10 @@ final class WirelessSectionModelTokenCacheTests: XCTestCase {
             lock.unlock()
             return token
         }
-        let settings = DisplaySettings()
+        let suite = "WirelessSectionModelTokenCacheTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DisplaySettings(defaults: defaults, keyPrefix: "SideScreenTest_")
 
         model.refreshQR(settings: settings)
         await pumpRunLoop(seconds: 0.2)

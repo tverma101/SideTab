@@ -1133,8 +1133,8 @@ struct RotationButton: View {
 // MARK: - Display Settings
 
 class DisplaySettings: ObservableObject {
-    private let defaults = UserDefaults.standard
-    private let keyPrefix = "SideScreen_"
+    private let defaults: UserDefaults
+    private let keyPrefix: String
 
     // Defaults, in one place. The refresh rate is 60 because that is balanced for
     // most tablets; 120 may saturate high-res panel pipelines, so it is a
@@ -1225,7 +1225,9 @@ class DisplaySettings: ObservableObject {
 
     static let fixedResolution = "1400x876"
 
-    init() {
+    init(defaults: UserDefaults = .standard, keyPrefix: String = "SideScreen_") {
+        self.defaults = defaults
+        self.keyPrefix = keyPrefix
         // This client is paired with the 2800×1752 tablet. Keep the logical
         // profile fixed at 1400×876 HiDPI so stale or accidental preferences
         // cannot create a mismatched virtual display.

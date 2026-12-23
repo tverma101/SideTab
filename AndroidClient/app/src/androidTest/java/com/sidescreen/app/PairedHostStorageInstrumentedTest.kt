@@ -19,17 +19,27 @@ import org.junit.runner.RunWith
 class PairedHostStorageInstrumentedTest {
     private lateinit var context: Context
     private lateinit var storage: PairedHostStorage
+    private lateinit var prefsName: String
+    private lateinit var keyAlias: String
 
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        storage = PairedHostStorage(context)
+        val suffix = System.nanoTime().toString()
+        prefsName = "paired_host_test_$suffix"
+        keyAlias = "sidescreen_pairing_token_test_$suffix"
+        storage = PairedHostStorage(context, prefsName, keyAlias)
         storage.clear()
     }
 
     @After
     fun tearDown() {
         storage.clear()
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().clear().commit()
+        val store = androidKeyStore()
+        if (store.containsAlias(keyAlias)) {
+            store.deleteEntry(keyAlias)
+        }
     }
 
     @Test
@@ -39,13 +49,13 @@ class PairedHostStorageInstrumentedTest {
 
         storage.save(entry)
 
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         assertFalse(prefs.contains("token_b64"))
         assertNotNull(prefs.getString("token_iv_b64", null))
         assertNotNull(prefs.getString("token_ciphertext_b64", null))
-        assertTrue(androidKeyStore().containsAlias(KEY_ALIAS))
+        assertTrue(androidKeyStore().containsAlias(keyAlias))
 
-        val restored = PairedHostStorage(context).load()
+        val restored = PairedHostStorage(context, prefsName, keyAlias).load()
         assertNotNull(restored)
         assertArrayEquals(token, restored!!.token)
     }
@@ -53,7 +63,7 @@ class PairedHostStorageInstrumentedTest {
     @Test
     fun legacyPlaintextTokenMigratesOnceAndIsRemoved() {
         val token = ByteArray(32) { index -> (255 - index).toByte() }
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         prefs.edit()
             .putString("host", "10.0.0.8")
             .putInt("port", 54321)
@@ -71,28 +81,23 @@ class PairedHostStorageInstrumentedTest {
         assertFalse(prefs.contains("token_b64"))
         assertNotNull(prefs.getString("token_iv_b64", null))
         assertNotNull(prefs.getString("token_ciphertext_b64", null))
-        assertTrue(androidKeyStore().containsAlias(KEY_ALIAS))
+        assertTrue(androidKeyStore().containsAlias(keyAlias))
     }
 
     @Test
     fun clearRemovesPreferencesAndAndroidKeyStoreAlias() {
         val token = ByteArray(32) { index -> (index + 1).toByte() }
         storage.save(PairedHostStorage.Entry("10.0.0.10", 54321, token, "Test Mac"))
-        assertTrue(androidKeyStore().containsAlias(KEY_ALIAS))
+        assertTrue(androidKeyStore().containsAlias(keyAlias))
 
         storage.clear()
 
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         assertTrue(prefs.all.isEmpty())
-        assertFalse(androidKeyStore().containsAlias(KEY_ALIAS))
+        assertFalse(androidKeyStore().containsAlias(keyAlias))
         assertNull(storage.load())
     }
 
     private fun androidKeyStore(): KeyStore =
         KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-
-    companion object {
-        private const val PREFS_NAME = "paired_host"
-        private const val KEY_ALIAS = "sidescreen_pairing_token"
-    }
 }
