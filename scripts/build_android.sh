@@ -21,7 +21,7 @@ if ! sidescreen_configure_java; then
 fi
 sidescreen_configure_android_sdk
 
-./gradlew assembleDebug
+./gradlew --no-daemon assembleDebug
 
 echo ""
 echo "✅ Build successful!"

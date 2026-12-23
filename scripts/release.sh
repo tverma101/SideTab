@@ -35,7 +35,7 @@ if ! sidescreen_configure_java; then
     exit 1
 fi
 sidescreen_configure_android_sdk
-./gradlew assembleRelease
+./gradlew --no-daemon assembleRelease
 APK="$ROOT_DIR/AndroidClient/app/build/outputs/apk/release/app-release.apk"
 if [ ! -f "$APK" ]; then
     echo "❌ Release APK was not produced"

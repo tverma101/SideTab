@@ -50,7 +50,7 @@ if ! sidescreen_configure_java; then
     exit 1
 fi
 sidescreen_configure_android_sdk
-./gradlew assembleDebug -q
+./gradlew --no-daemon assembleDebug -q
 APK="$ROOT_DIR/AndroidClient/app/build/outputs/apk/debug/app-debug.apk"
 echo "  OK"
 
