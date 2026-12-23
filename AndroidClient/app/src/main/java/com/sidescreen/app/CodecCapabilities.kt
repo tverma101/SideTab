@@ -5,6 +5,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Range
+import java.util.Locale
 
 /**
  * One-shot decoder capability probe. AVC-only devices drive the H.264
@@ -177,7 +178,7 @@ object CodecCapabilities {
      */
     fun maxDecodeSize(mime: String): Pair<Int, Int>? =
         synchronized(maxDecodeSizeCache) {
-            maxDecodeSizeCache.getOrPut(mime.lowercase()) { probeMaxDecodeSize(mime) }
+            maxDecodeSizeCache.getOrPut(mime.lowercase(Locale.ROOT)) { probeMaxDecodeSize(mime) }
         }
 
     private fun probeMaxDecodeSize(mime: String): Pair<Int, Int>? {
@@ -222,7 +223,7 @@ object CodecCapabilities {
         height: Int,
         targetFrameRate: Float,
     ): String? {
-        val key = "${mime.lowercase()}|$width|$height|${targetFrameRate.toInt()}"
+        val key = "${mime.lowercase(Locale.ROOT)}|$width|$height|${targetFrameRate.toInt()}"
         return synchronized(bestDecoderCache) {
             bestDecoderCache.getOrPut(key) { probeBestDecoderName(mime, width, height, targetFrameRate) }
         }

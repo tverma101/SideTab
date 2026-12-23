@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES31
+import android.os.Process
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -82,7 +83,7 @@ class CflRenderer {
     @Volatile private var strength = 0.15f
 
     fun setStrength(s: Float) {
-        val v = s.coerceIn(0f, 1f)
+        val v = sanitizeCflStrength(s)
         DiagLog.log(TAG, "strength=$v")
         strength = v
     }
@@ -247,6 +248,7 @@ class CflRenderer {
     // ===================== render loop =====================
 
     private fun renderLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         try {
             if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                 val reason = "render thread eglMakeCurrent failed: ${EGL14.eglGetError()}"
@@ -732,3 +734,6 @@ class CflRenderer {
         val TEARDOWN_JOIN_BUDGETS_MS = longArrayOf(150, 350)
     }
 }
+
+/** Clamp a user-supplied CfL strength; non-finite values fall back to the default. */
+internal fun sanitizeCflStrength(s: Float): Float = if (s.isFinite()) s.coerceIn(0f, 1f) else 0.15f

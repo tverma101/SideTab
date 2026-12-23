@@ -57,11 +57,11 @@ class VideoDecoder(
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
 
-    private var droppedFrames = 0L
+    private val droppedFrames = AtomicLong(0L)
     private var staleOutputDrops = 0L
     private var lastStatsTime = SystemClock.elapsedRealtime()
     private var inputFrameCount = 0L
-    private var outputFrameCount = 0L
+    @Volatile private var outputFrameCount = 0L
     private val latestQueuedPtsUs = AtomicLong(0L)
     private val codecAccessLock = Any()
 
@@ -73,10 +73,10 @@ class VideoDecoder(
     // wireless keeps its tighter latency bound. The wait also provides bounded
     // backpressure to the socket when a producer burst briefly outruns the
     // hardware decoder.
-    private var inputBufferWaitCount = 0L
-    private var inputBufferWaitSumNs = 0L
-    private var inputBufferWaitMaxNs = 0L
-    private var inputBufferWaitTimeouts = 0L
+    private val inputBufferWaitCount = AtomicLong(0L)
+    private val inputBufferWaitSumNs = AtomicLong(0L)
+    private val inputBufferWaitMaxNs = AtomicLong(0L)
+    private val inputBufferWaitTimeouts = AtomicLong(0L)
 
     // Decoder pipeline latency (input enqueue -> output buffer available),
     // accumulated over ~60 frames then logged. High values indicate the codec
@@ -122,7 +122,7 @@ class VideoDecoder(
     val bufferOutputMode: Boolean
         get() = bufferOutput
 
-    private var lastKeyframeRequestNs = 0L
+    @Volatile private var lastKeyframeRequestNs = 0L
 
     var onFrameRendered: (() -> Unit)? = null
     var onKeyframeRequired: ((force: Boolean, reason: String) -> Unit)? = null
@@ -318,6 +318,16 @@ class VideoDecoder(
         stallReported = false
         imageUnavailableSignalled = false
         latestQueuedPtsUs.set(0L)
+        lastKeyframeRequestNs = 0L
+        droppedFrames.set(0L)
+        staleOutputDrops = 0L
+        latencySumNs = 0L
+        latencySamples = 0
+        latencyMaxNs = 0L
+        inputBufferWaitCount.set(0L)
+        inputBufferWaitSumNs.set(0L)
+        inputBufferWaitMaxNs.set(0L)
+        inputBufferWaitTimeouts.set(0L)
         val thread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY)
         decoderThread = thread
         try {
@@ -516,12 +526,12 @@ class VideoDecoder(
             codecStarted = true
             initializingCodec = null
             decoder = codec
-            diagLog(
+            diagLog {
                 "Decoder started: ${currentWidth}x$currentHeight, target=${decoderTargetRate.toInt()}fps " +
                     "panel=${"%.1f".format(panelRefreshRate)}Hz, " +
                     "maxInputSize=$maxInputSize, wireless=$wireless, " +
-                    "surface=$surface, valid=${surface.isValid}",
-            )
+                    "surface=$surface, valid=${surface.isValid}"
+            }
         } catch (failure: Throwable) {
             isRunning = false
             codecStarted = false
@@ -606,7 +616,7 @@ class VideoDecoder(
         if (inputFrameCount % 60L == 0L) {
             diagLog {
                 "Decode stats: input=$inputFrameCount, output=$outputFrameCount, " +
-                    "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}"
+                    "dropped=${droppedFrames.get()}, availBufs=${availableInputBuffers.size}"
             }
         }
         val generation = decoderGeneration
@@ -643,28 +653,26 @@ class VideoDecoder(
         val inputWaitMs = if (wireless) WIRELESS_INPUT_BUFFER_WAIT_MS else WIRED_INPUT_BUFFER_WAIT_MS
         val index = pollInputBuffer(generation, inputWaitMs)
         val stillCurrent = isRunning && generation == decoderGeneration && decoder === codec
-        when (
+        if (!stillCurrent) return
+        if (Thread.currentThread().isInterrupted) {
             DecoderRecoveryPolicy.polledInputAction(
-                stillCurrent = stillCurrent,
-                interrupted = Thread.currentThread().isInterrupted,
+                stillCurrent = true,
+                interrupted = true,
                 returnSlot = { index?.let { returnInputSlot(codec, it, frameTimestamp) } },
             )
-        ) {
-            DecoderRecoveryPolicy.PolledInputAction.DROP,
-            DecoderRecoveryPolicy.PolledInputAction.RETURN_SLOT -> return
-            DecoderRecoveryPolicy.PolledInputAction.QUEUE -> Unit
+            return
         }
         if (index == null) {
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
             // the visible cursor tear/glitch. Pause until the requested IDR.
-            droppedFrames++
-            inputBufferWaitTimeouts++
+            val dropped = droppedFrames.incrementAndGet()
+            inputBufferWaitTimeouts.incrementAndGet()
             needsKeyframe = true
-            if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
+            if (dropped <= 3L || dropped % 60L == 0L) {
                 diagLog {
                     "Dropping frame (no input buffer after ${inputWaitMs}ms, " +
-                        "dropped=$droppedFrames, timeouts=$inputBufferWaitTimeouts)"
+                        "dropped=$dropped, timeouts=${inputBufferWaitTimeouts.get()})"
                 }
             }
             requestKeyframe("no input buffer", force = true)
@@ -688,29 +696,38 @@ class VideoDecoder(
      * discard those references while preserving the bounded wait budget.
      */
     private fun pollInputBuffer(generation: Long, waitMs: Long): Int? {
-        val deadlineNs = System.nanoTime() + waitMs * 1_000_000L
+        var deadlineNs = Long.MIN_VALUE
         while (isRunning && decoderGeneration == generation) {
-            val ref =
-                availableInputBuffers.poll()
-                    ?: run {
-                        val waitStartedNs = System.nanoTime()
-                        val remainingNs = deadlineNs - waitStartedNs
-                        if (remainingNs <= 0L) return null
-                        try {
-                            availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            return null
-                        } finally {
-                            val waitedNs = System.nanoTime() - waitStartedNs
-                            inputBufferWaitCount++
-                            inputBufferWaitSumNs += waitedNs
-                            inputBufferWaitMaxNs = maxOf(inputBufferWaitMaxNs, waitedNs)
-                        }
+            val ref = availableInputBuffers.poll()
+            if (ref != null) {
+                if (ref.generation == generation && decoderGeneration == generation) {
+                    return ref.index
+                }
+                continue
+            }
+            val waitStartedNs = System.nanoTime()
+            if (deadlineNs == Long.MIN_VALUE) {
+                deadlineNs = waitStartedNs + waitMs * 1_000_000L
+            }
+            val remainingNs = deadlineNs - waitStartedNs
+            if (remainingNs <= 0L) return null
+            val waitedRef =
+                try {
+                    availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                } finally {
+                    val waitedNs = System.nanoTime() - waitStartedNs
+                    inputBufferWaitCount.incrementAndGet()
+                    inputBufferWaitSumNs.addAndGet(waitedNs)
+                    inputBufferWaitMaxNs.accumulateAndGet(waitedNs) { current, candidate ->
+                        if (candidate > current) candidate else current
                     }
-                    ?: return null
-            if (ref.generation == generation && decoderGeneration == generation) {
-                return ref.index
+                }
+            if (waitedRef == null) return null
+            if (waitedRef.generation == generation && decoderGeneration == generation) {
+                return waitedRef.index
             }
         }
         return null
@@ -759,8 +776,8 @@ class VideoDecoder(
                 inputBuffer.put(frameData, 0, frameSize)
                 val ptsUs = frameTimestamp / 1000L
                 val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                latestQueuedPtsUs.set(ptsUs)
                 codec.queueInputBuffer(index, 0, frameSize, ptsUs, flags)
+                latestQueuedPtsUs.set(ptsUs)
                 queuedInputCount++
                 if (queuedInputCount == STALL_DETECT_INPUT_FRAMES && outputFrameCount == 0L && !stallReported) {
                     stallReported = true
@@ -913,9 +930,9 @@ class VideoDecoder(
         waitForKeyframe: Boolean,
         requestRefresh: Boolean = waitForKeyframe,
     ) {
-        droppedFrames++
-        if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
-            diagLog { "Dropping frame ($reason, keyframe=$isKeyframe, dropped=$droppedFrames)" }
+        val dropped = droppedFrames.incrementAndGet()
+        if (dropped <= 3L || dropped % 60L == 0L) {
+            diagLog { "Dropping frame ($reason, keyframe=$isKeyframe, dropped=$dropped)" }
         }
         if (waitForKeyframe) {
             needsKeyframe = true
@@ -979,8 +996,18 @@ class VideoDecoder(
                     newerFrameQueued = newerFrameQueued,
                 )
 
+            // Decoder latency: time from queueInputBuffer (where we encoded
+            // System.nanoTime()/1000 as PTS) to now. Captures how long the
+            // frame spent inside the codec's input/reorder/output queues.
+            if (hasValidLatency) {
+                latencySumNs += latencyNs
+                latencySamples++
+                if (latencyNs > latencyMaxNs) latencyMaxNs = latencyNs
+            }
+            logOutputStatsIfDue()
+
             if (!shouldRender) {
-                droppedFrames++
+                droppedFrames.incrementAndGet()
                 staleOutputDrops++
                 if (staleOutputDrops <= 3L || staleOutputDrops % 60L == 0L) {
                     diagLog {
@@ -1008,16 +1035,17 @@ class VideoDecoder(
                     }
                 if (sink != null && img != null) {
                     feedPressure.onOutputDecoded(watchdogNowMs())
+                    updateStats()
                     sink(img) {
                         try {
                             codec.releaseOutputBuffer(index, false)
                         } catch (_: Exception) {
                         }
                         onFrameRendered?.invoke()
-                        updateStats()
                     }
                     return
                 }
+                if (img != null) runCatching { img.close() }
                 if (img == null && !imageUnavailableSignalled) {
                     imageUnavailableSignalled = true
                     diagLog("getOutputImage unavailable — buffer-output CfL cannot run")
@@ -1026,44 +1054,6 @@ class VideoDecoder(
                 codec.releaseOutputBuffer(index, false)
                 updateStats()
                 return
-            }
-
-            // Decoder latency: time from queueInputBuffer (where we encoded
-            // System.nanoTime()/1000 as PTS) to now. Captures how long the
-            // frame spent inside the codec's input/reorder/output queues.
-            if (hasValidLatency) {
-                latencySumNs += latencyNs
-                latencySamples++
-                if (latencyNs > latencyMaxNs) latencyMaxNs = latencyNs
-            }
-
-            if (outputFrameCount % 60L == 0L) {
-                // Formatting lives inside the lazy supplier: release builds
-                // skip the averages and String.format calls entirely, while
-                // the accumulator resets below run unconditionally.
-                diagLog {
-                    val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
-                    val maxMs = latencyMaxNs / 1_000_000.0
-                    val inputWaitAvgMs =
-                        if (inputBufferWaitCount > 0) {
-                            inputBufferWaitSumNs / inputBufferWaitCount / 1_000_000.0
-                        } else {
-                            0.0
-                        }
-                    val inputWaitMaxMs = inputBufferWaitMaxNs / 1_000_000.0
-                    "Output #$outputFrameCount: decoder latency avg=${"%.1f".format(avgMs)}ms " +
-                        "max=${"%.1f".format(maxMs)}ms over $latencySamples samples, " +
-                        "input bufs avail=${availableInputBuffers.size}, dropped=$droppedFrames, " +
-                        "inputWait avg=${"%.2f".format(inputWaitAvgMs)}ms " +
-                        "max=${"%.2f".format(inputWaitMaxMs)}ms timeouts=$inputBufferWaitTimeouts"
-                }
-                latencySumNs = 0
-                latencySamples = 0
-                latencyMaxNs = 0
-                inputBufferWaitCount = 0
-                inputBufferWaitSumNs = 0
-                inputBufferWaitMaxNs = 0
-                inputBufferWaitTimeouts = 0
             }
 
             codec.releaseOutputBuffer(index, true)
@@ -1084,12 +1074,43 @@ class VideoDecoder(
         }
     }
 
+    private fun logOutputStatsIfDue() {
+        if (outputFrameCount % 60L != 0L) return
+        val dropped = droppedFrames.get()
+        val waitCount = inputBufferWaitCount.getAndSet(0L)
+        val waitSumNs = inputBufferWaitSumNs.getAndSet(0L)
+        val waitMaxNs = inputBufferWaitMaxNs.getAndSet(0L)
+        val waitTimeouts = inputBufferWaitTimeouts.getAndSet(0L)
+        // Formatting lives inside the lazy supplier: release builds skip the
+        // averages and String.format calls entirely, while the accumulator
+        // resets above run unconditionally.
+        diagLog {
+            val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
+            val maxMs = latencyMaxNs / 1_000_000.0
+            val inputWaitAvgMs =
+                if (waitCount > 0) {
+                    waitSumNs / waitCount / 1_000_000.0
+                } else {
+                    0.0
+                }
+            val inputWaitMaxMs = waitMaxNs / 1_000_000.0
+            "Output #$outputFrameCount: decoder latency avg=${"%.1f".format(avgMs)}ms " +
+                "max=${"%.1f".format(maxMs)}ms over $latencySamples samples, " +
+                "input bufs avail=${availableInputBuffers.size}, dropped=$dropped, " +
+                "inputWait avg=${"%.2f".format(inputWaitAvgMs)}ms " +
+                "max=${"%.2f".format(inputWaitMaxMs)}ms timeouts=$waitTimeouts"
+        }
+        latencySumNs = 0
+        latencySamples = 0
+        latencyMaxNs = 0
+    }
+
     private fun updateStats() {
         val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStatsTime
         if (elapsed >= 1000) {
-            droppedFrames = 0
-            staleOutputDrops = 0
+            droppedFrames.set(0L)
+            staleOutputDrops = 0L
             lastStatsTime = now
         }
     }
