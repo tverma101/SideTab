@@ -1142,6 +1142,7 @@ class DisplaySettings: ObservableObject {
     static let defaultRefreshRate = 60
     static let defaultBitrate = 1000
     static let defaultQuality = "ultralow"  // fastest encoding
+    static let qualityChoices = ["ultralow", "low", "medium", "high", "extrahigh", "max", "ultra"]
 
     /// The domain the settings panel can actually represent. Persisted values are
     /// user-writable through `defaults`, so anything outside these is a state
@@ -1170,7 +1171,9 @@ class DisplaySettings: ObservableObject {
         }
     }
     @Published var quality: String {
-        didSet { save("quality", quality) }
+        didSet {
+            normalised("quality", quality, Self.sanitizedQuality(quality)) { quality = $0 }
+        }
     }
     @Published var gamingBoost: Bool {
         didSet { save("gamingBoost", gamingBoost) }
@@ -1233,7 +1236,9 @@ class DisplaySettings: ObservableObject {
         self.bitrate = Self.sanitizedBitrate(
             defaults.object(forKey: keyPrefix + "bitrate") as? Int ?? Self.defaultBitrate
         )
-        self.quality = defaults.string(forKey: keyPrefix + "quality") ?? Self.defaultQuality
+        self.quality = Self.sanitizedQuality(
+            defaults.string(forKey: keyPrefix + "quality") ?? Self.defaultQuality
+        )
         self.gamingBoost = defaults.bool(forKey: keyPrefix + "gamingBoost")
         self.port = Self.sanitizedPort(
             defaults.object(forKey: keyPrefix + "port") as? Int ?? Int(Self.defaultPort)
@@ -1265,6 +1270,10 @@ class DisplaySettings: ObservableObject {
 
     static func sanitizedBitrate(_ raw: Int) -> Int {
         min(max(raw, bitrateRange.lowerBound), bitrateRange.upperBound)
+    }
+
+    static func sanitizedQuality(_ raw: String) -> String {
+        qualityChoices.contains(raw) ? raw : defaultQuality
     }
 
     /// Snapped to a rate the panel offers. A rate in between would show nothing
@@ -1379,8 +1388,8 @@ class DisplaySettings: ObservableObject {
 
     var resolutionSize: (width: Int, height: Int) {
         let parts = resolution.split(separator: "x")
-        let baseWidth = Int(parts[0]) ?? 1920
-        let baseHeight = Int(parts[1]) ?? 1200
+        let baseWidth = parts.first.flatMap { Int($0) } ?? 1920
+        let baseHeight = parts.dropFirst().first.flatMap { Int($0) } ?? 1200
         let rotation = transformSnapshot.rotation
         if rotation == 90 || rotation == 270 {
             return (baseHeight, baseWidth)

@@ -532,7 +532,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func startStatusRefreshTimerIfNeeded() {
         guard statusRefreshTimer == nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.refreshStatusIndicators()
             }
         }
@@ -685,8 +685,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if mode == .wireless {
             cancelADBReverseRepair()
-            // Generate token if missing; the QR will reflect it.
-            _ = WirelessAuth.loadOrCreate()
+            // The token is minted off-main by startServer() or the QR refresh;
+            // do not pay synchronous Keychain IPC on the main actor here.
         }
         if wasRunning {
             await startServer()
