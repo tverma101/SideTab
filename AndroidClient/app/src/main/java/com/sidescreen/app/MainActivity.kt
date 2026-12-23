@@ -653,6 +653,8 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (e: IllegalArgumentException) {
             mainDiag("Frame-rate request rejected: ${e.message}")
+        } catch (e: IllegalStateException) {
+            mainDiag("Frame-rate request failed on released surface: ${e.message}")
         }
     }
 
@@ -2650,6 +2652,7 @@ class MainActivity : AppCompatActivity() {
             binding.settingsButton.visibility = View.GONE
             binding.streamStatusBarBinding.statusBar.visibility = View.GONE
             applyDirectPixelMapping(0, 0)
+            binding.surfaceView.visibility = View.INVISIBLE
             binding.textureView.visibility = View.GONE
             applyTextureTransform()
             if (wirelessSession && ::wirelessController.isInitialized) {

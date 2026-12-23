@@ -260,7 +260,8 @@ object CodecCapabilities {
             val standardRate = runCatching { caps.areSizeAndRateSupported(width, height, targetRate) }.getOrDefault(false)
             val performanceGuaranteed =
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && requiredPoint != null && entry.isHardware) {
-                    caps.supportedPerformancePoints?.any { it.covers(requiredPoint) }
+                    runCatching { caps.supportedPerformancePoints?.any { it.covers(requiredPoint) } }
+                        .getOrNull()
                 } else {
                     null
                 }
