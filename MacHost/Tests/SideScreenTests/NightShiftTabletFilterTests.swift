@@ -1,4 +1,5 @@
 import XCTest
+import os
 @testable import SideScreen
 
 /// Night Shift -> Samsung Eye comfort shield. The fake tablet below models
@@ -820,6 +821,67 @@ final class NightShiftTabletFilterTests: XCTestCase {
             XCTAssertNil(tablet.panelLevel)
             XCTAssertNil(store.snapshot(for: "R52"))
         }
+    }
+
+    func testScopeChangeDuringShowCannotLeaveStaleHardwareBinding() {
+        let previousOriginal = EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2)
+        let previous = FakeSamsungTablet(previousOriginal, serial: "R52")
+        let replacement = FakeSamsungTablet(
+            EyeComfortSettings(filter: 0, level: 3, scheduled: 0, type: 2),
+            serial: "R53"
+        )
+        let devices = """
+        List of devices attached
+        R52 device usb:1-1 model:SM_X800
+        R53 device usb:1-2 model:SM_X800
+
+        """
+        let store = makeStore()
+        store.save(previousOriginal, for: "R52")
+        let mappedSerial = OSAllocatedUnfairLock<String>(initialState: "R52")
+        let probeLock = NSLock()
+        var probeCount = 0
+        let restoreProbeEntered = DispatchSemaphore(value: 0)
+        let allowRestoreProbe = DispatchSemaphore(value: 0)
+        let filter = NightShiftTabletFilter(
+            listDevices: { devices },
+            reverseList: { serial in
+                serial == mappedSerial.withLock { $0 } ? self.reverseMappingForTests(serial) : nil
+            },
+            shell: { serial, script in
+                if script == EyeComfortPlan.probeScript {
+                    probeLock.lock()
+                    probeCount += 1
+                    let call = probeCount
+                    probeLock.unlock()
+                    if call == 2 {
+                        restoreProbeEntered.signal()
+                        allowRestoreProbe.wait()
+                    }
+                }
+                return (serial == "R52" ? previous : replacement).run(script)
+            },
+            snapshots: store,
+            pause: { _ in previous.settle(); replacement.settle() }
+        )
+        let scope = NightShiftTabletFilter.ClientScope.usb(videoPort: 54321, controlPort: 54322)
+        filter.setClientScope(scope)
+        filter.show(NightShiftTarget(enabled: true, level: 9))
+        XCTAssertEqual(restoreProbeEntered.wait(timeout: .now() + 2), .success)
+
+        // A replacement client connects while the previous show is still
+        // restoring snapshots for the old scope.
+        mappedSerial.withLock { $0 = "R53" }
+        filter.setClientScope(scope)
+        allowRestoreProbe.signal()
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+
+        filter.show(NightShiftTarget(enabled: true, level: 9))
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+        XCTAssertEqual(replacement.panelLevel, 9)
+        XCTAssertNil(previous.panelLevel)
+        XCTAssertNil(store.snapshot(for: "R52"))
+        XCTAssertNotNil(store.snapshot(for: "R53"))
     }
 
     @MainActor
