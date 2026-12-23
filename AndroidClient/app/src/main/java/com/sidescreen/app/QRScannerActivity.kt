@@ -112,7 +112,7 @@ class QRScannerActivity : AppCompatActivity() {
                 return
             }
         scanTask
-            .addOnSuccessListener(mainExecutor) { barcodes ->
+            .addOnSuccessListener(uiExecutor) { barcodes ->
                 if (isFinishing || isDestroyed) return@addOnSuccessListener
                 val raw = barcodes.firstOrNull { it.rawValue?.startsWith("sidescreen://") == true }?.rawValue
                 if (raw != null && alreadyDelivered.compareAndSet(false, true)) {
@@ -129,7 +129,7 @@ class QRScannerActivity : AppCompatActivity() {
                     }
                 }
             }
-            .addOnFailureListener(mainExecutor) { e ->
+            .addOnFailureListener(uiExecutor) { e ->
                 if (!isDestroyed) {
                     Log.e(TAG, "ML Kit scan error", e)
                 }
