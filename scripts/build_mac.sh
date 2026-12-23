@@ -157,6 +157,12 @@ fi
 echo ""
 echo "Creating DMG..."
 DMG_DIR=$(mktemp -d)
+cleanup_dmg_dir() {
+  if [ -n "${DMG_DIR:-}" ] && [ -d "$DMG_DIR" ]; then
+    rm -rf "$DMG_DIR"
+  fi
+}
+trap cleanup_dmg_dir EXIT
 cp -R "$APP_DIR" "$DMG_DIR/"
 ln -s /Applications "$DMG_DIR/Applications"
 OUTPUT_DIR="$ROOT_DIR/dist/SideScreen-${VERSION}/${BUILD_ID}"
@@ -164,6 +170,7 @@ mkdir -p "$OUTPUT_DIR"
 DMG_PATH="$OUTPUT_DIR/SideScreen-${VERSION}-mac-universal.dmg"
 hdiutil create -volname "SideTab" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG_PATH"
 rm -rf "$DMG_DIR"
+DMG_DIR=""
 
 DMG_SHA256=$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')
 cat > "$OUTPUT_DIR/BUILD-MANIFEST.txt" << EOF

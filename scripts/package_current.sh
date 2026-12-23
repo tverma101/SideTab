@@ -47,7 +47,7 @@ if [ "$APPLICATION_ID" != "com.sidescreen.app" ] || [ "$VERSION_NAME" != "$VERSI
 fi
 
 SOURCE_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD)"
-MAC_COMMIT="$(sed -n 's/^source_commit=//p' "$MAC_BUILD_MANIFEST" | head -n 1)"
+MAC_COMMIT="$(awk -F= '/^source_commit=/{print $2; exit}' "$MAC_BUILD_MANIFEST")"
 if [ "$MAC_COMMIT" != "$SOURCE_COMMIT" ]; then
     echo "Mac DMG was built from $MAC_COMMIT, current checkout is $SOURCE_COMMIT." >&2
     echo "Rebuild the Mac app before packaging both installers together." >&2
@@ -60,6 +60,7 @@ else
     SOURCE_TREE_STATE="dirty"
 fi
 SOURCE_BRANCH="$(git -C "$ROOT_DIR" branch --show-current)"
+SOURCE_BRANCH="${SOURCE_BRANCH:-detached}"
 BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 codesign --verify --deep --strict "$MAC_APP"
