@@ -28,6 +28,20 @@ class InputPredictorTest {
     }
 
     @Test
+    fun nonFiniteSamplesNeverProduceNaNCoordinatesOrVelocity() {
+        val predictor = InputPredictor()
+        predictor.addSample(Float.NaN, 0.5f, timestampNs = 1_000_000L)
+        predictor.addSample(Float.NaN, 0.5f, timestampNs = 2_000_000L)
+
+        val (px, py) = predictor.predictPosition(12f)
+        assertEquals(0f, px, 0f)
+        assertEquals(0.5f, py, 0f)
+        val (vx, vy) = predictor.getCurrentVelocity()
+        assertEquals(0f, vx, 0f)
+        assertEquals(0f, vy, 0f)
+    }
+
+    @Test
     fun ignoresNearZeroDtAndResetsCleanly() {
         val predictor = InputPredictor()
         predictor.addSample(0.3f, 0.4f, timestampNs = 1_000_000L)

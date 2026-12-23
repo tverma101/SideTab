@@ -71,8 +71,12 @@ class InputPredictor {
         val clampedLatency = latencyMs.coerceIn(0f, MAX_LATENCY_MS)
         val dx = (vx * clampedLatency).coerceIn(-MAX_EXTRAPOLATION_DELTA, MAX_EXTRAPOLATION_DELTA)
         val dy = (vy * clampedLatency).coerceIn(-MAX_EXTRAPOLATION_DELTA, MAX_EXTRAPOLATION_DELTA)
-        val predictedX = (curr.x + dx).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: curr.x.coerceIn(0f, 1f)
-        val predictedY = (curr.y + dy).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: curr.y.coerceIn(0f, 1f)
+        val predictedX =
+            (curr.x + dx).takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                ?: curr.x.finiteOr(0f).coerceIn(0f, 1f)
+        val predictedY =
+            (curr.y + dy).takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                ?: curr.y.finiteOr(0f).coerceIn(0f, 1f)
 
         return Pair(predictedX, predictedY)
     }
@@ -95,8 +99,8 @@ class InputPredictor {
 
         return if (dt > 0) {
             Pair(
-                (curr.x - prev.x) / dt,
-                (curr.y - prev.y) / dt,
+                ((curr.x - prev.x) / dt).finiteOr(0f),
+                ((curr.y - prev.y) / dt).finiteOr(0f),
             )
         } else {
             Pair(0f, 0f)
