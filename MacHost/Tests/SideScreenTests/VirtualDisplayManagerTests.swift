@@ -397,3 +397,36 @@ final class VirtualDisplayManagerTests: XCTestCase {
         )
     }
 }
+
+final class VirtualDisplayTeardownTests: XCTestCase {
+    func testTeardownOfflineObservationDoesNotBlockMainThread() {
+        let waitStarted = expectation(description: "offline wait started")
+        let waitFinished = expectation(description: "offline wait finished")
+        let lock = NSLock()
+        var logged: Bool?
+        let start = Date()
+        VirtualDisplayManager.observeTeardownOffline(
+            wait: {
+                waitStarted.fulfill()
+                Thread.sleep(forTimeInterval: 0.2)
+                return true
+            },
+            log: { offline in
+                lock.lock()
+                logged = offline
+                lock.unlock()
+                waitFinished.fulfill()
+            }
+        )
+        XCTAssertLessThan(
+            Date().timeIntervalSince(start),
+            0.1,
+            "main thread must not wait for the offline poll"
+        )
+        wait(for: [waitStarted, waitFinished], timeout: 2)
+        lock.lock()
+        let result = logged
+        lock.unlock()
+        XCTAssertEqual(result, true)
+    }
+}

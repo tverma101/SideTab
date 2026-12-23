@@ -334,7 +334,7 @@ class VirtualDisplayManager {
         case unavailable(CGError)
     }
 
-    private func queryDisplays() -> OnlineList {
+    private static func queryDisplays() -> OnlineList {
         // The documented way to learn the real count: maxDisplays is a cap on
         // what gets written, so any fixed-size buffer truncates silently.
         var count: UInt32 = 0
@@ -349,7 +349,7 @@ class VirtualDisplayManager {
     }
 
     private func queryPhysicalBounds(excluding virtual: CGDirectDisplayID?) -> PhysicalList {
-        switch queryDisplays() {
+        switch Self.queryDisplays() {
         case .unavailable(let error):
             return .unavailable(error)
         case .online(let ids):
@@ -378,7 +378,7 @@ class VirtualDisplayManager {
         if state.withLock({ $0.mirroringEnabled }) { return true }
         let noMirror = CGDirectDisplayID(kCGNullDirectDisplay)
         if CGDisplayMirrorsDisplay(id) != noMirror { return true }
-        guard case .online(let ids) = queryDisplays() else { return false }
+        guard case .online(let ids) = Self.queryDisplays() else { return false }
         return ids.contains { CGDisplayMirrorsDisplay($0) == id }
     }
 
@@ -397,7 +397,7 @@ class VirtualDisplayManager {
         }
 
         let physicalIDs: [CGDirectDisplayID]
-        switch queryDisplays() {
+        switch Self.queryDisplays() {
         case .unavailable(let error):
             // Fail closed: an enumeration failure is not evidence that the
             // Mac is headless.
@@ -472,7 +472,7 @@ class VirtualDisplayManager {
         }
 
         let ids: [CGDirectDisplayID]
-        switch queryDisplays() {
+        switch Self.queryDisplays() {
         case .unavailable(let error):
             debugLog("verifyDisplayRegistered: CGGetOnlineDisplayList failed with \(error)")
             return false
@@ -549,10 +549,36 @@ class VirtualDisplayManager {
         // destroy(), so the offline poll below has to come after the release.
         retired.release()
 
-        if waitUntilOffline(retired.id) {
+        let id = retired.id
+        Self.observeTeardownOffline(
+            wait: { Self.waitUntilOffline(id) },
+            log: { offline in Self.logTeardown(id: id, offline: offline) }
+        )
+    }
+
+    /// The offline poll only reports what WindowServer did after the display
+    /// reference was released; it is not part of the teardown itself. On the
+    /// main thread (stop/quit/teardown) it must not block the UI for up to
+    /// `offlineTimeout`, so the bounded wait is dispatched to a utility queue.
+    /// Off-main callers (display creation, deinit) keep the synchronous wait.
+    static func observeTeardownOffline(
+        wait: @escaping () -> Bool,
+        log: @escaping (Bool) -> Void
+    ) {
+        if Thread.isMainThread {
+            DispatchQueue.global(qos: .utility).async {
+                log(wait())
+            }
+        } else {
+            log(wait())
+        }
+    }
+
+    private static func logTeardown(id: CGDirectDisplayID, offline: Bool) {
+        if offline {
             debugLog("🗑️  Virtual display destroyed")
         } else {
-            debugLog("🗑️  Virtual display released, but display \(retired.id) is still online")
+            debugLog("🗑️  Virtual display released, but display \(id) is still online")
             debugLog("⚠️  A display that has entered a configuration transaction cannot be removed until the process exits — restart to clear it")
         }
     }
@@ -560,10 +586,10 @@ class VirtualDisplayManager {
     /// Nothing public can force a still-online display out, so this only
     /// observes. Returns false when the display is still present, and also when
     /// the enumeration itself failed: both mean "removal not confirmed".
-    private func waitUntilOffline(_ id: CGDirectDisplayID) -> Bool {
+    private static func waitUntilOffline(_ id: CGDirectDisplayID) -> Bool {
         let deadline = Date().addingTimeInterval(Self.offlineTimeout)
         while true {
-            switch queryDisplays() {
+            switch Self.queryDisplays() {
             case .online(let ids) where !ids.contains(id):
                 return true
             case .online:
