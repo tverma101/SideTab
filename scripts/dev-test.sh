@@ -43,20 +43,13 @@ echo "  OK"
 # 3. Build Android
 echo "[3/5] Building Android..."
 cd "$ROOT_DIR/AndroidClient"
-if [ -z "${JAVA_HOME:-}" ] && [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
-    export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/android_env.sh"
+if ! sidescreen_configure_java; then
+    echo "❌ Compatible JDK 17–21 not found. Set JAVA_HOME or install Android Studio." >&2
+    exit 1
 fi
-if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
-    if [ -x "/usr/libexec/java_home" ]; then
-        detected_java_home=$(/usr/libexec/java_home 2>/dev/null || true)
-        if [ -x "$detected_java_home/bin/java" ]; then
-            export JAVA_HOME="$detected_java_home"
-        fi
-    fi
-fi
-if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ] && [ -d "$HOME/Library/Android/sdk" ]; then
-    export ANDROID_SDK_ROOT="$HOME/Library/Android/sdk"
-fi
+sidescreen_configure_android_sdk
 ./gradlew assembleDebug -q
 APK="$ROOT_DIR/AndroidClient/app/build/outputs/apk/debug/app-debug.apk"
 echo "  OK"
@@ -91,7 +84,7 @@ echo "  App: $APP_DIR"
 echo "  Open SideTab on your tablet"
 echo "======================================="
 echo ""
-read -p "Test result? [y=OK / n=failed]: " RESULT
+read -r -p "Test result? [y=OK / n=failed]: " RESULT || RESULT=""
 
 pkill -x SideScreen 2>/dev/null || true
 

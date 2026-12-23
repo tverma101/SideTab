@@ -28,19 +28,13 @@ fi
 # 2. Build and verify local release artifacts
 echo "[2/3] Building release artifacts..."
 cd "$ROOT_DIR/AndroidClient"
-if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ] && [ -d "$HOME/Library/Android/sdk" ]; then
-    export ANDROID_SDK_ROOT="$HOME/Library/Android/sdk"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/android_env.sh"
+if ! sidescreen_configure_java; then
+    echo "❌ Compatible JDK 17–21 not found. Set JAVA_HOME or install Android Studio." >&2
+    exit 1
 fi
-if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
-    if [ -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]; then
-        export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-    elif [ -x "/usr/libexec/java_home" ]; then
-        detected_java_home=$(/usr/libexec/java_home 2>/dev/null || true)
-        if [ -x "$detected_java_home/bin/java" ]; then
-            export JAVA_HOME="$detected_java_home"
-        fi
-    fi
-fi
+sidescreen_configure_android_sdk
 ./gradlew assembleRelease
 APK="$ROOT_DIR/AndroidClient/app/build/outputs/apk/release/app-release.apk"
 if [ ! -f "$APK" ]; then
