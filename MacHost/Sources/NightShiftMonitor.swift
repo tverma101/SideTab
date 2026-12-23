@@ -228,6 +228,7 @@ final class NightShiftMirror {
     private let isEnabled: () -> Bool
     private let releaseGrace: TimeInterval
     private var pendingRelease: DispatchWorkItem?
+    private var releaseGeneration: UInt64 = 0
     private var restoreRetry: Timer?
     /// Consecutive failed hand-backs in the current retry streak. Drives the
     /// exponential backoff in `restoreRetryDelay(failureCount:)`; reset to 0
@@ -333,9 +334,18 @@ final class NightShiftMirror {
         guard let active = activeClientGeneration, sessionGeneration >= active else { return }
         clientIsConnected = false
         activeClientGeneration = nil
-        guard isMirroring, pendingRelease == nil else { return }
+        guard isMirroring else { return }
+        // A reconnect followed by another disconnect before the first grace
+        // timer fires must get a full grace window of its own; otherwise the
+        // replacement client's tablet is handed back almost immediately.
+        pendingRelease?.cancel()
+        releaseGeneration &+= 1
+        let generation = releaseGeneration
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.releaseAfterGrace() }
+            MainActor.assumeIsolated {
+                guard let self, self.releaseGeneration == generation else { return }
+                self.releaseAfterGrace()
+            }
         }
         pendingRelease = work
         DispatchQueue.main.asyncAfter(deadline: .now() + releaseGrace, execute: work)
@@ -343,6 +353,7 @@ final class NightShiftMirror {
 
     private func releaseAfterGrace() {
         pendingRelease = nil
+        releaseGeneration &+= 1
         if clientIsConnected {
             // The session is still alive for the reconnected/replacement
             // endpoint. Keep monitor/reconciliation running and let the
@@ -368,6 +379,7 @@ final class NightShiftMirror {
     func releaseNow() {
         pendingRelease?.cancel()
         pendingRelease = nil
+        releaseGeneration &+= 1
         clientIsConnected = false
         activeClientGeneration = nil
         if isMirroring {

@@ -734,6 +734,47 @@ final class NightShiftTabletFilterTests: XCTestCase {
         }
     }
 
+    func testSecondDisconnectBeforeGraceGetsAFullGraceWindow() {
+        MainActor.assumeIsolated {
+            let original = EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2)
+            let tablet = FakeSamsungTablet(original, serial: "R52")
+            let store = makeStore()
+            let filter = makeFilter(tablet, store)
+            let reading = NightShiftReading(active: true, automaticScheduleEnabled: true, strength: 0.883, kelvin: 3_028)
+            let mirror = NightShiftMirror(
+                monitor: NightShiftMonitor(pollS: 60, probe: { reading }),
+                filter: filter,
+                isEnabled: { true },
+                releaseGrace: 1.0
+            )
+            connectUSB(mirror, generation: 1)
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.panelLevel, 9)
+
+            let firstDisconnect = Date()
+            mirror.clientDisconnected(sessionGeneration: 1)
+            connectUSB(mirror, generation: 2)
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            RunLoop.current.run(until: firstDisconnect.addingTimeInterval(0.2))
+            let secondDisconnect = Date()
+            mirror.clientDisconnected(sessionGeneration: 2)
+
+            // The first grace timer would fire at firstDisconnect + 1.0 s; the
+            // second disconnect must own a fresh 1.0 s window from its own time.
+            RunLoop.current.run(until: firstDisconnect.addingTimeInterval(1.05))
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.panelLevel, 9, "second disconnect must not release before its own grace window")
+            XCTAssertNotNil(store.snapshot(for: "R52"))
+
+            RunLoop.current.run(until: secondDisconnect.addingTimeInterval(1.1))
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.settings, original)
+            XCTAssertNil(tablet.panelLevel)
+            XCTAssertNil(store.snapshot(for: "R52"))
+            mirror.releaseNow()
+        }
+    }
+
     func testMirrorGraceHandsBackPreviousTabletWhenReplacementReconnects() async {
         await MainActor.run {
             let previousOriginal = EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2)
