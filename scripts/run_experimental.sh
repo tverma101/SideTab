@@ -90,9 +90,9 @@ ditto --rsrc --extattr --qtn "$SOURCE_APP" "$STAGED_APP"
 # Re-sign with a requirement scoped to the experimental identity, mirroring what
 # sign_mac_app.sh does for the live app. Without this the ad-hoc signature's
 # CDHash changes on every rebuild and macOS forgets the Screen Recording grant.
-IDENTITY="${SIDESCREEN_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*Apple Development.*\)"/\1/p' | head -1)}"
+IDENTITY="${SIDESCREEN_CODESIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
-    echo "No codesigning identity found; falling back to ad-hoc." >&2
+    echo "No explicit SIDESCREEN_CODESIGN_IDENTITY; using ad-hoc signing." >&2
     IDENTITY="-"
 fi
 ENTITLEMENTS="$ROOT_DIR/MacHost/SideScreen.entitlements"
