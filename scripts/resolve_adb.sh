@@ -21,12 +21,10 @@ sidescreen_resolve_adb() {
         return $?
     fi
 
-    local sdk_roots=()
-    [[ -n "${ANDROID_HOME:-}" ]] && sdk_roots+=("$ANDROID_HOME")
-    [[ -n "${ANDROID_SDK_ROOT:-}" && "${ANDROID_SDK_ROOT:-}" != "${ANDROID_HOME:-}" ]] && sdk_roots+=("$ANDROID_SDK_ROOT")
-    [[ -d "$HOME/Library/Android/sdk" ]] && sdk_roots+=("$HOME/Library/Android/sdk")
-
-    for sdk_root in "${sdk_roots[@]}"; do
+    # Iterate explicit candidates instead of an array: bash 3.2 (the default
+    # /bin/bash on macOS) treats an empty "${array[@]}" as unbound under set -u.
+    for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
+        [[ -n "$sdk_root" ]] || continue
         candidate="$sdk_root/platform-tools/adb"
         if [[ -x "$candidate" ]]; then
             printf '%s\n' "$candidate"
