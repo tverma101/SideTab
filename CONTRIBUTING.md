@@ -17,7 +17,7 @@ Before starting substantial work, read [`docs/PROJECT_STATUS.md`](docs/PROJECT_S
 ### Android
 
 - Android Studio or an equivalent Android SDK setup
-- Java 11+; JDK 17 is recommended for current Android tooling
+- JDK 17–21 (required by the Android Gradle Plugin and supported by the Gradle wrapper)
 - Android SDK 34 for the current project configuration
 - A real Android device for codec, panel-refresh, stylus, USB, brightness, and lifecycle validation
 
