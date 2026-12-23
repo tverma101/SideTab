@@ -97,14 +97,18 @@ if [ -z "$IDENTITY" ]; then
 fi
 ENTITLEMENTS="$ROOT_DIR/MacHost/SideScreen.entitlements"
 REQ="=designated => identifier \"$EXP_BUNDLE_ID\" and info[CFBundleName] = \"$EXP_NAME\""
-if [ "$IDENTITY" = "-" ]; then
-    codesign --force --sign - --timestamp=none -r "$REQ" "$STAGED_APP"
+if [ -f "$ENTITLEMENTS" ]; then
+    if ! codesign --force --sign "$IDENTITY" --timestamp=none -r "$REQ" \
+        --entitlements "$ENTITLEMENTS" "$STAGED_APP"; then
+        if [ "$IDENTITY" = "-" ]; then
+            exit 1
+        fi
+        echo "Signing with $IDENTITY failed; falling back to ad-hoc." >&2
+        codesign --force --sign - --timestamp=none -r "$REQ" \
+            --entitlements "$ENTITLEMENTS" "$STAGED_APP"
+    fi
 else
     codesign --force --sign "$IDENTITY" --timestamp=none -r "$REQ" "$STAGED_APP"
-fi
-if [ -f "$ENTITLEMENTS" ]; then
-    codesign --force --sign "$IDENTITY" --timestamp=none --entitlements "$ENTITLEMENTS" "$STAGED_APP" 2>/dev/null \
-        || codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$STAGED_APP"
 fi
 codesign --verify --deep --strict "$STAGED_APP" && echo "    signature valid"
 
