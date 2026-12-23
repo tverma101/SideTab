@@ -268,16 +268,17 @@ class VideoEncoder {
         // bounded-frame-size profile that keeps encode time flat under motion
         // (the old gamingBoost overrides were no-ops once Quality took over
         // rate control — audit Entry S).
+        let safeFrameRate = max(1, min(frameRate, 240))
         let initialConfig = SessionConfig(
             bitrateMbps: bitrateMbps,
             quality: gamingBoost ? "ultralow" : quality,
             gamingBoost: gamingBoost,
-            frameRate: frameRate
+            frameRate: safeFrameRate
         )
         stateLock.withLock { $0.config = initialConfig }
         self.maxBitrateMbps = maxBitrateMbps.map { max(Self.bitrateFloorMbps, $0) }
         self.wireless = wireless
-        self.hdrEnabled = HDRConverter.enabled
+        self.hdrEnabled = HDRConverter.isSessionEnabled
         let initialSession = makeConfiguredSession(for: initialConfig)
         sessionLock.withLock {
             $0 = initialSession
@@ -640,7 +641,7 @@ class VideoEncoder {
         }
 
         let config = snapshot.config
-        let duration = CMTime(value: 1, timescale: CMTimeScale(config.frameRate))
+        let duration = CMTime(value: 1, timescale: CMTimeScale(clamping: max(1, config.frameRate)))
         let frameProperties: CFDictionary? = shouldForceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil

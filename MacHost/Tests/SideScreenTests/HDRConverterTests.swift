@@ -5,6 +5,11 @@ import XCTest
 /// Locks the HDR transfer-function contract: a PQ container is full 0..1023,
 /// SDR white lands on 100 nits, and the two planes use one range convention.
 final class HDRConverterTests: XCTestCase {
+    override func tearDown() {
+        HDRConverter.resetSessionForTest()
+        super.tearDown()
+    }
+
     /// ST 2084 EOTF, the exact inverse of HDRConverter.pqSignal.
     private func pqNits(_ signal: Double) -> Double {
         let m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0
@@ -107,6 +112,17 @@ final class HDRConverterTests: XCTestCase {
     // MARK: - Signalling contract
 
     func testPQIsNotSignalledWhenHDRIsDisabled() {
+        let key = "SideScreen_exp_hdr"
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(false, forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        XCTAssertFalse(HDRConverter.ensureSetup(width: 1920, height: 1080))
         XCTAssertFalse(HDRConverter.isTenBitPQActive(width: 1920, height: 1080))
     }
 

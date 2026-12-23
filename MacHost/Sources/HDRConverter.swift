@@ -156,7 +156,7 @@ enum HDRConverter {
     /// A stale pool size still reports true because convert() resizes the pool
     /// on demand; a pool whose allocation failed reports false.
     static func isTenBitPQActive(width: Int, height: Int) -> Bool {
-        guard setupEnabled.withLock({ $0 }), enabled else { return false }
+        guard setupEnabled.withLock({ $0 }) else { return false }
         switch poolLock.withLock({ $0.geometry }) {
         case .unbuilt:
             return true
@@ -172,14 +172,26 @@ enum HDRConverter {
 
     // MARK: - Setup
 
-    /// Warm the LUTs and size the pool. The LUTs are size-independent and are
-    /// built once; the pool is NOT size-independent, so it is rebuilt whenever
-    /// the requested geometry differs from the current pool's geometry.
-    static func ensureSetup(width: Int, height: Int) {
+    /// Samples the HDR preference for a new session and, when enabled, warms
+    /// the LUTs and sizes the pool. Returns the sampled session flag so the
+    /// capture pipeline and the encoder agree on whether frames are converted.
+    @discardableResult
+    static func ensureSetup(width: Int, height: Int) -> Bool {
         // LUTs and the enabled flag are built/sampled once here, at session
         // setup. `convert` must not re-read defaults or rebuild tables per
         // frame.
-        setupEnabled.withLock { $0 = enabled }
+        let isEnabled = enabled
+        setupEnabled.withLock { $0 = isEnabled }
+        guard isEnabled else { return false }
+        ensurePool(width: width, height: height)
+        return true
+    }
+
+    /// Sizes the pool for the session's cached HDR flag without re-reading
+    /// defaults. Restarts call this so a mid-session preference toggle cannot
+    /// desynchronise capture conversion from the encoder's VUI.
+    static func ensurePool(width: Int, height: Int) {
+        guard setupEnabled.withLock({ $0 }) else { return }
         buildLUTsIfNeeded()
         let geometry: PoolGeometry? = poolLock.withLock { state -> PoolGeometry? in
             pruneRetired(&state)
@@ -190,6 +202,20 @@ enum HDRConverter {
         if let geometry {
             debugLog("HDRConverter: pool \(width)x\(height) (\(geometry)), LUTs ready")
         }
+    }
+
+    /// The HDR flag sampled by the most recent `ensureSetup`. VideoEncoder
+    /// uses this instead of re-reading defaults so its lease tracking matches
+    /// the capture pipeline's session-cached decision.
+    static var isSessionEnabled: Bool {
+        setupEnabled.withLock { $0 }
+    }
+
+    /// Test seam: clears the session-sampled flag and pool so tests cannot
+    /// leak HDR session state into one another.
+    static func resetSessionForTest() {
+        setupEnabled.withLock { $0 = false }
+        releasePool()
     }
 
     private static func buildLUTsIfNeeded() {
