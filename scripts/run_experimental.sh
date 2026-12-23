@@ -99,7 +99,7 @@ if [ -z "$IDENTITY" ]; then
     echo "No Apple Development identity found; falling back to ad-hoc." >&2
     IDENTITY="-"
 else
-    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' /usr/bin/security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
         echo "Login keychain is locked or unavailable; unlock it first:" >&2
         echo "  security unlock-keychain ~/Library/Keychains/login.keychain-db" >&2
         echo "Or set SIDESCREEN_CODESIGN_IDENTITY=- for an ad-hoc build." >&2

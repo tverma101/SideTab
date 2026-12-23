@@ -26,7 +26,7 @@ fi
 if [ -n "$SIGNING_IDENTITY" ]; then
     # Avoid a surprise Keychain prompt if the login keychain is locked. Do not
     # kill codesign/SecurityAgent if a prompt does appear; let the user answer it.
-    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' /usr/bin/security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
         echo "  Login keychain is locked or unavailable; unlock it first:" >&2
         echo "    security unlock-keychain ~/Library/Keychains/login.keychain-db" >&2
         echo "  Or set SIDESCREEN_CODESIGN_IDENTITY=- for an ad-hoc build." >&2
