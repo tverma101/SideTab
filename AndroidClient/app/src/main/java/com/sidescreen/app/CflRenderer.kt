@@ -266,7 +266,13 @@ class CflRenderer {
                 }
                 val t0 = System.nanoTime()
                 try {
-                    if (uploadPlanes(frame.image)) drawFrame()
+                    if (uploadPlanes(frame.image)) {
+                        drawFrame()
+                    } else {
+                        // The stream is not plane-uploadable; stop consuming
+                        // frames instead of spinning until the owner restarts.
+                        running = false
+                    }
                 } catch (e: Exception) {
                     val reason = "render error: ${e.message}"
                     DiagLog.log(TAG, reason)
@@ -344,6 +350,10 @@ class CflRenderer {
             GLES31.glTexSubImage2D(GLES31.GL_TEXTURE_2D, 0, 0, 0, cw, ch, GLES31.GL_RG, GLES31.GL_UNSIGNED_BYTE, uP.buffer)
         } else {
             val vP = planes[2]
+            if (vP.pixelStride != 1) {
+                signalUnavailable("v pixelStride=${vP.pixelStride}")
+                return false
+            }
             GLES31.glActiveTexture(GLES31.GL_TEXTURE1)
             GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, uTex)
             GLES31.glPixelStorei(GLES31.GL_UNPACK_ROW_LENGTH, uP.rowStride)
