@@ -642,7 +642,18 @@ class VideoDecoder(
         // its input slots after a large keyframe; Wi-Fi keeps its latency bound.
         val inputWaitMs = if (wireless) WIRELESS_INPUT_BUFFER_WAIT_MS else WIRED_INPUT_BUFFER_WAIT_MS
         val index = pollInputBuffer(generation, inputWaitMs)
-        if (!isRunning || generation != decoderGeneration || decoder !== codec || Thread.currentThread().isInterrupted) return
+        val stillCurrent = isRunning && generation == decoderGeneration && decoder === codec
+        when (
+            DecoderRecoveryPolicy.polledInputAction(
+                stillCurrent = stillCurrent,
+                interrupted = Thread.currentThread().isInterrupted,
+                returnSlot = { index?.let { returnInputSlot(codec, it, frameTimestamp) } },
+            )
+        ) {
+            DecoderRecoveryPolicy.PolledInputAction.DROP,
+            DecoderRecoveryPolicy.PolledInputAction.RETURN_SLOT -> return
+            DecoderRecoveryPolicy.PolledInputAction.QUEUE -> Unit
+        }
         if (index == null) {
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
