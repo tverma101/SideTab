@@ -12,9 +12,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /** Stores the pairing credential encrypted with an Android Keystore key. */
-class PairedHostStorage(context: Context) {
+class PairedHostStorage(
+    context: Context,
+    prefsName: String = "paired_host",
+    private val keyAlias: String = KEY_ALIAS,
+) {
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("paired_host", Context.MODE_PRIVATE)
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     private val mutationLock = Any()
     private val keyLock = Any()
     private var cachedKey: SecretKey? = null
@@ -288,12 +292,12 @@ class PairedHostStorage(context: Context) {
     private fun key(): SecretKey = synchronized(keyLock) {
         cachedKey?.let { return@synchronized it }
         val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = store.getKey(KEY_ALIAS, null) as? SecretKey
+        val existing = store.getKey(keyAlias, null) as? SecretKey
         val key =
             existing ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
                 init(
                     KeyGenParameterSpec.Builder(
-                        KEY_ALIAS,
+                        keyAlias,
                         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
                     )
                         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -310,8 +314,8 @@ class PairedHostStorage(context: Context) {
         cachedKey = null
         try {
             val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (store.containsAlias(KEY_ALIAS)) {
-                store.deleteEntry(KEY_ALIAS)
+            if (store.containsAlias(keyAlias)) {
+                store.deleteEntry(keyAlias)
             }
         } catch (e: Exception) {
             // Preferences are already durably cleared. Keep this observable so
