@@ -1140,12 +1140,15 @@ class VideoDecoder(
             pendingCodec = initializingCodec
             decoder = null
             initializingCodec = null
-            runCatching { activeCodec?.stop() }
-            runCatching { activeCodec?.release() }
-            if (pendingCodec !== activeCodec) {
-                runCatching { pendingCodec?.stop() }
-                runCatching { pendingCodec?.release() }
-            }
+        }
+        // Stop/release outside codecAccessLock: once decoder is null no new
+        // queueFrame can use the codec, and holding the lock across stop()
+        // would block the socket thread while MediaCodec waits on callbacks.
+        runCatching { activeCodec?.stop() }
+        runCatching { activeCodec?.release() }
+        if (pendingCodec !== activeCodec) {
+            runCatching { pendingCodec?.stop() }
+            runCatching { pendingCodec?.release() }
         }
         decoderThread?.quitSafely()
         decoderThread = null
