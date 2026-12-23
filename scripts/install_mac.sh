@@ -151,7 +151,11 @@ if [ -e "$OLD_TARGET" ]; then
 fi
 
 codesign --verify --deep --strict --verbose=2 "$TARGET_APP"
-"$SCRIPT_DIR/cleanup_old_app_copies.sh" --apply --install-root "$INSTALL_ROOT"
+if [ -x /usr/bin/trash ]; then
+    "$SCRIPT_DIR/cleanup_old_app_copies.sh" --apply --install-root "$INSTALL_ROOT"
+else
+    echo "Note: /usr/bin/trash is unavailable; skipped stale snapshot cleanup." >&2
+fi
 
 echo "Installed current host: $TARGET_APP"
 echo "No previous app snapshot was created."
