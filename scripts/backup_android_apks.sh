@@ -17,17 +17,26 @@ if [[ -z "$SDK_ROOT" && -d "$HOME/Library/Android/sdk" ]]; then
     SDK_ROOT="$HOME/Library/Android/sdk"
 fi
 
-if command -v aapt >/dev/null 2>&1; then
-    AAPT_BIN="$(command -v aapt)"
-else
-    AAPT_BIN="${SDK_ROOT:+$SDK_ROOT/build-tools/35.0.0/aapt}"
-fi
+resolve_sdk_tool() {
+    local tool="$1" latest candidate
+    if command -v "$tool" >/dev/null 2>&1; then
+        command -v "$tool"
+        return 0
+    fi
+    [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/build-tools" ]] || return 0
+    latest="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d \
+        -exec basename {} \; 2>/dev/null \
+        | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 || true)"
+    [[ -n "$latest" ]] || return 0
+    candidate="$SDK_ROOT/build-tools/$latest/$tool"
+    if [[ -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+    fi
+    return 0
+}
 
-if command -v apksigner >/dev/null 2>&1; then
-    APKSIGNER_BIN="$(command -v apksigner)"
-else
-    APKSIGNER_BIN="${SDK_ROOT:+$SDK_ROOT/build-tools/35.0.0/apksigner}"
-fi
+AAPT_BIN="$(resolve_sdk_tool aapt)"
+APKSIGNER_BIN="$(resolve_sdk_tool apksigner)"
 
 timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
 snapshot_dir="$BACKUP_ROOT/$timestamp"
@@ -41,7 +50,7 @@ manifest_path="$snapshot_dir/MANIFEST.txt"
 
 source_sha="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || true)"
 source_branch="$(git -C "$ROOT_DIR" branch --show-current 2>/dev/null || true)"
-source_dirty_count="$(git -C "$ROOT_DIR" status --porcelain=v1 2>/dev/null | wc -l | tr -d ' ')"
+source_dirty_count="$(git -C "$ROOT_DIR" status --porcelain=v1 2>/dev/null | wc -l | tr -d ' ' || true)"
 
 printf '%s\n' \
     'SideScreen Android APK backup' \
@@ -61,17 +70,13 @@ apk_metadata() {
     local sha256 size_bytes package_line cert_digest verified_v2
 
     sha256="$(shasum -a 256 "$apk_path" | awk '{print $1}')"
-    if size_bytes="$(stat -f '%z' "$apk_path" 2>/dev/null)"; then
-        :
-    else
-        size_bytes="$(stat -c '%s' "$apk_path")"
-    fi
+    size_bytes="$(wc -c < "$apk_path" | tr -d ' ')"
 
     package_line='unavailable'
     if [[ -n "$AAPT_BIN" && -x "$AAPT_BIN" ]]; then
         package_line="$("$AAPT_BIN" dump badging "$apk_path" 2>/dev/null \
             | sed -n "s/^package: name='\([^']*\)' versionCode='\([^']*\)' versionName='\([^']*\)'.*$/name=\1 versionCode=\2 versionName=\3/p" \
-            | head -n 1)"
+            | head -n 1 || true)"
         package_line="${package_line:-unavailable}"
     fi
 
@@ -109,7 +114,7 @@ if command -v "$ADB_BIN" >/dev/null 2>&1; then
     if [[ -z "$adb_serial" ]]; then
         # USB first, then a Wi-Fi transport: the pre-install snapshot must
         # capture the on-device APK whether the tablet is tethered or paired.
-        ready_devices="$("$ADB_BIN" devices -l 2>/dev/null | sidescreen_ready_serials)"
+        ready_devices="$("$ADB_BIN" devices -l 2>/dev/null | sidescreen_ready_serials || true)"
         ready_count="$(printf '%s\n' "$ready_devices" | sed '/^$/d' | wc -l | tr -d ' ')"
         if [[ "$ready_count" -gt 1 ]]; then
             echo "warning: multiple ADB devices found; backing up the first. Set SIDESCREEN_ADB_SERIAL to choose one." >&2
@@ -120,17 +125,17 @@ if command -v "$ADB_BIN" >/dev/null 2>&1; then
     if [[ -n "$adb_serial" ]]; then
         adb_device=("$ADB_BIN" -s "$adb_serial")
         installed_path="$("${adb_device[@]}" shell pm path "$PACKAGE_NAME" 2>/dev/null \
-            | sed -n 's/^package://p' | tr -d '\r' | head -n 1)"
+            | sed -n 's/^package://p' | tr -d '\r' | head -n 1 || true)"
         if [[ -n "$installed_path" ]]; then
             installed_destination="$snapshot_dir/installed-base.apk"
             "${adb_device[@]}" pull "$installed_path" "$installed_destination" >/dev/null
             apk_metadata 'installed-base.apk' 'installed-device' "$installed_destination"
 
-            device_model="$("${adb_device[@]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r' | head -n 1)"
-            device_android="$("${adb_device[@]}" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r' | head -n 1)"
-            device_sdk="$("${adb_device[@]}" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' | head -n 1)"
+            device_model="$("${adb_device[@]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+            device_android="$("${adb_device[@]}" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+            device_sdk="$("${adb_device[@]}" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' | head -n 1 || true)"
             package_state="$("${adb_device[@]}" shell dumpsys package "$PACKAGE_NAME" 2>/dev/null | tr -d '\r' \
-                | rg -m 6 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)"
+                | grep -E -m 6 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)"
             printf '\n[installed_device]\nserial=%s\nmodel=%s\nandroid_release=%s\napi=%s\npackage_path=%s\n%s\n' \
                 "$adb_serial" "${device_model:-unknown}" "${device_android:-unknown}" "${device_sdk:-unknown}" "$installed_path" "$package_state" \
                 >> "$manifest_path"
