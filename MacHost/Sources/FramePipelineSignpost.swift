@@ -18,10 +18,14 @@ import os
 ///   3. `VTCompressionSessionEncodeFrame` (the hardware encoder's submit path)
 ///   4. the VideoToolbox output callback, where Annex-B framing happens
 ///
-/// Cost when no trace is being recorded is a few nanoseconds per interval:
-/// `OSSignposter` returns a nil `SignpostID` and the begin/end calls are
-/// no-ops. Intervals are only emitted when the subsystem is enabled, so this
-/// does not add work to the frame path in normal operation.
+/// Cost when no trace is being recorded is not zero: on macOS 27 / Apple
+/// silicon `OSSignposter.isEnabled` is true by default, and one begin/end
+/// interval pair measures ~1 µs (~4 µs for the four intervals on a frame,
+/// ~0.02% of a 16.7 ms budget). The earlier "few nanoseconds / no-op" claim
+/// was wrong. Intervals whose begin and end can overlap (`encodeQueueHop`,
+/// `vtOutputCallback`) must pass a unique `OSSignpostID`: the default
+/// `.exclusive` ID is only valid when at most one interval with that name
+/// is in flight.
 ///
 /// Record a trace with:
 ///   xcrun xctrace record --template 'Time Profiler' \

@@ -444,6 +444,76 @@ final class CaptureResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(after[0], 77)
     }
 
+    func testPatternSignatureInvalidatesOnKindChange() throws {
+        PatternInjector.releaseCachedPattern()
+        PatternInjector.resetSessionLogging()
+        defer {
+            PatternInjector.releaseCachedPattern()
+            PatternInjector.resetSessionLogging()
+        }
+        let color = try make420VideoBuffer(width: 64, height: 32, yValue: 0, cb: 0, cr: 0)
+        PatternInjector.fill(color, kind: "color")
+        let gradient = try make420VideoBuffer(width: 64, height: 32, yValue: 0, cb: 0, cr: 0)
+        PatternInjector.fill(gradient, kind: "gradient")
+        XCTAssertNotEqual(try yPlaneBytes(color), try yPlaneBytes(gradient),
+                          "a kind change must not reuse the previous pre-render")
+    }
+
+    func testPatternSignatureInvalidatesOnRangeChange() throws {
+        PatternInjector.releaseCachedPattern()
+        PatternInjector.resetSessionLogging()
+        defer {
+            PatternInjector.releaseCachedPattern()
+            PatternInjector.resetSessionLogging()
+        }
+        let video = try make420VideoBuffer(width: 64, height: 32, yValue: 0, cb: 0, cr: 0)
+        PatternInjector.fill(video, kind: "gradient")
+        var full: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, 64, 32,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &full
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let fullBuffer = try XCTUnwrap(full)
+        PatternInjector.fill(fullBuffer, kind: "gradient")
+        XCTAssertNotEqual(try yPlaneBytes(video), try yPlaneBytes(fullBuffer),
+                          "video-range and full-range pre-renders must not share a cache entry")
+    }
+
+    func testEncoderReleasesExplicitHDRLeaseWhenSessionIsSuspended() throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.bool(forKey: "SideScreen_exp_hdr")
+        defer {
+            defaults.set(previous, forKey: "SideScreen_exp_hdr")
+            HDRConverter.releasePool()
+        }
+        defaults.set(true, forKey: "SideScreen_exp_hdr")
+        HDRConverter.releasePool()
+        HDRConverter.ensureSetup(width: 32, height: 16)
+        let source = try make420VideoBuffer(width: 32, height: 16, yValue: 128, cb: 128, cr: 128)
+        let converted = try XCTUnwrap(HDRConverter.convertWithLease(source))
+        let baseline = HDRConverter.poolSnapshotForTest()
+        let encoder = VideoEncoder(
+            width: 32,
+            height: 16,
+            codec: .hevc,
+            bitrateMbps: 20,
+            quality: "ultralow",
+            frameRate: 30
+        )
+        encoder.suspend()
+        encoder.encode(
+            pixelBuffer: converted.buffer,
+            presentationTimeStamp: CMTime(value: 1, timescale: 60),
+            hdrLeaseID: converted.leaseID
+        )
+        let after = HDRConverter.poolSnapshotForTest()
+        XCTAssertEqual(after.leaseCount, baseline.leaseCount - 1,
+                       "a suspended session must release the caller-supplied lease")
+        XCTAssertEqual(after.freeCount, baseline.freeCount + 1)
+    }
+
     // MARK: - VirtualDisplayManager refresh ceiling
 
     func testVirtualDisplayRefreshCeilingIs240() throws {

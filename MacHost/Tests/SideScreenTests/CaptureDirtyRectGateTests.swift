@@ -21,6 +21,22 @@ final class CaptureDirtyRectGateTests: XCTestCase {
         XCTAssertNil(ScreenCapture.frameStatus(nil))
     }
 
+    func testFrameStatusIgnoresNonNumericValue() throws {
+        let sample = try makeSampleBuffer(dirtyRects: dictionaryArray([]))
+        let attachments = try XCTUnwrap(CaptureDirtyRectGate.attachments(for: sample) as? NSMutableDictionary)
+        attachments.setObject("complete", forKey: SCStreamFrameInfo.status.rawValue as NSString)
+        XCTAssertNil(ScreenCapture.frameStatus(attachments))
+    }
+
+    func testDirtyRectsLookupMatchesSwiftStringKey() throws {
+        let sample = try makeSampleBuffer(dirtyRects: dictionaryArray([]))
+        let attachments = try XCTUnwrap(CaptureDirtyRectGate.attachments(for: sample) as? NSMutableDictionary)
+        // A Swift String key bridges to the same CFString the gate looks up.
+        attachments.removeObject(forKey: SCStreamFrameInfo.dirtyRects.rawValue as NSString)
+        attachments[SCStreamFrameInfo.dirtyRects.rawValue] = [] as NSArray
+        XCTAssertEqual(CaptureDirtyRectGate.frameHasChanges(attachments), false)
+    }
+
     func testSkipsOnlyExplicitlyCleanFrames() {
         XCTAssertTrue(
             CaptureDirtyRectGate.shouldSkip(

@@ -144,7 +144,6 @@ enum DitherPass {
         let p = yb.assumingMemoryBound(to: UInt8.self)
         let ampMaxQ = knobs.ampMax * 16
         let kQ = knobs.kQ16
-        let b = bayer
         let budgetNs = Int64(knobs.budgetUs) * 1000
         let t0 = Int64(DispatchTime.now().uptimeNanoseconds)
         // Row padding is never read (x < w) and never snapshotted. Scratch is
@@ -156,59 +155,66 @@ enum DitherPass {
         }
         // Operate on the statics directly: a `var copy = scratchRing` would
         // copy-on-write on first mutation and allocate per frame anyway.
+        // Hoist the array accesses into unsafe pointers once per frame: the
+        // per-pixel pass is the only Swift loop in the pipeline, and bounds /
+        // exclusivity checks on the static arrays dominated it. Row copies
+        // use memcpy instead of byte loops.
+        bayer.withUnsafeBufferPointer { bayer in
+            scratchRing.withUnsafeMutableBufferPointer { ring in
+                scratchRow.withUnsafeMutableBufferPointer { rowBuf in
+                    guard let ringBasePtr = ring.baseAddress,
+                          let rowPtr = rowBuf.baseAddress,
+                          let bayerBase = bayer.baseAddress else { return }
+                    for y in 0..<h {
+                        if y & 63 == 0 && DispatchTime.now().uptimeNanoseconds - UInt64(t0) > UInt64(budgetNs) {
+                            break  // time-boxed: photo frames degrade gracefully, no drops
+                        }
+                        let row = p + y * rowBytes
+                        let ringRow = ringBasePtr + (y & (sourceRingRows - 1)) * w
+                        let byRow = (y & 7) * 8
+                        // Row pre-check: sample both axes against pristine source pixels.
+                        // Flat rows still update sourceRing so later non-flat rows never
+                        // compare against stale or zeroed ring entries.
+                        var rowFlat = true
+                        for s in 0..<8 {
+                            let sx = (s * 2 + 1) * w / 16
+                            let v = Int(row[sx])
+                            let vy = y >= windowPx ? Int(ringRow[sx]) : v
+                            let left = sx >= windowPx ? sx - windowPx : 0
+                            if v - Int(row[left]) != 0 || v - vy != 0 {
+                                rowFlat = false
+                                break
+                            }
+                        }
+                        if rowFlat {
+                            memcpy(ringRow, row, w)
+                            continue
+                        }
 
-        for y in 0..<h {
-            if y & 63 == 0 && DispatchTime.now().uptimeNanoseconds - UInt64(t0) > UInt64(budgetNs) {
-                break  // time-boxed: photo frames degrade gracefully, no drops
-            }
-            let row = y * rowBytes
-            let ringBase = (y & (sourceRingRows - 1)) * w
-            let byRow = (y & 7) * 8
-            // Row pre-check: sample both axes against pristine source pixels.
-            // Flat rows still update sourceRing so later non-flat rows never
-            // compare against stale or zeroed ring entries.
-            var rowFlat = true
-            for s in 0..<8 {
-                let sx = (s * 2 + 1) * w / 16
-                let v = Int(p[row + sx])
-                let vy = y >= windowPx ? Int(scratchRing[ringBase + sx]) : v
-                if v - Int(p[row + max(0, sx - windowPx)]) != 0 || v - vy != 0 {
-                    rowFlat = false
-                    break
+                        // Snapshot the pristine row, then one fused measure+apply pass.
+                        // `vx` reads the snapshot (never the plane being written) and
+                        // `vy` reads ring slot `y & 7`, which still holds row y-8.
+                        memcpy(rowPtr, row, w)
+                        for x in 0..<w {
+                            let v = Int(rowPtr[x])
+                            let vx = Int(rowPtr[x >= windowPx ? x - windowPx : 0])
+                            let vy = y >= windowPx ? Int(ringRow[x]) : v
+                            let dx = abs(v - vx)
+                            let dy = abs(v - vy)
+                            let range = dx > dy ? dx : dy
+                            let ampQ = min((range * kQ) / windowPx, ampMaxQ)
+                            if ampQ == 0 { continue }  // flat: no noise
+                            // noise = amp * (bayer/31.5 - 1)  in 1/16-LSB fixed point:
+                            //   nQ = ampQ * (b*2 - 63);  noise_LSB = nQ / (16 * 63)
+                            //   exact divisor 1008; approximated by *65>>16 (0.02% error)
+                            let nQ = ampQ * (bayerBase[byRow + (x & 7)] * 2 - 63)
+                            var nv = v + ((nQ * 65 + 32768) >> 16)  // round-to-nearest
+                            if nv < 0 { nv = 0 } else if nv > 255 { nv = 255 }
+                            row[x] = UInt8(nv)
+                        }
+                        memcpy(ringRow, rowPtr, w)
+                    }
                 }
-            }
-            if rowFlat {
-                for x in 0..<w {
-                    scratchRing[ringBase + x] = p[row + x]
-                }
-                continue
-            }
-
-            // Snapshot the pristine row, then one fused measure+apply pass.
-            // `vx` reads the snapshot (never the plane being written) and
-            // `vy` reads ring slot `y & 7`, which still holds row y-8.
-            for x in 0..<w {
-                scratchRow[x] = p[row + x]
-            }
-            for x in 0..<w {
-                let v = Int(scratchRow[x])
-                let vx = Int(scratchRow[max(0, x - windowPx)])
-                let vy = y >= windowPx ? Int(scratchRing[ringBase + x]) : v
-                let dx = abs(v - vx)
-                let dy = abs(v - vy)
-                let range = dx > dy ? dx : dy
-                let ampQ = min((range * kQ) / windowPx, ampMaxQ)
-                if ampQ == 0 { continue }  // flat: no noise
-                // noise = amp * (bayer/31.5 - 1)  in 1/16-LSB fixed point:
-                //   nQ = ampQ * (b*2 - 63);  noise_LSB = nQ / (16 * 63)
-                //   exact divisor 1008; approximated by *65>>16 (0.02% error)
-                let nQ = ampQ * (b[byRow + (x & 7)] * 2 - 63)
-                var nv = v + ((nQ * 65 + 32768) >> 16)  // round-to-nearest
-                if nv < 0 { nv = 0 } else if nv > 255 { nv = 255 }
-                p[row + x] = UInt8(nv)
-            }
-            for x in 0..<w {
-                scratchRing[ringBase + x] = scratchRow[x]
             }
         }
         return true

@@ -183,6 +183,30 @@ final class DitherPassTests: XCTestCase {
         XCTAssertFalse(DitherPass.apply(created))
     }
 
+    func testSmallAndNonMultipleOfEightDimensionsStayInBounds() throws {
+        for (w, h) in [(8, 8), (16, 9), (24, 17)] {
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, w, h,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+                &buffer
+            )
+            XCTAssertEqual(status, kCVReturnSuccess)
+            let created = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(created, [])
+            let y = CVPixelBufferGetBaseAddressOfPlane(created, 0)!.assumingMemoryBound(to: UInt8.self)
+            let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(created, 0)
+            for row in 0..<h {
+                for x in 0..<w {
+                    y[row * rowBytes + x] = UInt8((x * 37 + row * 53) & 0xFF)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(created, [])
+            XCTAssertTrue(DitherPass.apply(created), "\(w)x\(h) must stay in bounds")
+        }
+    }
+
     func testKnobBoundsAreSafe() {
         UserDefaults.standard.set(1_000_000, forKey: "SideScreen_exp_ditherK")
         XCTAssertLessThanOrEqual(DitherPass.kQ16, 4096)

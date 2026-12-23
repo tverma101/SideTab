@@ -175,6 +175,9 @@ enum HDRConverter {
     /// Samples the HDR preference for a new session and, when enabled, warms
     /// the LUTs and sizes the pool. Returns the sampled session flag so the
     /// capture pipeline and the encoder agree on whether frames are converted.
+    /// A pool that could not be allocated disables HDR for the whole session
+    /// (capture stops converting and the encoder does not signal PQ) instead
+    /// of skipping every frame forever; the next session retries the pool.
     @discardableResult
     static func ensureSetup(width: Int, height: Int) -> Bool {
         // LUTs and the enabled flag are built/sampled once here, at session
@@ -184,6 +187,11 @@ enum HDRConverter {
         setupEnabled.withLock { $0 = isEnabled }
         guard isEnabled else { return false }
         ensurePool(width: width, height: height)
+        let available = poolLock.withLock { $0.geometry != .unavailable }
+        if !available {
+            setupEnabled.withLock { $0 = false }
+            return false
+        }
         return true
     }
 
@@ -297,15 +305,20 @@ enum HDRConverter {
                 rebuildPool(&state, width: width, height: height)
             }
             // A lease whose output callback never arrived (session invalidated
-            // mid-flight) would otherwise wedge the pool permanently.
-            let expired = state.leases.filter { now &- $0.value.startedNs > leaseDrainNs }
-            for (id, lease) in expired {
-                state.leases.removeValue(forKey: id)
-                state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
-                state.free.append(lease.buffer)
+            // mid-flight) would otherwise wedge the pool permanently. Collect
+            // IDs first instead of `Dictionary.filter`, which allocated a new
+            // dictionary on every frame even when nothing had expired.
+            var expiredIDs: [UInt64] = []
+            for (id, lease) in state.leases where now &- lease.startedNs > leaseDrainNs {
+                expiredIDs.append(id)
             }
-            if !expired.isEmpty {
-                debugLog("HDRConverter: reclaimed \(expired.count) 10-bit buffer(s) with no encode completion")
+            if !expiredIDs.isEmpty {
+                for id in expiredIDs {
+                    guard let lease = state.leases.removeValue(forKey: id) else { continue }
+                    state.leaseIDByBufferID.removeValue(forKey: ObjectIdentifier(lease.buffer.value))
+                    state.free.append(lease.buffer)
+                }
+                debugLog("HDRConverter: reclaimed \(expiredIDs.count) 10-bit buffer(s) with no encode completion")
             }
             guard let buffer = state.free.popLast() else {
                 state.skippedFrames &+= 1

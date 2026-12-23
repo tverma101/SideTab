@@ -583,10 +583,23 @@ class ScreenCapture {
     private let keyframeRequestLock = OSAllocatedUnfairLock(initialState: KeyframeRequestState())
     private static let keyframeRequestThrottleNs: UInt64 = 500_000_000
 
+    /// Cached CFString key: `object(forKey:)` bridges a Swift String to
+    /// NSString on every callback, and the status check runs before any lock
+    /// or signpost on the hottest path (non-complete frames dominate a static
+    /// screen).
+    private static let frameStatusKey = SCStreamFrameInfo.status.rawValue as CFString
+
     static func frameStatus(_ attachments: NSDictionary?) -> SCFrameStatus? {
-        let value = attachments?.object(forKey: SCStreamFrameInfo.status.rawValue)
-        if let status = value as? NSNumber {
-            return SCFrameStatus(rawValue: status.intValue)
+        guard let attachments else { return nil }
+        let dictionary = attachments as CFDictionary
+        let key = Unmanaged.passUnretained(frameStatusKey).toOpaque()
+        guard let rawPointer = CFDictionaryGetValue(dictionary, key) else { return nil }
+        let value = Unmanaged<AnyObject>.fromOpaque(rawPointer).takeUnretainedValue()
+        if CFGetTypeID(value) == CFNumberGetTypeID() {
+            var rawValue: Int = 0
+            if CFNumberGetValue(unsafeBitCast(value, to: CFNumber.self), .nsIntegerType, &rawValue) {
+                return SCFrameStatus(rawValue: rawValue)
+            }
         }
         return value as? SCFrameStatus
     }
@@ -1129,11 +1142,18 @@ class ScreenCapture {
 
     /// Feeds one complete frame into the sampling coordinator (under
     /// `stateLock`) and kicks the single-flight sync when desired != applied
-    /// and any failure backoff has elapsed.
-    private func observeStaticSampling(frameHasChanges: Bool?, keyframeOwed: Bool, generation: UInt64) {
+    /// and any failure backoff has elapsed. `dirtyRectSkip` folds the clean
+    /// frame's skip counter into the same critical section.
+    private func observeStaticSampling(
+        frameHasChanges: Bool?,
+        keyframeOwed: Bool,
+        generation: UInt64,
+        dirtyRectSkip: Bool = false
+    ) {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let shouldSync = stateLock.withLock { state -> Bool in
-            state.samplingCoordinator.observe(
+            if dirtyRectSkip { state.dirtyRectSkips &+= 1 }
+            return state.samplingCoordinator.observe(
                 frameHasChanges: frameHasChanges,
                 keyframeOwed: keyframeOwed,
                 nowNs: nowNs
@@ -1261,8 +1281,17 @@ class ScreenCapture {
                 }
                 return
             }
-            guard self.currentStreamOutput === output,
-                  self.isCurrentGeneration(generation) else { return }
+            // One session-lock snapshot for the output identity, generation
+            // fence and encoder reference: three separate acquisitions used
+            // to guard the same callback.
+            let sessionSnapshot = self.sessionLock.withLock { state -> (current: Bool, encoder: VideoEncoder?) in
+                let current = state.streamOutput === output
+                    && state.isStreaming
+                    && !state.idlePaused
+                    && state.generation == generation
+                return (current, state.encoder)
+            }
+            guard sessionSnapshot.current else { return }
             // Spans the complete-frame callback, which is the only stage
             // this file owns. See FramePipelineSignpost for why.
             let pipelineSignpost = FramePipelineSignpost.captureCallback.beginInterval("frame")
@@ -1348,16 +1377,20 @@ class ScreenCapture {
             // reports a clean frame. requestKeyframe only sets a flag that
             // encode() consumes; returning here drops the post-restart sync
             // frame and the client stays black.
-            let keyframeOwed = self.encoder?.hasPendingKeyframe == true
+            let keyframeOwed = sessionSnapshot.encoder?.hasPendingKeyframe == true
             if !keyframeOwed,
                CaptureDirtyRectGate.shouldSkip(
                 frameHasChanges: frameHasChanges,
                 mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
             ) {
-                self.stateLock.withLock { $0.dirtyRectSkips &+= 1 }
                 // Clean frame: feeds the static-screen step-down timer. The
                 // sync itself is single-flight and off the callback's path.
-                self.observeStaticSampling(frameHasChanges: false, keyframeOwed: false, generation: generation)
+                self.observeStaticSampling(
+                    frameHasChanges: false,
+                    keyframeOwed: false,
+                    generation: generation,
+                    dirtyRectSkip: true
+                )
                 return
             }
 
@@ -1483,7 +1516,10 @@ class ScreenCapture {
                 FrameSkipper.noteSent(hash: skipperDecisionHash)
             }
             let queuedLeaseID = hdrLeaseID
-            let hopSignpost = FramePipelineSignpost.encodeQueueHop.beginInterval("hop")
+            // The capture queue can begin the next hop before the encode
+            // queue ends this one, so overlapping intervals need unique IDs.
+            let hopID = FramePipelineSignpost.encodeQueueHop.makeSignpostID()
+            let hopSignpost = FramePipelineSignpost.encodeQueueHop.beginInterval("hop", id: hopID)
             queue.async {
                 FramePipelineSignpost.encodeQueueHop.endInterval("hop", hopSignpost)
                 // Stamp before validating capture so a concurrently retired frame cannot adopt the next transport.
@@ -1491,7 +1527,12 @@ class ScreenCapture {
                 if self.isCurrentGeneration(generation),
                    self.stateLock.withLock({ $0.acceptingFrames }),
                    let encoder = self.encoder {
-                    encoder.encode(pixelBuffer: frameToEncode.buffer, presentationTimeStamp: pts, transportGeneration: transportGeneration)
+                    encoder.encode(
+                        pixelBuffer: frameToEncode.buffer,
+                        presentationTimeStamp: pts,
+                        transportGeneration: transportGeneration,
+                        hdrLeaseID: queuedLeaseID
+                    )
                 } else if let queuedLeaseID {
                     HDRConverter.release(leaseID: queuedLeaseID)
                 }
@@ -1773,11 +1814,6 @@ class ScreenCapture {
         }
         guard let pause else { return }
         let gen = pause.generation
-        // Release dither scratch on pause. Keep the HDR pool across transient
-        // pauses (it is released on stopStreaming after the encoder is nil'd)
-        // so flaky reconnects do not churn a retired+new 2x pool spike while
-        // the VT session is still live.
-        DitherPass.releaseBuffers()
         stopFrameMonitor()
         // A pause invalidates every liveness signal: the paused stream is
         // stopped and the resumed one is a different object.
@@ -1788,6 +1824,16 @@ class ScreenCapture {
         releaseDisplaySleepAssertion()
         Task {
             await self.stopCapture(pause.stream, label: "idle-pause(gen \(gen))")
+            // Drain the capture queue before releasing dither scratch: the
+            // pass holds its buffer lock for up to its per-frame budget, and
+            // pause is called on the main thread. Keep the HDR pool across
+            // transient pauses (it is released on stopStreaming after the
+            // encoder is nil'd) so flaky reconnects do not churn a
+            // retired+new 2x pool spike while the VT session is still live.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                self.sampleHandlerQueue.async { continuation.resume() }
+            }
+            DitherPass.releaseBuffers()
             if let queue = pause.encodeQueue {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     queue.async { continuation.resume() }
@@ -2392,9 +2438,11 @@ class ScreenCapture {
             replayLeaseID = converted.leaseID
         }
         let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        let buffer = bufferToEncode
+        let leaseID = replayLeaseID
         encodeQueue?.async { [weak self] in
             guard let self else {
-                if let replayLeaseID { HDRConverter.release(leaseID: replayLeaseID) }
+                if let leaseID { HDRConverter.release(leaseID: leaseID) }
                 return
             }
             let transportGeneration = WirelessTransportPressure.currentGeneration
@@ -2402,10 +2450,15 @@ class ScreenCapture {
                 $0.isStreaming && !$0.idlePaused && $0.encoder.map(ObjectIdentifier.init) == expectedEncoderID
             }),
                   self.stateLock.withLock({ $0.acceptingFrames }) else {
-                if let replayLeaseID { HDRConverter.release(leaseID: replayLeaseID) }
+                if let leaseID { HDRConverter.release(leaseID: leaseID) }
                 return
             }
-            encoder.encode(pixelBuffer: bufferToEncode, presentationTimeStamp: pts, transportGeneration: transportGeneration)
+            encoder.encode(
+                pixelBuffer: buffer,
+                presentationTimeStamp: pts,
+                transportGeneration: transportGeneration,
+                hdrLeaseID: leaseID
+            )
         }
     }
 
