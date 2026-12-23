@@ -3379,8 +3379,8 @@ class MainActivity : AppCompatActivity() {
      * standby, or screen-off.
      */
     private fun applyBacklight(value: Int) {
-        val interactive = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
-        val canApply = isConnected && activityInForeground && interactive && !hostVideoIdle
-        brightnessController.applyHostBrightness(value, canApply = canApply)
+        brightnessController.applyHostBrightness(value) {
+            isConnected && videoPlaybackAllowed && !hostVideoIdle
+        }
     }
 }

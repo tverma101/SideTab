@@ -30,6 +30,13 @@ internal class BrightnessOwnershipState {
     var windowOverrideActive: Boolean = false
         private set
 
+    private var generation = 0L
+
+    val currentGeneration: Long
+        get() = generation
+
+    fun isCurrentGeneration(candidate: Long): Boolean = candidate == generation
+
     fun chooseTarget(
         canApply: Boolean,
         canWriteSystemSettings: Boolean,
@@ -46,8 +53,10 @@ internal class BrightnessOwnershipState {
         }
     }
 
-    fun markWindowOverrideApplied() {
+    fun markWindowOverrideApplied(): Long {
         windowOverrideActive = true
+        generation += 1
+        return generation
     }
 
     fun consumeRestore(): Pair<SystemBrightnessSnapshot?, Boolean> {
@@ -55,6 +64,7 @@ internal class BrightnessOwnershipState {
         val hadWindow = windowOverrideActive
         capturedSystemSnapshot = null
         windowOverrideActive = false
+        generation += 1
         return snapshot to hadWindow
     }
 
@@ -81,37 +91,48 @@ internal class BrightnessSessionController(
 
     fun applyHostBrightness(
         value: Int,
-        canApply: Boolean,
+        canApply: () -> Boolean,
     ) {
+        if (!canApply()) return
         val level = value.coerceIn(0, 255)
         val canWriteSystem = runCatching { Settings.System.canWrite(context) }.getOrDefault(false)
-        val target = synchronized(lock) { state.chooseTarget(canApply, canWriteSystem) }
-        when (target) {
-            BrightnessOwnershipState.Target.IGNORE -> return
-            BrightnessOwnershipState.Target.SYSTEM -> applySystemBrightness(level)
-            BrightnessOwnershipState.Target.WINDOW -> applyWindowBrightness(level)
+        var windowGeneration: Long? = null
+        synchronized(lock) {
+            if (!canApply()) return
+            when (state.chooseTarget(canApply = true, canWriteSystemSettings = canWriteSystem)) {
+                BrightnessOwnershipState.Target.IGNORE -> return
+                BrightnessOwnershipState.Target.SYSTEM -> {
+                    if (!applySystemBrightnessLocked(level)) {
+                        windowGeneration = state.markWindowOverrideApplied()
+                    }
+                }
+                BrightnessOwnershipState.Target.WINDOW -> {
+                    windowGeneration = state.markWindowOverrideApplied()
+                }
+            }
         }
+        val generation = windowGeneration ?: return
+        applyWindowBrightness(level, generation)
     }
 
-    private fun applySystemBrightness(level: Int) {
+    /** Returns true when the system backlight was written; false falls back to window brightness. */
+    private fun applySystemBrightnessLocked(level: Int): Boolean {
         val resolver = context.contentResolver
-        try {
-            synchronized(lock) {
-                if (state.capturedSystemSnapshot == null) {
-                    val priorMode =
-                        Settings.System.getInt(
-                            resolver,
-                            Settings.System.SCREEN_BRIGHTNESS_MODE,
-                            Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC,
-                        )
-                    val priorLevel =
-                        Settings.System.getInt(
-                            resolver,
-                            Settings.System.SCREEN_BRIGHTNESS,
-                            128,
-                        )
-                    state.recordSystemBaselineIfNeeded(SystemBrightnessSnapshot(priorMode, priorLevel))
-                }
+        return try {
+            if (state.capturedSystemSnapshot == null) {
+                val priorMode =
+                    Settings.System.getInt(
+                        resolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC,
+                    )
+                val priorLevel =
+                    Settings.System.getInt(
+                        resolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        128,
+                    )
+                state.recordSystemBaselineIfNeeded(SystemBrightnessSnapshot(priorMode, priorLevel))
             }
             Settings.System.putInt(
                 resolver,
@@ -120,17 +141,26 @@ internal class BrightnessSessionController(
             )
             Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, level)
             DiagLog.log("BRT", "system backlight applied value=$level")
+            true
         } catch (e: Exception) {
             DiagLog.log("BRT", "system backlight failed (${e.message}) — falling back to window brightness")
-            applyWindowBrightness(level)
+            false
         }
     }
 
-    private fun applyWindowBrightness(level: Int) {
+    private fun applyWindowBrightness(
+        level: Int,
+        generation: Long,
+    ) {
         val normalized = BrightnessOwnershipState.windowBrightnessFor(level)
-        synchronized(lock) { state.markWindowOverrideApplied() }
         runOnMain {
-            val window = windowProvider() ?: return@runOnMain
+            val window =
+                synchronized(lock) {
+                    if (!state.isCurrentGeneration(generation) || !state.windowOverrideActive) {
+                        return@runOnMain
+                    }
+                    windowProvider()
+                } ?: return@runOnMain
             val attrs = window.attributes
             if (attrs.screenBrightness != normalized) {
                 attrs.screenBrightness = normalized
@@ -141,23 +171,32 @@ internal class BrightnessSessionController(
     }
 
     fun restore() {
-        val (snapshot, hadWindow) = synchronized(lock) { state.consumeRestore() }
-        if (snapshot != null && runCatching { Settings.System.canWrite(context) }.getOrDefault(false)) {
-            val resolver = context.contentResolver
-            runCatching {
-                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, snapshot.brightness)
-                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, snapshot.mode)
-                DiagLog.log(
-                    "BRT",
-                    "restored system backlight mode=${snapshot.mode} value=${snapshot.brightness}",
-                )
-            }.onFailure { e ->
-                DiagLog.log("BRT", "system backlight restore failed: ${e.message}")
+        val hadWindow =
+            synchronized(lock) {
+                val (snapshot, hadWindow) = state.consumeRestore()
+                if (snapshot != null && runCatching { Settings.System.canWrite(context) }.getOrDefault(false)) {
+                    val resolver = context.contentResolver
+                    runCatching {
+                        Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, snapshot.brightness)
+                        Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, snapshot.mode)
+                        DiagLog.log(
+                            "BRT",
+                            "restored system backlight mode=${snapshot.mode} value=${snapshot.brightness}",
+                        )
+                    }.onFailure { e ->
+                        DiagLog.log("BRT", "system backlight restore failed: ${e.message}")
+                    }
+                }
+                hadWindow
             }
-        }
         if (hadWindow) {
             runOnMain {
-                val window = windowProvider() ?: return@runOnMain
+                val window =
+                    synchronized(lock) {
+                        // A newer host brightness command owns the window now.
+                        if (state.windowOverrideActive) return@runOnMain
+                        windowProvider()
+                    } ?: return@runOnMain
                 val attrs = window.attributes
                 if (attrs.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
                     attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
