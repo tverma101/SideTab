@@ -92,8 +92,19 @@ ditto --rsrc --extattr --qtn "$SOURCE_APP" "$STAGED_APP"
 # CDHash changes on every rebuild and macOS forgets the Screen Recording grant.
 IDENTITY="${SIDESCREEN_CODESIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
-    echo "No explicit SIDESCREEN_CODESIGN_IDENTITY; using ad-hoc signing." >&2
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Apple Development:.*\)"/\1/p' | head -1 || true)
+fi
+if [ -z "$IDENTITY" ]; then
+    echo "No Apple Development identity found; falling back to ad-hoc." >&2
     IDENTITY="-"
+else
+    if ! /usr/bin/perl -e 'alarm 3; exec @ARGV' security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+        echo "Login keychain is locked or unavailable; unlock it first:" >&2
+        echo "  security unlock-keychain ~/Library/Keychains/login.keychain-db" >&2
+        echo "Or set SIDESCREEN_CODESIGN_IDENTITY=- for an ad-hoc build." >&2
+        exit 1
+    fi
 fi
 ENTITLEMENTS="$ROOT_DIR/MacHost/SideScreen.entitlements"
 REQ="=designated => identifier \"$EXP_BUNDLE_ID\" and info[CFBundleName] = \"$EXP_NAME\""
