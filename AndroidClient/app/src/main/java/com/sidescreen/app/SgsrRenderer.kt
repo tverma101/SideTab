@@ -194,6 +194,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
     private var postSharpness = -1
 
     private val vertexBuffer: FloatBuffer
+    private val sgsr1ShaderSource: String? by lazy { loadAsset(SGSR1_SHADER_ASSET) }
 
     // Threading
     @Volatile private var running = false
@@ -352,8 +353,13 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         blitATex = GLES31.glGetAttribLocation(blitProgram, "aTexCoord")
         blitSTex = GLES31.glGetUniformLocation(blitProgram, "sTexture")
 
-        // Pass 2 program
-        compilePostProgram()
+        // Pass 2 program: consume any mode/sharpness/threshold set before
+        // initialize() so startup compiles the requested shader once.
+        if (programDirty) {
+            applyPendingPostParams()
+        } else {
+            compilePostProgram()
+        }
 
         // Textures
         val textures = IntArray(2)
@@ -418,20 +424,33 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         val clamped = s.coerceIn(0f, 1f)
         // CAS reads uSharpness as a uniform at draw time; only SGSR1 bakes it
         // into a compile-time #define and requires shader recompilation.
-        if (mode == Mode.CAS && (pendingMode == null || pendingMode == Mode.CAS)) {
-            sharpness = clamped
-            requestRender()
-            return
+        when (pendingMode ?: mode) {
+            Mode.CAS -> {
+                sharpness = clamped
+                requestRender()
+            }
+            Mode.BRIDGE_ONLY -> {
+                sharpness = clamped
+            }
+            Mode.SGSR1 -> {
+                pendingSharpness = clamped
+                programDirty = true
+                requestRender()
+            }
         }
-        pendingSharpness = clamped
-        programDirty = true
-        requestRender()
     }
 
     fun setEdgeThreshold(t: Float) {
-        pendingEdgeThreshold = t.coerceIn(0f, 1f)
-        programDirty = true
-        requestRender()
+        val clamped = t.coerceIn(0f, 1f)
+        // Only SGSR1 consumes EdgeThreshold at compile time; CAS and the bridge
+        // copy must not recompile their shaders while the slider is dragged.
+        if ((pendingMode ?: mode) == Mode.SGSR1) {
+            pendingEdgeThreshold = clamped
+            programDirty = true
+            requestRender()
+        } else {
+            edgeThreshold = clamped
+        }
     }
 
     /**
@@ -447,10 +466,13 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         h: Int,
     ) {
         if (w <= 0 || h <= 0) return
-        pendingStreamW = w
-        pendingStreamH = h
-        resizeDirty = true
-        requestRender()
+        synchronized(frameLock) {
+            pendingStreamW = w
+            pendingStreamH = h
+            resizeDirty = true
+            forceRender = true
+            frameLock.notifyAll()
+        }
     }
 
     fun release() {
@@ -498,7 +520,7 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
                 synchronized(frameLock) {
                     while (!frameAvailable && !forceRender && running) {
                         try {
-                            frameLock.wait(100)
+                            frameLock.wait()
                         } catch (e: InterruptedException) {
                             Thread.currentThread().interrupt()
                             running = false
@@ -565,9 +587,11 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         }
 
         if (resizeDirty) {
-            resizeDirty = false
-            val w = pendingStreamW
-            val h = pendingStreamH
+            val (w, h) =
+                synchronized(frameLock) {
+                    resizeDirty = false
+                    pendingStreamW to pendingStreamH
+                }
             if (w != streamWidth || h != streamHeight) {
                 streamWidth = w
                 streamHeight = h
@@ -689,9 +713,9 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         val fragmentSource =
             when (mode) {
                 Mode.BRIDGE_ONLY -> BRIDGE_POST_FRAGMENT_SHADER
-                Mode.CAS -> CAS_POST_FRAGMENT_SHADER.replaceFirst(Regex("#version 310 es"), "#version 310 es$defines")
+                Mode.CAS -> CAS_POST_FRAGMENT_SHADER.replaceFirst(VERSION_DIRECTIVE, "#version 310 es$defines")
                 Mode.SGSR1 -> {
-                    val raw = loadAsset("sgsr1_shader_mobile_edge_direction.frag")
+                    val raw = sgsr1ShaderSource
                     if (raw == null) {
                         DiagLog.log("SGSR", "SGSR1 asset missing — using bridge shader")
                         BRIDGE_POST_FRAGMENT_SHADER
@@ -702,9 +726,9 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
                         // algorithm's full 0..2 range instead of silently limiting SGSR1 to
                         // half strength.
                         val effectiveSharpness = sharpness * SGSR1_EDGE_SHARPNESS_MAX
-                        raw.replaceFirst(Regex("#version 310 es"), "#version 310 es$defines")
-                            .replaceFirst(Regex("#define EdgeThreshold .*"), "#define EdgeThreshold $edgeThreshold")
-                            .replaceFirst(Regex("#define EdgeSharpness .*"), "#define EdgeSharpness $effectiveSharpness")
+                        raw.replaceFirst(VERSION_DIRECTIVE, "#version 310 es$defines")
+                            .replaceFirst(EDGE_THRESHOLD_DIRECTIVE, "#define EdgeThreshold $edgeThreshold")
+                            .replaceFirst(EDGE_SHARPNESS_DIRECTIVE, "#define EdgeSharpness $effectiveSharpness")
                     }
                 }
             }
@@ -844,6 +868,10 @@ class SgsrRenderer(private val context: Context) : SurfaceTexture.OnFrameAvailab
         private const val STAT_WINDOW = 60
         private const val MAX_DRAIN = 8
         private const val SGSR1_EDGE_SHARPNESS_MAX = 2.0f
+        private const val SGSR1_SHADER_ASSET = "sgsr1_shader_mobile_edge_direction.frag"
+        private val VERSION_DIRECTIVE = Regex("#version 310 es")
+        private val EDGE_THRESHOLD_DIRECTIVE = Regex("#define EdgeThreshold .*")
+        private val EDGE_SHARPNESS_DIRECTIVE = Regex("#define EdgeSharpness .*")
 
         // EXT_disjoint_timer_query constants (reuse core ES3 query entry points)
         private const val GL_TIME_ELAPSED_EXT = 0x88BF
