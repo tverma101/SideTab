@@ -122,6 +122,25 @@ final class PairedDeviceStoreTests: XCTestCase {
         XCTAssertEqual(store.all().map { $0.id }, devices.map { $0.id })
     }
 
+    /// A corrupt blob can carry a timestamp outside Int64 range. The legacy
+    /// id fallback must not trap while decoding it, and repeated reads must
+    /// still produce the same id.
+    func testOutOfRangeLegacyTimestampDoesNotTrapAndKeepsStableID() throws {
+        let suite = "PairedDeviceStoreTests-HugeDate-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let blob = """
+        [{"name":"Huge","lastConnected":1e300},{"name":"Normal","lastConnected":1000}]
+        """
+        defaults.set(Data(blob.utf8), forKey: PairedDeviceStore.userDefaultsKey)
+
+        let store = PairedDeviceStore(defaults: defaults)
+        let devices = store.all()
+        XCTAssertEqual(devices.map(\.name), ["Huge", "Normal"])
+        XCTAssertEqual(Set(devices.map(\.id)).count, 2)
+        XCTAssertEqual(store.all().map(\.id), devices.map(\.id))
+    }
+
     /// A blob that cannot be decoded must not be treated as "nothing paired"
     /// and then overwritten with an empty list on the next write.
     func testUndecodableBlobIsNotDestroyedByAFailedRead() throws {

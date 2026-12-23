@@ -26,7 +26,20 @@ struct PairedDevice: Codable, Equatable, Identifiable {
         name = try container.decode(String.self, forKey: .name)
         lastConnected = try container.decode(Date.self, forKey: .lastConnected)
         id = try container.decodeIfPresent(String.self, forKey: .id)
-            ?? "\(name)@\(Int(lastConnected.timeIntervalSince1970))"
+            ?? Self.fallbackID(name: name, lastConnected: lastConnected)
+    }
+
+    /// A corrupt blob can carry a timestamp outside `Int64` range; formatting
+    /// it without an `Int` conversion keeps decoding from trapping.
+    private static func fallbackID(name: String, lastConnected: Date) -> String {
+        let seconds = lastConnected.timeIntervalSince1970
+        let stamp: String
+        if seconds.isFinite, seconds >= Double(Int64.min), seconds < Double(Int64.max) {
+            stamp = String(Int64(seconds))
+        } else {
+            stamp = String(seconds)
+        }
+        return "\(name)@\(stamp)"
     }
 }
 
