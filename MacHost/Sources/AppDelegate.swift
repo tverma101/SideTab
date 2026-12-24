@@ -40,6 +40,13 @@ private extension Float {
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var streamingServer: StreamingServer?
+    // Main-actor-owned state. A successful reset can land while startServer
+    // is loading a token off-main, before a server is published.
+    @MainActor private(set) var pairingStartupRevision: UInt64 = 0
+    private var latestPairingToken: Data?
+    private var publishedServerMode: ConnectionMode?
+    /// WirelessSectionModel reads this on main alongside its other QR state.
+    var pairingTokenForQR: Data? { latestPairingToken }
     var screenCapture: ScreenCapture?
     var virtualDisplayManager: VirtualDisplayManager?
     var brightnessMonitor: BrightnessMonitor?
@@ -991,8 +998,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// move with it; auth alone leaves discovery searching for the old name.
     @MainActor
     func adoptPairingToken(_ token: Data) {
-        streamingServer?.expectedAuthToken = token
-        streamingServer?.updateAdvertisedServiceName(WirelessServiceIdentity.name(for: token))
+        pairingStartupRevision &+= 1
+        latestPairingToken = token
+        // A USB server, including one published but not yet listening, must
+        // neither receive the credential nor advertise a wireless service.
+        guard publishedServerMode == .wireless, let streamingServer else { return }
+        streamingServer.expectedAuthToken = token
+        streamingServer.refreshAdvertisedPairingService()
+    }
+
+    /// Install a startup's off-main token snapshot only while its generation
+    /// still matches. The caller checks the start latch and calls this in the
+    /// same MainActor publication step as adopting the server event gate.
+    @MainActor
+    func publishStreamingServer(
+        _ server: StreamingServer, mode: ConnectionMode,
+        loadedPairingToken: Data?, loadRevision: UInt64
+    ) -> Bool {
+        if mode == .wireless {
+            let credential = loadRevision == pairingStartupRevision ? loadedPairingToken : latestPairingToken
+            guard let credential, credential.count == 32 else { return false }
+            latestPairingToken = credential
+            server.expectedAuthToken = credential
+        } else {
+            server.expectedAuthToken = nil
+        }
+        publishedServerMode = mode
+        streamingServer = server
+        return true
     }
 
     /// Refresh permission state without opening a system prompt. Screen capture
@@ -1276,8 +1309,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             attempt.streamingServer = server
             server.touchEnabled = config.touchEnabled
             let wirelessClientModel = OSAllocatedUnfairLock<String?>(initialState: nil)
+            let pairingLoadRevision = await MainActor.run { self.pairingStartupRevision }
+            // Keychain work stays off-main; publication reconciles a reset
+            // that completes during or after this load.
+            let loadedPairingToken = sessionMode == .wireless ? WirelessAuth.loadOrCreate() : nil
             if sessionMode == .wireless {
-                server.expectedAuthToken = WirelessAuth.loadOrCreate()
                 server.onWirelessClientPaired = { [weak self, weak server] deviceName, pairingGeneration in
                     // Written synchronously before protocol startup publishes
                     // the session, so onClientConnected never depends on MainActor
@@ -1305,8 +1341,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // overwrite a newer start's server, after which its own rollback
             // cleared the live session's pointer and retired its gate.
             let published = await MainActor.run { () -> Bool in
-                guard self.startGeneration.isCurrent(token) else { return false }
-                self.streamingServer = server
+                guard self.startGeneration.isCurrent(token),
+                      self.publishStreamingServer(server, mode: sessionMode,
+                                                  loadedPairingToken: loadedPairingToken,
+                                                  loadRevision: pairingLoadRevision) else { return false }
                 capture.onDisplaySleepChanged = { [weak self, weak server, weak capture] sleeping in
                     guard let self, let server, let capture,
                           self.streamingServer === server, self.screenCapture === capture else { return }
@@ -1630,6 +1668,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if screenCapture === attempt.screenCapture { screenCapture = nil }
         if streamingServer === attempt.streamingServer {
             streamingServer = nil
+            publishedServerMode = nil
             // Retire this server's callback authority. A frame-queue stat
             // sample or a network-queue timeout already enqueued for it must
             // not be able to publish into whatever starts next.

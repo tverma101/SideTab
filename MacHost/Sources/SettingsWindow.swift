@@ -1860,7 +1860,9 @@ final class WirelessSectionModel: ObservableObject {
         // its snapshot also means a failed Keychain read cannot silently
         // switch the QR mid-session — `loadOrCreate` mints a replacement on any
         // read failure, and the mint is a ~9 ms synchronous securityd IPC.
-        let liveToken = (NSApp.delegate as? AppDelegate)?.streamingServer?.expectedAuthToken
+        // The delegate retains the latest successful reset even before a
+        // listener is published or after it stops.
+        let liveToken = (NSApp.delegate as? AppDelegate)?.pairingTokenForQR
         let cachedToken = self.cachedToken
         let loadToken = self.loadToken
         qrRequest += 1
@@ -1893,6 +1895,13 @@ final class WirelessSectionModel: ObservableObject {
                 : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: WirelessSection.qrSize) }
             DispatchQueue.main.async {
                 guard let self, self.qrRequest == request else { return }
+                // A different settings model or a startup publication may
+                // have superseded this worker's token while it rendered.
+                if let current = (NSApp.delegate as? AppDelegate)?.pairingTokenForQR,
+                   current != token {
+                    self.refreshQR(settings: settings)
+                    return
+                }
                 if let liveToken {
                     self.cachedToken = liveToken
                 } else if self.cachedToken == nil {

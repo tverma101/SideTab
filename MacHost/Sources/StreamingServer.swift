@@ -494,16 +494,28 @@ class StreamingServer {
     /// the instance name, so a token reset has to publish a new one or
     /// discovery keeps looking up the name of the token that was retired.
     /// USB listeners that were never advertised stay that way.
-    func updateAdvertisedServiceName(_ name: String) {
+    func refreshAdvertisedPairingService() {
         networkQueue.async { [weak self] in
-            guard let self, let listener = self.listener, !self.isStopped else { return }
-            if listener.service == nil, self.transportMode != .wireless { return }
+            guard let self, self.transportMode == .wireless,
+                  let listener = self.listener, !self.isStopped,
+                  let token = self.expectedAuthToken else { return }
+            // Read the credential on the listener's owner queue, not from a
+            // previously queued reset descriptor that could already be stale.
+            let name = WirelessServiceIdentity.name(for: token)
             listener.service = self.advertisedService(name: name)
             debugLog("Re-advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
         }
     }
 
+    /// Called by the host's startup task before any socket callbacks. Keep
+    /// listener creation and its initial advertisement ordered with queued
+    /// pairing-service refreshes, so a reset can't be overwritten by a stale
+    /// initial descriptor. Like stop(), this is not called from networkQueue.
     func start(wireless: Bool = false) {
+        networkQueue.sync { startListeners(wireless: wireless) }
+    }
+
+    private func startListeners(wireless: Bool) {
         sessionState.withLock { $0.stopped = false }
         transportMode = wireless ? .wireless : .usb
         do {
@@ -540,7 +552,7 @@ class StreamingServer {
             }
 
             listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: port))
-            if let token = expectedAuthToken {
+            if wireless, let token = expectedAuthToken {
                 let name = WirelessServiceIdentity.name(for: token)
                 listener?.service = advertisedService(name: name)
                 debugLog("Advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
