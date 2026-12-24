@@ -115,3 +115,61 @@ final class WirelessPairingAuthorizationTests: XCTestCase {
         XCTAssertNil(authorization.begin())
     }
 }
+
+// Exercise the exact MainActor publication/reset methods without starting a
+// listener, accessing Keychain or using a real tablet.
+final class AppDelegatePairingPublicationTests: XCTestCase {
+    @MainActor
+    func testResetBetweenStartupLoadAndPublicationWins() {
+        let app = AppDelegate()
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let oldToken = Data(repeating: 0x31, count: 32)
+        let newToken = Data(repeating: 0x32, count: 32)
+        let loadRevision = app.pairingStartupRevision
+
+        // The startup loaded oldToken off-main, but hasn't published a server.
+        app.adoptPairingToken(newToken)
+        XCTAssertNil(app.streamingServer)
+        XCTAssertEqual(app.pairingTokenForQR, newToken)
+
+        XCTAssertTrue(app.publishStreamingServer(server, mode: .wireless,
+                                                 loadedPairingToken: oldToken,
+                                                 loadRevision: loadRevision))
+        XCTAssertTrue(app.streamingServer === server)
+        XCTAssertEqual(server.expectedAuthToken, newToken)
+        XCTAssertEqual(app.pairingTokenForQR, newToken)
+
+        // A subsequent reset while the new server is published but not yet
+        // listening must also reach that server before its start method.
+        let newerToken = Data(repeating: 0x33, count: 32)
+        app.adoptPairingToken(newerToken)
+        XCTAssertEqual(server.expectedAuthToken, newerToken)
+        XCTAssertEqual(app.pairingTokenForQR, newerToken)
+    }
+
+    @MainActor
+    func testResetWhileUSBPublishedNeverInstallsAPairingCredentialOnUSB() {
+        let app = AppDelegate()
+        let usb = StreamingServer(port: 0, controlPort: 0)
+        let oldToken = Data(repeating: 0x41, count: 32)
+        let newToken = Data(repeating: 0x42, count: 32)
+
+        // A pending wireless startup may have completed the credential load
+        // while the previously published listener is still USB.
+        let loadRevision = app.pairingStartupRevision
+        XCTAssertTrue(app.publishStreamingServer(usb, mode: .usb,
+                                                 loadedPairingToken: oldToken,
+                                                 loadRevision: loadRevision))
+        XCTAssertNil(usb.expectedAuthToken)
+        app.adoptPairingToken(newToken)
+        XCTAssertNil(usb.expectedAuthToken)
+        XCTAssertEqual(app.pairingTokenForQR, newToken)
+
+        let wireless = StreamingServer(port: 0, controlPort: 0)
+        XCTAssertTrue(app.publishStreamingServer(wireless, mode: .wireless,
+                                                 loadedPairingToken: oldToken,
+                                                 loadRevision: loadRevision))
+        XCTAssertEqual(wireless.expectedAuthToken, newToken)
+        XCTAssertNil(usb.expectedAuthToken)
+    }
+}
