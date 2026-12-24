@@ -295,10 +295,28 @@ class StreamingServer {
     // 32-byte token before being allowed to proceed. nil means wireless mode
     // is inactive — non-loopback connections are rejected immediately.
     var expectedAuthToken: Data? {
-        get { sessionState.withLock { $0.expectedAuthToken } }
-        set { sessionState.withLock { $0.expectedAuthToken = newValue } }
+        get { sessionState.withLock { $0.pairingAuthorization.token } }
+        set { sessionState.withLock { $0.pairingAuthorization.replaceToken(newValue) } }
     }
-    var onWirelessClientPaired: ((String) -> Void)?
+    /// The generation lets a delayed UI callback avoid resurrecting an entry
+    /// that was forgotten by a token reset after authentication completed.
+    var onWirelessClientPaired: ((String, UInt64) -> Void)?
+
+    func isCurrentPairingGeneration(_ generation: UInt64) -> Bool {
+        sessionState.withLock { !$0.stopped && $0.pairingAuthorization.generation == generation }
+    }
+
+    private func beginWirelessAuthAttempt() -> WirelessPairingAuthorization.Attempt? {
+        sessionState.withLock { state in
+            guard !state.stopped else { return nil }
+            return state.pairingAuthorization.begin()
+        }
+    }
+
+    private struct WirelessProof {
+        let attempt: WirelessPairingAuthorization.Attempt
+        let token: Data
+    }
 
     // Bulk path queues run at .userInitiated: video frames and connection
     // housekeeping are important but not latency-critical, and
@@ -360,10 +378,10 @@ class StreamingServer {
         var rotation = 0
         var flipHorizontal = false
         var flipVertical = false
-        /// Snapshot of the pairing token taken when the listener starts. The UI
-        /// can rotate the token mid-session, so this is read and written from
-        /// both the network queue and the main actor and must stay in the lock.
-        var expectedAuthToken: Data?
+        /// Both socket admission paths check the generation and current token
+        /// under this lock. Rotation therefore invalidates incomplete proofs
+        /// without revoking already-admitted live sockets.
+        var pairingAuthorization = WirelessPairingAuthorization()
     }
     private let sessionState = OSAllocatedUnfairLock(initialState: SessionState())
 
@@ -476,16 +494,28 @@ class StreamingServer {
     /// the instance name, so a token reset has to publish a new one or
     /// discovery keeps looking up the name of the token that was retired.
     /// USB listeners that were never advertised stay that way.
-    func updateAdvertisedServiceName(_ name: String) {
+    func refreshAdvertisedPairingService() {
         networkQueue.async { [weak self] in
-            guard let self, let listener = self.listener, !self.isStopped else { return }
-            if listener.service == nil, self.transportMode != .wireless { return }
+            guard let self, self.transportMode == .wireless,
+                  let listener = self.listener, !self.isStopped,
+                  let token = self.expectedAuthToken else { return }
+            // Read the credential on the listener's owner queue, not from a
+            // previously queued reset descriptor that could already be stale.
+            let name = WirelessServiceIdentity.name(for: token)
             listener.service = self.advertisedService(name: name)
             debugLog("Re-advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
         }
     }
 
+    /// Called by the host's startup task before any socket callbacks. Keep
+    /// listener creation and its initial advertisement ordered with queued
+    /// pairing-service refreshes, so a reset can't be overwritten by a stale
+    /// initial descriptor. Like stop(), this is not called from networkQueue.
     func start(wireless: Bool = false) {
+        networkQueue.sync { startListeners(wireless: wireless) }
+    }
+
+    private func startListeners(wireless: Bool) {
         sessionState.withLock { $0.stopped = false }
         transportMode = wireless ? .wireless : .usb
         do {
@@ -522,7 +552,7 @@ class StreamingServer {
             }
 
             listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: port))
-            if let token = expectedAuthToken {
+            if wireless, let token = expectedAuthToken {
                 let name = WirelessServiceIdentity.name(for: token)
                 listener?.service = advertisedService(name: name)
                 debugLog("Advertising Bonjour service \(name).\(WirelessServiceIdentity.serviceType)")
@@ -724,7 +754,7 @@ class StreamingServer {
     /// Authenticate a wireless contender without evicting the current client.
     /// This prevents unauthenticated LAN connections from suppressing control.
     private func authenticateControlCandidate(_ candidate: NWConnection) {
-        guard let expected = expectedAuthToken else {
+        guard let attempt = beginWirelessAuthAttempt() else {
             candidate.cancel()
             return
         }
@@ -734,7 +764,7 @@ class StreamingServer {
         controlQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
         receiveWirelessControlAuth(
             candidate: candidate,
-            expected: expected,
+            attempt: attempt,
             buffer: Data(),
             timeout: timeout
         )
@@ -742,11 +772,11 @@ class StreamingServer {
 
     private func receiveWirelessControlAuth(
         candidate: NWConnection,
-        expected: Data,
+        attempt: WirelessPairingAuthorization.Attempt,
         buffer: Data,
         timeout: DispatchWorkItem
     ) {
-        let requiredBytes = controlAuthMagic.count + expected.count
+        let requiredBytes = controlAuthMagic.count + 32
         candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak candidate] data, _, isComplete, error in
             guard let self, let candidate else {
                 timeout.cancel()
@@ -764,7 +794,7 @@ class StreamingServer {
             guard accumulated.count >= requiredBytes else {
                 self.receiveWirelessControlAuth(
                     candidate: candidate,
-                    expected: expected,
+                    attempt: attempt,
                     buffer: accumulated,
                     timeout: timeout
                 )
@@ -772,21 +802,25 @@ class StreamingServer {
             }
             let magic = Data(accumulated.prefix(controlAuthMagic.count))
             let tokenStart = accumulated.index(accumulated.startIndex, offsetBy: controlAuthMagic.count)
-            let tokenEnd = accumulated.index(tokenStart, offsetBy: expected.count)
+            let tokenEnd = accumulated.index(tokenStart, offsetBy: 32)
             let token = Data(accumulated[tokenStart..<tokenEnd])
-            guard magic == controlAuthMagic, WirelessAuth.validate(token, expected: expected) else {
+            guard magic == controlAuthMagic else {
                 debugLog("Control authentication rejected")
                 timeout.cancel()
                 candidate.cancel()
                 return
             }
             timeout.cancel()
-            debugLog("Control authentication accepted")
-            self.installControlConnection(
+            if self.installControlConnection(
                 candidate,
                 initialBuffer: Data(accumulated.dropFirst(requiredBytes)),
-                authenticated: true
-            )
+                authenticated: true,
+                pairingProof: WirelessProof(attempt: attempt, token: token)
+            ) {
+                debugLog("Control authentication accepted")
+            } else {
+                debugLog("Control authentication rejected")
+            }
         }
     }
 
@@ -794,18 +828,34 @@ class StreamingServer {
     /// `authenticated` is the caller's claim, not this function's: the
     /// invariant is local so no future caller can accidentally install an
     /// unauthenticated socket and silence the auth gate below.
+    @discardableResult
     private func installControlConnection(
         _ newConnection: NWConnection,
         initialBuffer: Data,
-        authenticated: Bool
-    ) {
-        guard !isStopped else {
-            newConnection.cancel()
-            return
-        }
-        // Publish the replacement first. A terminal callback from the old
-        // connection is then guaranteed to fail the identity guard below.
+        authenticated: Bool,
+        pairingProof: WirelessProof? = nil
+    ) -> Bool {
+        let requiresProof = transportMode == .wireless && !newConnection.endpoint.isLoopback
         let oldConnection = controlConnection
+        // Admission and replacement are one atomic decision against rotation.
+        // No sends, queue hops or callbacks run while the leaf lock is held.
+        guard let installedControlEpoch = sessionState.withLock({ state -> UInt64? in
+            guard !state.stopped, authenticated else { return nil }
+            if requiresProof {
+                guard let pairingProof,
+                      state.pairingAuthorization.accepts(pairingProof.token, attempt: pairingProof.attempt)
+                else { return nil }
+            }
+            state.controlEpoch &+= 1
+            state.controlConnected = true
+            controlConnection = newConnection
+            return state.controlEpoch
+        }) else {
+            newConnection.cancel()
+            return false
+        }
+        // A terminal callback from the replaced connection is now guaranteed
+        // to fail the identity guard below.
         controlInputBuffer = initialBuffer  // fresh storage — never keep poisoned inline slices
         controlInputOffset = 0
         controlAuthenticated = authenticated
@@ -813,12 +863,6 @@ class StreamingServer {
         lastControlTouchNs = 0
         maxControlTouchGapMs = 0
         clientSupportsBrightness = false
-        controlConnection = newConnection
-        let installedControlEpoch = sessionState.withLock { state -> UInt64 in
-            state.controlEpoch &+= 1
-            state.controlConnected = authenticated
-            return state.controlEpoch
-        }
         activeControlEpoch = installedControlEpoch
         oldConnection?.cancel()
 
@@ -865,6 +909,7 @@ class StreamingServer {
                 self.startReceivingControl()
             }
         }
+        return true
     }
 
     private func startReceivingControl() {
@@ -1101,24 +1146,24 @@ class StreamingServer {
     /// per-connection protocol state, and waits for .ready. A promoted
     /// contender is already started and .ready — its handler won't see the
     /// .ready transition again, so drive startup directly instead.
+    @discardableResult
     private func installConnection(
         _ newConnection: NWConnection,
         alreadyStarted: Bool = false,
-        alreadyAuthenticated: Bool = false
-    ) {
-        // A stop() that is already draining networkQueue must not be followed
-        // by a socket installed behind its back.
-        if isStopped {
-            debugLog("Rejecting connection that arrived after stop()")
-            newConnection.cancel()
-            return
-        }
-        // Publish the replacement before cancelling the prior client. The old
-        // connection's .cancelled/.failed callback then cannot pass the
-        // identity guard and tear down the promoted connection.
+        pairingProof: WirelessProof? = nil
+    ) -> Bool {
+        let alreadyAuthenticated = pairingProof != nil
         let oldConnection = connection
-        connection = newConnection
-        sessionState.withLock { state in
+        // Publish the replacement and admit a wireless contender atomically,
+        // before disturbing the current client. Rotation or stop() that wins
+        // this lock rejects the candidate without replacing the old socket.
+        let installed = sessionState.withLock { state -> Bool in
+            guard !state.stopped else { return false }
+            if let pairingProof {
+                guard state.pairingAuthorization.accepts(pairingProof.token, attempt: pairingProof.attempt)
+                else { return false }
+            }
+            connection = newConnection
             state.connectionReady = false
             state.inputGeneration &+= 1
             state.clientSupportsFrameMetadata = false
@@ -1130,6 +1175,13 @@ class StreamingServer {
             state.startupPublished = false
             state.publishedMetadataSupport = nil
             state.publishedDecodeLimits = nil
+            return true
+        }
+        guard installed else {
+            debugLog("Rejecting video connection: server stopped or pairing proof retired")
+            // Wireless callers send the auth failure before cancelling.
+            if pairingProof == nil { newConnection.cancel() }
+            return false
         }
         inputBuffer.removeAll(keepingCapacity: true)
         inputOffset = 0
@@ -1177,6 +1229,7 @@ class StreamingServer {
         } else {
             newConnection.start(queue: networkQueue)
         }
+        return true
     }
 
     /// Async on purpose: the caller (installConnection on networkQueue) must
@@ -1389,7 +1442,7 @@ class StreamingServer {
             case .ready:
                 let candidate = newConnection
                 if isWireless {
-                    guard let expected = self.expectedAuthToken else {
+                    guard let attempt = self.beginWirelessAuthAttempt() else {
                         debugLog("Wireless contender rejected — wireless mode is not active")
                         self.clearContender(candidate, cancelSocket: true)
                         return
@@ -1397,11 +1450,8 @@ class StreamingServer {
                     debugLog("Wireless contender READY — authenticating before promotion")
                     self.runAuthHandshake(
                         connection: candidate,
-                        expectedToken: expected,
-                        onSuccess: { [weak candidate] in
-                            guard let candidate else { return }
-                            self.promoteAuthenticatedContender(candidate)
-                        }
+                        attempt: attempt,
+                        isContender: true
                     )
                 } else {
                     self.armLoopbackContenderProof(candidate)
@@ -1447,13 +1497,10 @@ class StreamingServer {
         }
     }
 
-    private func promoteAuthenticatedContender(_ candidate: NWConnection) {
-        guard contender === candidate else {
-            candidate.cancel()
-            return
-        }
+    private func promoteAuthenticatedContender(_ candidate: NWConnection, proof: WirelessProof) -> Bool {
+        guard contender === candidate else { return false }
         clearContender(candidate, cancelSocket: false)
-        installConnection(candidate, alreadyStarted: true, alreadyAuthenticated: true)
+        return installConnection(candidate, alreadyStarted: true, pairingProof: proof)
     }
 
     private func clearContender(_ c: NWConnection, cancelSocket: Bool) {
@@ -1653,13 +1700,13 @@ class StreamingServer {
             beginExistingProtocol(on: conn)
             return
         }
-        guard mode == .wireless, let expected = expectedAuthToken else {
+        guard mode == .wireless, let attempt = beginWirelessAuthAttempt() else {
             debugLog("Rejecting non-loopback client: wireless mode/auth is not active")
             conn.cancel()
             return
         }
         debugLog("Client connected via LAN — running auth handshake")
-        runAuthHandshake(connection: conn, expectedToken: expected)
+        runAuthHandshake(connection: conn, attempt: attempt)
     }
 
     private func beginExistingProtocol(on conn: NWConnection) {
@@ -1791,8 +1838,8 @@ class StreamingServer {
 
     private func runAuthHandshake(
         connection conn: NWConnection,
-        expectedToken: Data,
-        onSuccess: (() -> Void)? = nil
+        attempt: WirelessPairingAuthorization.Attempt,
+        isContender: Bool = false
     ) {
         let deadline = DispatchWorkItem {
             debugLog("Wireless auth timed out — closing connection")
@@ -1846,16 +1893,22 @@ class StreamingServer {
                 let full = prefix + nameData
                 do {
                     let parsed = try HandshakeCodec.parseRequest(full)
-                    if WirelessAuth.validate(parsed.token, expected: expectedToken) {
+                    let proof = WirelessProof(attempt: attempt, token: parsed.token)
+                    // A contender is admitted at socket replacement; an
+                    // initial socket at proof acceptance. The same lock
+                    // orders either decision with token rotation and stop().
+                    let admitted = isContender
+                        ? self.promoteAuthenticatedContender(conn, proof: proof)
+                        : self.sessionState.withLock { state in
+                            !state.stopped && self.connection === conn
+                                && state.pairingAuthorization.accepts(proof.token, attempt: proof.attempt)
+                        }
+                    if admitted {
                         deadline.cancel()
                         debugLog("Wireless auth OK — device: \(parsed.deviceName)")
                         self.sendAuthResponse(conn, status: .ok, thenClose: false)
-                        self.onWirelessClientPaired?(parsed.deviceName)
-                        if let onSuccess {
-                            onSuccess()
-                        } else {
-                            self.beginExistingProtocol(on: conn)
-                        }
+                        self.onWirelessClientPaired?(parsed.deviceName, attempt.generation)
+                        if !isContender { self.beginExistingProtocol(on: conn) }
                     } else {
                         deadline.cancel()
                         debugLog("Wireless auth rejected: token mismatch")
@@ -2622,6 +2675,7 @@ class StreamingServer {
         // installing a session nothing will ever tear down.
         sessionState.withLock { state in
             state.stopped = true
+            state.pairingAuthorization.invalidatePendingAttempts()
             state.receiving = false
             state.connectionReady = false
             state.startupPublished = false

@@ -88,6 +88,18 @@ final class PairedDeviceStore {
         }
     }
 
+    /// A disconnect updates an existing row only. Reset/Forget may have
+    /// removed a device while its already-admitted socket was still live.
+    func recordDisconnect(name: String, lastConnected: Date) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.withLock {
+            var current = load()
+            guard let index = current.firstIndex(where: { $0.name == trimmed }) else { return }
+            current[index] = PairedDevice(id: current[index].id, name: trimmed, lastConnected: lastConnected)
+            save(current)
+        }
+    }
+
     func forget(id: String) {
         lock.withLock {
             save(load().filter { $0.id != id })
