@@ -34,6 +34,31 @@ final class WirelessConsentTests: XCTestCase {
     }
 
     @MainActor
+    func testWirelessConsentCanBeRevokedWithoutSelectingWirelessAgain() {
+        let suite = "WirelessConsentTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DisplaySettings(defaults: defaults, keyPrefix: "Test_")
+
+        XCTAssertFalse(settings.showsWirelessConsentDisclosure)
+        settings.connectionMode = .wireless
+        XCTAssertTrue(settings.showsWirelessConsentDisclosure)
+        settings.setUnencryptedWirelessConsent(true)
+        settings.connectionMode = .usb
+        settings.startupMode = .usb
+        settings.autoStartStreamingOnLaunch = false
+        XCTAssertTrue(settings.showsWirelessConsentDisclosure,
+                      "The Disable button remains available while using USB")
+        settings.setUnencryptedWirelessConsent(false)
+        XCTAssertFalse(settings.showsWirelessConsentDisclosure)
+        XCTAssertTrue(settings.permitsConnection(mode: .usb))
+
+        settings.startupMode = .wireless
+        settings.autoStartStreamingOnLaunch = true
+        XCTAssertTrue(settings.showsWirelessConsentDisclosure)
+    }
+
+    @MainActor
     func testWirelessStartAndPublicationAreGatedWhileUSBIsNot() throws {
         let suite = "WirelessConsentTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

@@ -192,8 +192,7 @@ struct SettingsView: View {
 
                 // Keep the disclosure visible above the form; selecting a mode or
                 // enabling startup never counts as informed consent.
-                if settings.connectionMode == .wireless ||
-                    (settings.autoStartStreamingOnLaunch && settings.startupMode == .wireless) {
+                if settings.showsWirelessConsentDisclosure {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("Wireless is unencrypted", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -1249,6 +1248,13 @@ class DisplaySettings: ObservableObject {
     // must not be mistaken for acceptance of the cleartext transport risk.
     @Published private(set) var allowsUnencryptedWireless: Bool {
         didSet { save("unencryptedWirelessConsentV1", allowsUnencryptedWireless) }
+    }
+
+    // Revocation must remain visible even when both active and startup
+    // modes are USB; requiring a switch to wireless could expose the LAN.
+    var showsWirelessConsentDisclosure: Bool {
+        allowsUnencryptedWireless || connectionMode == .wireless ||
+            (autoStartStreamingOnLaunch && startupMode == .wireless)
     }
 
     func permitsConnection(mode: ConnectionMode) -> Bool {
