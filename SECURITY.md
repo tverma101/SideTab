@@ -55,9 +55,9 @@ unintentionally:
    Do not leave wireless running until rotation and replacement access have
    been verified.
 
-Resetting a running server does not disconnect already-admitted sockets or
-guarantee that in-flight authentication is rejected; generation fencing is
-still pending.
+Resetting a running server does not disconnect already-admitted sockets.
+Generation fencing rejects old credentials and incomplete in-flight
+authentication attempts after a reset.
 Removing the screenshot does not invalidate the token or remove prior copies
 from Git history, caches, or downloads.
 

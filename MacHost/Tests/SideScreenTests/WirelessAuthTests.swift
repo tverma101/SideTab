@@ -41,6 +41,18 @@ final class WirelessAuthTests: XCTestCase {
         XCTAssertEqual(first.count, 32)
     }
 
+    func testResetMintsAndPersistsReplacement() throws {
+        let suite = "WirelessAuthTests-Reset-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let oldToken = WirelessAuth.loadOrCreate(defaults: defaults)
+        let freshToken = try XCTUnwrap(WirelessAuth.reset(defaults: defaults))
+        XCTAssertNotEqual(oldToken, freshToken)
+        XCTAssertEqual(freshToken.count, 32)
+        XCTAssertEqual(WirelessAuth.load(defaults: defaults), freshToken)
+        XCTAssertEqual(WirelessAuth.loadOrCreate(defaults: defaults), freshToken)
+    }
+
     func testValidateConstantTime() {
         let token = WirelessAuth.generateToken()
         XCTAssertTrue(WirelessAuth.validate(token, expected: token))
@@ -48,5 +60,58 @@ final class WirelessAuthTests: XCTestCase {
         bad[0] ^= 0x01
         XCTAssertFalse(WirelessAuth.validate(bad, expected: token))
         XCTAssertFalse(WirelessAuth.validate(Data(repeating: 0, count: 31), expected: token))
+    }
+}
+
+/// Both the video and control receivers carry one of these attempts across
+/// asynchronous fragmented reads. No Keychain or real device is needed.
+final class WirelessPairingAuthorizationTests: XCTestCase {
+    private let oldToken = Data(repeating: 0x11, count: 32)
+    private let newToken = Data(repeating: 0x22, count: 32)
+
+    func testRotationRejectsBothIncompleteHandshakesAndOldReconnects() throws {
+        var authorization = WirelessPairingAuthorization()
+        authorization.replaceToken(oldToken)
+        let videoAttempt = try XCTUnwrap(authorization.begin())
+        let controlAttempt = try XCTUnwrap(authorization.begin())
+        XCTAssertTrue(authorization.accepts(oldToken, attempt: videoAttempt))
+        XCTAssertTrue(authorization.accepts(oldToken, attempt: controlAttempt))
+
+        // Simulate a reset between the prefix/name reads on video and two
+        // fragments of the control auth message. Neither may be admitted.
+        authorization.replaceToken(newToken)
+        for retiredAttempt in [videoAttempt, controlAttempt] {
+            XCTAssertFalse(authorization.accepts(oldToken, attempt: retiredAttempt))
+            XCTAssertFalse(authorization.accepts(newToken, attempt: retiredAttempt))
+        }
+        XCTAssertNotEqual(videoAttempt.generation, authorization.generation)
+
+        let freshAttempt = try XCTUnwrap(authorization.begin())
+        XCTAssertFalse(authorization.accepts(oldToken, attempt: freshAttempt))
+        XCTAssertTrue(authorization.accepts(newToken, attempt: freshAttempt))
+        XCTAssertFalse(authorization.accepts(Data(repeating: 0x22, count: 31), attempt: freshAttempt))
+    }
+
+    func testStopAndReusingSameCredentialStillRetirePendingAttempts() throws {
+        var authorization = WirelessPairingAuthorization()
+        authorization.replaceToken(oldToken)
+        let beforeStop = try XCTUnwrap(authorization.begin())
+        authorization.invalidatePendingAttempts()
+        XCTAssertFalse(authorization.accepts(oldToken, attempt: beforeStop))
+        XCTAssertEqual(authorization.token, oldToken)
+
+        let beforeDisable = try XCTUnwrap(authorization.begin())
+        authorization.replaceToken(nil)
+        XCTAssertNil(authorization.begin())
+        authorization.replaceToken(oldToken)
+        XCTAssertFalse(authorization.accepts(oldToken, attempt: beforeDisable))
+        XCTAssertTrue(authorization.accepts(oldToken, attempt: try XCTUnwrap(authorization.begin())))
+    }
+
+    func testUnconfiguredOrMalformedTokenCannotBeginAnAttempt() {
+        var authorization = WirelessPairingAuthorization()
+        XCTAssertNil(authorization.begin())
+        authorization.replaceToken(Data(repeating: 0, count: 31))
+        XCTAssertNil(authorization.begin())
     }
 }
