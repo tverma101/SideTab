@@ -1,9 +1,12 @@
 name: macOS build and tests
 
+# Branches are tested through their pull request, whatever its base. Testing the
+# push as well ran every job twice for the same commit.
 on:
   push:
-  pull_request:
     branches: [main]
+    tags: ["**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
