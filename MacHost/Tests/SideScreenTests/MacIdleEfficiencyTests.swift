@@ -540,7 +540,16 @@ final class WirelessSectionModelTokenCacheTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = DisplaySettings(defaults: defaults, keyPrefix: "SideScreenTest_")
+        settings.connectionMode = .wireless
 
+        // No consent: opening/refreshing the pairing UI cannot read or mint
+        // a credential, even when legacy preferences select wireless.
+        model.refreshQR(settings: settings)
+        await pumpRunLoop(seconds: 0.2)
+        XCTAssertEqual(lock.withLock { loads }, 0)
+        XCTAssertNil(model.qrImage)
+
+        settings.setUnencryptedWirelessConsent(true)
         model.refreshQR(settings: settings)
         await pumpRunLoop(seconds: 0.2)
         let firstLoads = lock.withLock { loads }
@@ -552,6 +561,12 @@ final class WirelessSectionModelTokenCacheTests: XCTestCase {
         await pumpRunLoop(seconds: 0.2)
         let secondLoads = lock.withLock { loads }
         XCTAssertEqual(secondLoads, 1)
+
+        settings.setUnencryptedWirelessConsent(false)
+        model.refreshQR(settings: settings)
+        XCTAssertNil(model.qrImage)
+        await pumpRunLoop(seconds: 0.2)
+        XCTAssertEqual(lock.withLock { loads }, 1)
     }
 }
 

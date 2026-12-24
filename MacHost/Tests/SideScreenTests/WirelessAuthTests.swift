@@ -122,6 +122,11 @@ final class AppDelegatePairingPublicationTests: XCTestCase {
     @MainActor
     func testResetBetweenStartupLoadAndPublicationWins() {
         let app = AppDelegate()
+        let suite = "PairingPublication-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        app.settings = DisplaySettings(defaults: defaults, keyPrefix: "Test_")
+        app.settings.setUnencryptedWirelessConsent(true)
         let server = StreamingServer(port: 0, controlPort: 0)
         let oldToken = Data(repeating: 0x31, count: 32)
         let newToken = Data(repeating: 0x32, count: 32)
@@ -150,6 +155,11 @@ final class AppDelegatePairingPublicationTests: XCTestCase {
     @MainActor
     func testResetWhileUSBPublishedNeverInstallsAPairingCredentialOnUSB() {
         let app = AppDelegate()
+        let suite = "PairingPublication-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        app.settings = DisplaySettings(defaults: defaults, keyPrefix: "Test_")
+        app.settings.setUnencryptedWirelessConsent(true)
         let usb = StreamingServer(port: 0, controlPort: 0)
         let oldToken = Data(repeating: 0x41, count: 32)
         let newToken = Data(repeating: 0x42, count: 32)

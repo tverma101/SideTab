@@ -32,7 +32,7 @@ USB mode uses ADB reverse port forwarding. Treat ADB authorization as a privileg
 
 ### Wireless
 
-Wireless mode is **not yet an end-to-end encrypted transport**. Current pairing and control-channel hardening reduce some risks, but video, control/input traffic, and the reusable pairing token itself travel over cleartext TCP. The planned Protocol V2/TLS work is not complete.
+Wireless mode is **not yet an end-to-end encrypted transport**. Current pairing and control-channel hardening reduce some risks, but video, control/input traffic, and the reusable pairing token itself travel over cleartext TCP. The planned Protocol V2/TLS work is not complete. The Mac requires explicit approval of unencrypted transport before starting wireless listeners or showing the pairing QR, including when older settings requested wireless auto-start. You can revoke this approval in Settings to stop and block wireless sessions. This is an opt-in risk mitigation, not encryption.
 
 Until that work lands:
 

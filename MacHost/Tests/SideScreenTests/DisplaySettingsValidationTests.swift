@@ -102,6 +102,7 @@ final class DisplaySettingsValidationTests: XCTestCase {
 
     /// The reset path and a fresh install must land on the same values, and the
     /// alert promises the connection mode goes back to its default too.
+    @MainActor
     func testResetToDefaultsMatchesAFreshInstall() {
         UserDefaults.standard.set(0, forKey: "SideScreen_connectionMode")
         let settings = DisplaySettings()
