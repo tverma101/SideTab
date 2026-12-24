@@ -37,13 +37,13 @@ This fork currently does **not** publish binaries through GitHub Releases. Build
 See [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) for the current production blockers, experiments, and issue map.
 
 > [!IMPORTANT]
-> Wireless video traffic is not yet end-to-end encrypted. Use wireless mode only on a trusted network until the Protocol V2 / TLS work is complete. USB remains local through the ADB reverse-forwarding path.
+> Wireless video, control/input messages, and pairing credentials currently travel over unencrypted TCP. A network attacker able to inspect the connection may obtain the reusable pairing token. Use wireless mode only on a trusted network until the Protocol V2 / TLS work is complete. USB remains local through the ADB reverse-forwarding path.
 
 ## About
 
-SideTab brings true second-display functionality to your Android tablet — over USB-C cable for the lowest latency, or wirelessly over WiFi after a one-time QR pair. Something macOS doesn't natively support either way.
+SideTab brings true second-display functionality to your Android tablet — over USB-C cable or wirelessly over WiFi after scanning a pairing QR. Something macOS doesn't natively support either way.
 
-While Apple's Sidecar only works with iPads, millions of Android tablets sit unused as potential workstations. SideTab bridges that gap with hardware-accelerated H.265 streaming, sub-16ms pipeline latency on USB, and full touch input — making your tablet feel like a real monitor, not a laggy mirror.
+While Apple's Sidecar only works with iPads, millions of Android tablets sit unused as potential workstations. SideTab bridges that gap with hardware-accelerated H.265 streaming, an H.264 fallback for compatible hardware, and touch input. Latency depends on the Mac, tablet, selected frame rate, and connection; verified end-to-end measurements are still a project goal.
 
 Built entirely open-source, SideTab is designed to be fast, lightweight, and seamlessly integrated.
 
@@ -59,7 +59,7 @@ For the current implementation, release gates, and open PR map, see [project sta
 
 ### USB-C or Wireless
 
-Two ways to connect, same picture quality. **USB-C** plugs in the cable for the lowest possible latency — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. Reset the token to prevent old credentials from reconnecting, and stop active streams when revoking access. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
+Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. Reset the token to reject old credentials and incomplete authentication attempts. Already-admitted sockets are not disconnected by reset; stop active streams before revoking access. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
 
 ### Virtual Display
 
@@ -69,9 +69,9 @@ Create a true virtual display on your Mac. Drag windows to your tablet like a re
   <img src="resources/screenshots/feature_virtual_display.png" alt="Virtual Display in macOS Display Preferences" width="600"/>
 </div>
 
-### Ultra-Low Latency
+### Latency-aware video pipeline
 
-Hardware-accelerated H.265 encoding on Mac and decoding on Android. Async pipeline architecture delivers frames in under 30ms.
+Hardware-accelerated H.265 encoding on Mac and decoding on compatible Android devices, with an H.264 fallback. The asynchronous pipeline is designed to reduce queueing delay. The statistics overlay shows component measurements, not verified end-to-end display latency.
 
 <div align="center">
   <img src="resources/screenshots/android_performance.png" alt="Low Latency Streaming with Stats Overlay" width="700"/>
@@ -85,7 +85,7 @@ Samsung S Pen contact is handled as a direct drawing stroke rather than a touch 
 
 ### HiDPI (Retina) Support
 
-Enable HiDPI mode to render at 2× resolution internally — text and icons are sharp at any logical resolution, just like a MacBook Retina display. Perfect for users with 2K/4K tablets who want a readable workspace without sacrificing sharpness.
+The current fork uses a fixed HiDPI display profile of 1400 × 876 logical points (2800 × 1752 physical pixels). It does not expose alternative resolution presets or a HiDPI toggle; actual encoded dimensions may be limited by the tablet decoder.
 
 ### Gaming Mode
 
@@ -93,7 +93,7 @@ Enable Gaming Boost for the bounded ultra-low-latency encoder profile. The host 
 
 ### Customizable
 
-Configure resolution (up to 4K/8K), frame rate (30–120 FPS; 60 FPS is the current balanced default), bitrate and quality presets from the Mac app. The host applies a bounded encoder ladder rather than treating the UI bitrate as an unrestricted wire rate.
+Configure refresh rate (30, 60, 90 or 120 Hz; 60 Hz is the normal default), bitrate and quality presets from the Mac app. Wireless is bounded at 60 FPS; the display resolution and HiDPI profile are fixed. The host applies a bounded encoder ladder rather than treating the UI bitrate as an unrestricted wire rate.
 
 <div align="center">
   <img src="resources/screenshots/mac_settings_1.png" alt="macOS Settings — Display & FPS" height="500"/>
@@ -267,11 +267,11 @@ reconnects. Only bytes from the tablet refresh the deadline.
 2. Open **SideTab** on tablet → switch to the **Wireless** tab → tap **Scan QR Code** → grant camera permission → aim at the QR on the Mac
 3. The tablet remembers the Mac. On subsequent launches, open the Wireless tab and tap **Reconnect** — no rescan is needed unless the token or Mac address changed.
 
-Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates the wireless stream but does not currently provide end-to-end encryption, so use a trusted network. If you need to revoke access, stop active streams, click **Reset Token (forget all)** on the Mac, and re-pair each trusted tablet.
+Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates wireless video and control sockets but is sent over cleartext TCP, as are the video and control messages. Use a trusted network; pairing alone does not prevent interception or replay. If you need to revoke access, stop active streams, click **Reset Token (forget all)** on the Mac, and re-pair each trusted tablet.
 
 Wireless defaults to the native Android `SurfaceView` presentation path. VSR/CfL enhancement remains opt-in, so disabling it keeps the tablet on the lowest-overhead hardware decode path.
 
-USB mode remains the lowest-latency option for drawing or fast-paced gaming. Its normal SDR capture uses video-range `420v` signaling to match the Android hardware decoder and prevent washed or contrast-shifted colors. Wireless adds 10–50 ms depending on WiFi quality. The old full-range `420f` path is retained only as an explicit diagnostic control (`defaults write com.sidescreen.app SideScreen_exp_pixelFormat -string 8bit`).
+USB mode avoids wireless transport variability and is the primary validation path for drawing or fast-paced gaming. Its normal SDR capture uses video-range `420v` signaling to match the Android hardware decoder and prevent washed or contrast-shifted colors. Wireless latency varies with network and device conditions; no fixed additional delay has been verified. The old full-range `420f` path is retained only as an explicit diagnostic control (`defaults write com.sidescreen.app SideScreen_exp_pixelFormat -string 8bit`).
 
 The Mac menu-bar menu includes a compact **Tablet Brightness** slider. It controls the Android panel through the low-latency control channel, remembers the selected level while disconnected, and reapplies it when the tablet reconnects.
 
@@ -287,11 +287,11 @@ First-time setup still needs a screen once to grant Screen Recording permission;
 
 | Setting | Options | Default |
 |---------|---------|---------|
-| Resolution | 720p to 8K, 30+ presets + custom | 1920x1200 |
+| Resolution | Fixed 1400 × 876 logical / 2800 × 1752 physical; decoder limits may reduce encoded dimensions | Fixed |
 | Frame Rate | USB: 30, 60, 90, 120 FPS; Wireless: bounded at 60 FPS | 60 |
 | Bitrate | Host-bounded quality ladder | Host preset |
 | Quality | Ultra Low, Low, Medium, High | Ultra Low |
-| HiDPI (Retina) | On/Off | Off |
+| HiDPI (Retina) | Always on for the fixed display profile | On |
 | Gaming Boost | On/Off (bounded low-latency profile) | Off |
 | Touch Input | On/Off (gates touch and S Pen together) | On |
 

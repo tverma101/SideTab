@@ -1278,18 +1278,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let wirelessClientModel = OSAllocatedUnfairLock<String?>(initialState: nil)
             if sessionMode == .wireless {
                 server.expectedAuthToken = WirelessAuth.loadOrCreate()
-                server.onWirelessClientPaired = { [weak self, weak server] deviceName in
-                    // Written synchronously before the server installs the
-                    // session, so onClientConnected never depends on MainActor
+                server.onWirelessClientPaired = { [weak self, weak server] deviceName, pairingGeneration in
+                    // Written synchronously before protocol startup publishes
+                    // the session, so onClientConnected never depends on MainActor
                     // task ordering for this identity.
                     wirelessClientModel.withLock { $0 = deviceName }
                     // Identity is read on the server's own queue, while the
                     // handshake that produced it is still the live session.
                     guard let server else { return }
                     let event = server.currentSessionEvent()
-                    Task { @MainActor [weak self] in
-                        guard let self = self else { return }
-                        guard self.serverEventGate.acceptsFromActiveServer(event) else { return }
+                    Task { @MainActor [weak self, weak server] in
+                        guard let self, let server,
+                              self.serverEventGate.acceptsFromActiveServer(event),
+                              server.isCurrentPairingGeneration(pairingGeneration) else { return }
                         self.currentWirelessDevice = deviceName
                         self.runtime.currentWirelessDevice = deviceName
                         self.pairedDeviceStore.upsert(name: deviceName, lastConnected: Date())
@@ -1676,7 +1677,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     private func persistWirelessDeviceDisconnect() {
         guard let name = currentWirelessDevice else { return }
-        pairedDeviceStore.upsert(name: name, lastConnected: Date())
+        // A still-live connection may outlast Reset Token or Forget.
+        // Recording its disconnect must not restore an erased pairing row.
+        pairedDeviceStore.recordDisconnect(name: name, lastConnected: Date())
         currentWirelessDevice = nil
         runtime.currentWirelessDevice = nil
     }

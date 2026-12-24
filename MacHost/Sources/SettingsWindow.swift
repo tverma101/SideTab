@@ -1699,7 +1699,14 @@ struct WirelessSection: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .foregroundColor(.red)
+                .disabled(model.isResettingToken)
                 .padding(.top, 6)
+                if let resetError = model.resetTokenError {
+                    Text(resetError)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             },
             trailing: {
                 Button(action: {
@@ -1728,8 +1735,8 @@ struct WirelessSection: View {
             Button("Reset", role: .destructive) { model.resetToken(settings: settings, store: pairedDeviceStore) }
         } message: {
             Text(runtime.isRunning
-                 ? "This forgets every paired device and mints a new pairing token. The server keeps running and advertises the new token. Paired tablets need to scan the new QR before they can reconnect."
-                 : "This will disconnect all paired devices. They will need to scan the new QR to connect again.")
+                 ? "This forgets every paired device and creates a new pairing token. Existing streams stay connected, but old tokens cannot open or reconnect sockets. Stop active streams first if you need to revoke access."
+                 : "This forgets every paired device and creates a new token. Tablets need to scan the new QR to connect again.")
         }
     }
 
@@ -1762,6 +1769,11 @@ final class WirelessSectionModel: ObservableObject {
     /// Why there is no QR, when there is none.
     @Published var qrBlockedReason: String?
     @Published var pairedDevices: [PairedDevice] = []
+    @Published private(set) var isResettingToken = false
+    @Published private(set) var resetTokenError: String?
+    /// Serialize persistence and main-queue adoption even if the settings view
+    /// is recreated during a reset.
+    private static let tokenResetQueue = DispatchQueue(label: "wirelessTokenReset", qos: .userInitiated)
     /// Used to force the relative-time labels to recompute every tick even when
     /// the underlying lastConnected timestamp hasn't changed (e.g. while a
     /// device is disconnected and we still want "5 minutes ago" to count up).
@@ -1839,6 +1851,7 @@ final class WirelessSectionModel: ObservableObject {
     /// a tick that resolves the same hosts/token skips the CoreImage render
     /// entirely instead of rasterizing an identical QR every five seconds.
     func refreshQR(settings: DisplaySettings) {
+        guard !isResettingToken else { return }
         let port = settings.port
         let name = macName ?? "Mac"
         // The running listener owns the token: StreamingServer snapshots it
@@ -1917,15 +1930,35 @@ final class WirelessSectionModel: ObservableObject {
     /// Mints a new token off the main thread, forgets every paired device, and
     /// pushes the minted token directly into any running listener.
     func resetToken(settings: DisplaySettings, store: PairedDeviceStore) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // SecItemDelete + SecItemAdd is one synchronous securityd round trip
-            // that measured ~9 ms on the main thread — 56% of a 60 Hz frame.
+        guard !isResettingToken else { return }
+        isResettingToken = true
+        resetTokenError = nil
+        qrRequest += 1  // fence an old render already in flight
+        renderedPayload = nil
+        qrImage = nil
+        qrBlockedReason = "Resetting pairing token…"
+        Self.tokenResetQueue.async { [weak self] in
+            // Keychain access is synchronous; keep it off the main thread.
             let freshToken = WirelessAuth.reset()
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.cachedToken = freshToken
+                guard let freshToken else {
+                    // Do not clear device history or promise revocation when
+                    // the replacement could not be stored.
+                    guard let self else { return }
+                    self.isResettingToken = false
+                    self.resetTokenError = "Could not reset the pairing token. Stop active streams if revoking access and try again."
+                    self.qrBlockedReason = nil
+                    self.refreshQR(settings: settings)
+                    return
+                }
+                // Persisting the reset is a commitment, even if the
+                // originating view disappeared while Keychain was busy.
                 store.clear()
                 (NSApp.delegate as? AppDelegate)?.adoptPairingToken(freshToken)
+                guard let self else { return }
+                self.cachedToken = freshToken
+                self.isResettingToken = false
+                self.qrBlockedReason = nil
                 self.refreshQR(settings: settings)
                 self.refreshPaired(store: store)
             }

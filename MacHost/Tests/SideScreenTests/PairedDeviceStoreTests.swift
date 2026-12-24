@@ -44,6 +44,26 @@ final class PairedDeviceStoreTests: XCTestCase {
         XCTAssertEqual(store.all().count, 0)
     }
 
+    func testDisconnectUpdatesExistingRowButNeverRestoresForgottenDevices() {
+        let store = freshStore()
+        store.upsert(name: "Synthetic Tablet", lastConnected: Date(timeIntervalSince1970: 1000))
+        let id = store.all().first?.id
+        store.recordDisconnect(name: "Synthetic Tablet", lastConnected: Date(timeIntervalSince1970: 2000))
+        XCTAssertEqual(store.all().first?.id, id)
+        XCTAssertEqual(store.all().first?.lastConnected.timeIntervalSince1970, 2000)
+
+        // Reset Token clears the list while the admitted stream can still be
+        // running. Its eventual disconnect must not restore the old row.
+        store.clear()
+        store.recordDisconnect(name: "Synthetic Tablet", lastConnected: Date(timeIntervalSince1970: 3000))
+        XCTAssertTrue(store.all().isEmpty)
+
+        store.upsert(name: "Synthetic Tablet", lastConnected: Date(timeIntervalSince1970: 4000))
+        store.forget(name: "Synthetic Tablet")
+        store.recordDisconnect(name: "Synthetic Tablet", lastConnected: Date(timeIntervalSince1970: 5000))
+        XCTAssertTrue(store.all().isEmpty)
+    }
+
     func testSortedByLastConnectedDescending() {
         let store = freshStore()
         store.upsert(name: "Old", lastConnected: Date(timeIntervalSince1970: 1000))
