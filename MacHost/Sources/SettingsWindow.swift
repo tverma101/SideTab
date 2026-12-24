@@ -1735,7 +1735,7 @@ struct WirelessSection: View {
             Button("Reset", role: .destructive) { model.resetToken(settings: settings, store: pairedDeviceStore) }
         } message: {
             Text(runtime.isRunning
-                 ? "This forgets every paired device and creates a new pairing token. Existing streams stay connected, but old tokens cannot open or reconnect sockets. Stop active streams first if you need to revoke access."
+                 ? "This forgets every paired device and creates a new pairing token. Existing streams stay connected, but old credentials cannot authenticate new wireless connections. Stop active streams first if you need to revoke access."
                  : "This forgets every paired device and creates a new token. Tablets need to scan the new QR to connect again.")
         }
     }
