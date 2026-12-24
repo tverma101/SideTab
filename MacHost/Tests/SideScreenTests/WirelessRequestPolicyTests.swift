@@ -5,12 +5,14 @@ import XCTest
 final class WirelessRequestPolicyTests: XCTestCase {
     private func decide(
         enabled: Bool = true,
+        consented: Bool = true,
         paired: Bool = true,
         connected: Bool = false,
         since: Duration? = nil
     ) -> Bool {
         WirelessRequestPolicy.shouldSwitchToWireless(
-            enabled: enabled, hasPairedDevice: paired, clientConnected: connected, sinceExplicitUSBChoice: since
+            enabled: enabled, consented: consented, hasPairedDevice: paired,
+            clientConnected: connected, sinceExplicitUSBChoice: since
         )
     }
 
@@ -22,6 +24,11 @@ final class WirelessRequestPolicyTests: XCTestCase {
         XCTAssertFalse(decide(connected: true))
         XCTAssertFalse(decide(enabled: false))
         XCTAssertFalse(decide(paired: false))
+    }
+
+    func testUnconsentedHostNeverSwitchesToUnencryptedWireless() {
+        XCTAssertFalse(decide(consented: false))
+        XCTAssertFalse(decide(enabled: true, consented: false))
     }
 
     func testAFreshUSBChoiceOnTheMacWins() {

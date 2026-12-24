@@ -243,7 +243,7 @@ reconnects. Only bytes from the tablet refresh the deadline.
 
 ### Wireless mode (no cable)
 
-1. Launch **SideTab** on Mac → toggle to the **Wireless** tab → a QR code appears
+1. Launch **SideTab** on Mac → select **Wireless** → read the unencrypted-transport warning and choose **Allow unencrypted wireless** only on a trusted network → click Start and use the pairing QR
 2. Open **SideTab** on tablet → switch to the **Wireless** tab → tap **Scan QR Code** → grant camera permission → aim at the QR on the Mac
 3. The tablet remembers the Mac. On subsequent launches, open the Wireless tab and tap **Reconnect** — no rescan is needed unless the token or Mac address changed.
 
@@ -257,7 +257,7 @@ The Mac menu-bar menu includes a compact **Tablet Brightness** slider. It contro
 
 ### Headless mode (no Mac interaction)
 
-In Settings → Startup, turn on **Launch at Login** and **Auto-start streaming on launch**, then pick the **Startup mode** (Last used, USB or Wireless). On your next login the server starts automatically — just open SideTab on the tablet and tap Connect (USB) or Reconnect (Wireless).
+In Settings → Startup, turn on **Launch at Login** and **Auto-start streaming on launch**, then pick the **Startup mode** (Last used, USB or Wireless). On your next login the server starts automatically if the required permissions are available. Wireless also requires explicit approval of unencrypted transport; previously saved wireless startup preferences alone do not allow it. Open SideTab on the Mac to approve, or select USB. The approval is remembered, and **Disable unencrypted wireless** stops wireless streaming and blocks future wireless starts until approved again. Reset Settings also clears approval.
 
 First-time setup still needs a screen to grant Screen Recording permission. Automatic startup applies after the configured user's login; it does not make the FileVault login screen or a sleeping Mac remotely accessible. For wireless headless use, give the Mac a static IP or DHCP reservation, and consider enabling macOS Screen Sharing as a fallback way in.
 

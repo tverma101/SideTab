@@ -45,6 +45,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private(set) var pairingStartupRevision: UInt64 = 0
     private var latestPairingToken: Data?
     private var publishedServerMode: ConnectionMode?
+    // Latched alongside startGeneration. The currently selected setting can
+    // change before a mode-change task or a consent revocation is delivered.
+    @MainActor private var pendingStartMode: ConnectionMode?
     /// WirelessSectionModel reads this on main alongside its other QR state.
     var pairingTokenForQR: Data? { latestPairingToken }
     var screenCapture: ScreenCapture?
@@ -60,7 +63,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var performance = DisplayPerformanceState()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
-    let pairedDeviceStore = PairedDeviceStore()
+    var pairedDeviceStore = PairedDeviceStore()
     /// Name of the wireless device currently streaming (nil when no wireless client is active).
     /// Used to snapshot the disconnect time and identify the live paired-device row.
     private var currentWirelessDevice: String?
@@ -236,6 +239,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // chosen Startup mode if enabled. No blocking permission modal here —
         // it cannot be acted on when the Mac is headless.
         if settings.autoStartStreamingOnLaunch {
+            // The startup mode was resolved into connectionMode above. Legacy
+            // wireless preferences are not consent for the unencrypted link.
+            guard settings.permitsConnection(mode: settings.connectionMode) else {
+                debugLog("Wireless auto-start blocked: unencrypted transport consent is required")
+                return
+            }
             Task {
                 // CAMPAIGN FORK: forceStart bypass (proven pattern) — skips the
                 // permission/SCShareableContent dance so cold starts bind fast
@@ -815,7 +824,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A paired tablet asked for Wi-Fi while this Mac is in USB mode.
     @MainActor
-    private func answerWirelessRequest(
+    func answerWirelessRequest(
         from deviceName: String,
         server: StreamingServer?,
         reply: @escaping (Bool) -> Void
@@ -826,6 +835,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let switching = WirelessRequestPolicy.shouldSwitchToWireless(
             enabled: settings.followTabletToWireless,
+            // Without explicit consent the host must stay on USB instead of
+            // promising a switch that beginStart() will refuse.
+            consented: settings.permitsConnection(mode: .wireless),
             hasPairedDevice: !pairedDeviceStore.all().isEmpty,
             clientConnected: runtime.clientConnected,
             sinceExplicitUSBChoice: settings.lastExplicitUSBChoice.map { ContinuousClock.now - $0 }
@@ -974,8 +986,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settings.chooseConnectionMode(.usb)
     }
 
+    @MainActor
     @objc private func selectWirelessMode() {
+        guard chooseWirelessMode() else {
+            showSettings()
+            return
+        }
+    }
+
+    /// Switches the selected mode only after unencrypted-transport consent
+    /// exists. Without consent the current mode and any running USB session
+    /// stay untouched. Returns false when consent is missing.
+    @MainActor
+    @discardableResult
+    func chooseWirelessMode() -> Bool {
+        guard settings.permitsConnection(mode: .wireless) else { return false }
         settings.chooseConnectionMode(.wireless)
+        return true
     }
 
     func setupSettingsWindow() {
@@ -1019,6 +1046,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        settings.onWirelessConsentRevoked = { [weak self] in
+            self?.handleWirelessConsentRevoked()
+        }
+
         settings.onToggleServer = { [weak self] in
             // The `self` binding must not outlive the hop: a `guard let self`
             // in the closure body promotes a strong local and makes
@@ -1054,6 +1085,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 self?.repairUSBBridge()
             }
+        }
+    }
+
+    @MainActor
+    func handleWirelessConsentRevoked() {
+        // Cancel before returning from the user action. Start and final
+        // listener publication are main-actor confined, so no later
+        // wireless bind can escape this revocation. A pending USB start
+        // is not a wireless session even if settings already changed.
+        if publishedServerMode == .wireless ||
+            (pendingStartMode == .wireless && isStartingServer) {
+            stopServer()
         }
     }
 
@@ -1103,6 +1146,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ server: StreamingServer, mode: ConnectionMode,
         loadedPairingToken: Data?, loadRevision: UInt64
     ) -> Bool {
+        guard settings.permitsConnection(mode: mode) else { return false }
         let credential = loadRevision == pairingStartupRevision ? loadedPairingToken : latestPairingToken
         if mode == .wireless {
             guard let credential, credential.count == 32 else { return false }
@@ -1248,8 +1292,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// property is published through MainActor.run and guarded by
     /// `startGeneration` against the main-actor `stopServer()`.
     func startServer() async {
-        guard let token = await beginStart() else {
-            debugLog("startServer() ignored — already starting, running, or terminating")
+        guard let (token, startMode) = await beginStart() else {
+            debugLog("startServer() ignored — already starting, running, terminating, or wireless consent absent")
+            await MainActor.run {
+                if !self.isTerminating, !self.settings.permitsConnection(mode: self.settings.connectionMode) {
+                    self.showSettings()
+                }
+            }
             return
         }
         let attempt = StartAttempt()
@@ -1290,7 +1339,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 self.displayTransformStore.update(transform)
                 return (
-                    mode: self.settings.connectionMode,
+                    mode: startMode,
                     requestedRefreshRate: self.settings.effectiveRefreshRate,
                     size: self.settings.resolutionSize,
                     hiDPI: self.settings.hiDPI,
@@ -1303,6 +1352,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
             let sessionMode = config.mode
+            guard await MainActor.run(body: {
+                self.canContinueStart(token, mode: sessionMode)
+            }) else {
+                await rollbackStart(token: token, attempt: attempt, reason: "transport unavailable or startup cancelled")
+                return
+            }
             let sessionFrameRate = WirelessSessionProfile.frameRate(
                 for: sessionMode,
                 requested: config.requestedRefreshRate
@@ -1455,7 +1510,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // overwrite a newer start's server, after which its own rollback
             // cleared the live session's pointer and retired its gate.
             let published = await MainActor.run { () -> Bool in
-                guard self.startGeneration.isCurrent(token),
+                guard self.canContinueStart(token, mode: sessionMode),
                       self.publishStreamingServer(server, mode: sessionMode,
                                                   loadedPairingToken: loadedPairingToken,
                                                   loadRevision: pairingLoadRevision) else { return false }
@@ -1689,13 +1744,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 frameRateCap: sessionMode == .wireless ? WirelessFreshnessPolicy.targetFrameRate : nil,
                 connectionMode: sessionMode
             )
-            server.start(wireless: sessionMode == .wireless)
-
             // Commit in one main-actor step: a stop that landed while the
             // session was being wired is detected here instead of publishing
             // isRunning for a pipeline that was just torn down.
             let committed = await MainActor.run { () -> Bool in
-                guard self.startGeneration.isCurrent(token) else { return false }
+                guard self.canContinueStart(token, mode: sessionMode),
+                      self.streamingServer === server else { return false }
+                // Serialize the actual listener creation with consent
+                // revocation and stop, not only the preceding configuration.
+                guard server.start(wireless: sessionMode == .wireless,
+                                   allowUnencryptedWireless: self.settings.allowsUnencryptedWireless) else { return false }
                 runtime.isRunning = true
                 // A running server earns its status timer even with the
                 // settings window hidden (background replug self-heal).
@@ -1754,9 +1812,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Claim the start latch. Main-actor: the latch and `runtime.isRunning`
     /// have to be read together.
     @MainActor
-    private func beginStart() -> StartGeneration.Token? {
+    func beginStart() -> (StartGeneration.Token, ConnectionMode)? {
         guard !isTerminating, !isStartingServer, !runtime.isRunning else { return nil }
-        return startGeneration.begin()
+        let mode = settings.connectionMode
+        guard settings.permitsConnection(mode: mode), let token = startGeneration.begin() else { return nil }
+        pendingStartMode = mode
+        return (token, mode)
+    }
+
+    @MainActor
+    func canContinueStart(_ token: StartGeneration.Token, mode: ConnectionMode) -> Bool {
+        startGeneration.isCurrent(token) && settings.connectionMode == mode &&
+            settings.permitsConnection(mode: mode)
     }
 
     /// Undo one start attempt and release the latch in a single main-actor
@@ -2529,6 +2596,8 @@ extension AppDelegate: NSMenuDelegate {
             } else {
                 statusTitle = "🟡 Waiting for tablet on port \(settings.port)"
             }
+        } else if !settings.permitsConnection(mode: settings.connectionMode) {
+            statusTitle = "⚪️ Wireless blocked — consent required"
         } else {
             statusTitle = "⚪️ Server stopped"
         }
@@ -2564,7 +2633,7 @@ extension AppDelegate: NSMenuDelegate {
         usb.target = self
         usb.state = settings.connectionMode == .usb ? .on : .off
         modeMenu.addItem(usb)
-        let wireless = NSMenuItem(title: "Wireless", action: #selector(selectWirelessMode), keyEquivalent: "")
+        let wireless = NSMenuItem(title: "Wireless (unencrypted)", action: #selector(selectWirelessMode), keyEquivalent: "")
         wireless.target = self
         wireless.state = settings.connectionMode == .wireless ? .on : .off
         modeMenu.addItem(wireless)

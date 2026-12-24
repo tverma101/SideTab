@@ -14,11 +14,12 @@ enum WirelessRequestPolicy {
 
     static func shouldSwitchToWireless(
         enabled: Bool,
+        consented: Bool = true,
         hasPairedDevice: Bool,
         clientConnected: Bool,
         sinceExplicitUSBChoice: Duration?
     ) -> Bool {
-        guard enabled, hasPairedDevice, !clientConnected else { return false }
+        guard enabled, consented, hasPairedDevice, !clientConnected else { return false }
         return sinceExplicitUSBChoice.map { $0 >= explicitUSBChoiceHold } ?? true
     }
 }
