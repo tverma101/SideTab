@@ -25,7 +25,7 @@ wireless reconnect and efficiency work remains in the working tree.
 - Mac Swift tests: 66 passed, 0 failures.
 - Android unit tests: passed with 0 failures.
 - Release host rebuilt, signed, installed at
-  `/Users/redacted/Applications/SideScreen.app`, and launched.
+  `~/Applications/SideScreen.app`, and launched.
 - Debug APK rebuilt and installed over USB on the tablet; ADB reverse ports
   `54321` and `54322` were present.
 - The installed pair established a live USB session. macOS reported
@@ -134,7 +134,7 @@ path.
 - ADB shell syntax checks and `git diff --check`: passed.
 - With both transports online, the live listing selected the physical USB transport.
 - The rebuilt, signed host was installed at
-  `/Users/redacted/Applications/SideScreen.app` and launched. The live USB
+  `~/Applications/SideScreen.app` and launched. The live USB
   session used ports `54321` and `54322`; the Mac pipeline reported roughly
   66–72 FPS, 9–15 ms average frame age, and zero drops, while Android reported
   zero decoder drops.
