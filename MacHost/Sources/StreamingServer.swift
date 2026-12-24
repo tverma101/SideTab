@@ -511,8 +511,12 @@ class StreamingServer {
     /// listener creation and its initial advertisement ordered with queued
     /// pairing-service refreshes, so a reset can't be overwritten by a stale
     /// initial descriptor. Like stop(), this is not called from networkQueue.
-    func start(wireless: Bool = false) {
+    @discardableResult
+    func start(wireless: Bool = false, allowUnencryptedWireless: Bool = false) -> Bool {
+        // Fail closed at the socket owner's boundary as well as in the UI.
+        guard !wireless || allowUnencryptedWireless else { return false }
         networkQueue.sync { startListeners(wireless: wireless) }
+        return true
     }
 
     private func startListeners(wireless: Bool) {
