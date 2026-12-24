@@ -41,6 +41,12 @@ Until that work lands:
 - do not treat the pairing token as a substitute for transport encryption;
 - assume a network attacker with suitable visibility may be able to observe unencrypted traffic.
 
+Pairing QR codes contain the reusable wireless token. Never share them in screenshots,
+recordings, issues, or public documentation. If a QR has been published or shared
+unintentionally, stop active streams, reset the token on the Mac, and re-pair only
+trusted tablets. Removing the screenshot does not invalidate the token or remove
+prior copies from Git history, caches, or downloads.
+
 The active security/session work is tracked in issues #8, #12, #13, and #34.
 
 ## Secrets and release signing

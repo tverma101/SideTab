@@ -52,9 +52,9 @@ still failed preflight.
 
 ## Installed artifact and recovery
 
-- Corrected bundle: `/Users/redacted/Applications/SideScreen.app`
+- Corrected bundle: `~/Applications/SideScreen.app`
 - Previous installed bundle retained at:
-  `/Users/redacted/Applications/SideScreen.pre-permission-fix-20260815.app`
+  `~/Applications/SideScreen.pre-permission-fix-20260815.app`
 - Earlier source/Android/settings baseline remains at commit
   `fc20cd9c94cf5008e616ae5956b3ec5d0495b61c` and tag
   `backup/2026-08-15-sharpness-paused`.

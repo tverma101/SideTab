@@ -1,5 +1,9 @@
 # Screenshots Guide
 
+**Security:** Never publish a real wireless pairing QR code or other credentials.
+Use a synthetic example instead, and check screenshots for private device or
+network details before committing. A pairing QR code contains the reusable token.
+
 Hướng dẫn capture screenshots đẹp cho SideTab.
 
 ---
