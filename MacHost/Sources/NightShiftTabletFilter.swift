@@ -494,13 +494,26 @@ final class NightShiftTabletFilter {
         return snapshots.serialNumbers.contains { $0 != bound }
     }
 
-    /// Block until work submitted before this call has finished, for app
-    /// termination and tests. Returns false on timeout.
+    /// Block until work submitted before this call has finished. Returns false on timeout.
     @discardableResult
     func waitUntilIdle(timeout: TimeInterval) -> Bool {
+        completionOfQueuedWork().wait(timeout: .now() + timeout) == .success
+    }
+
+    /// Wait away from the caller's actor so AppKit can keep processing events.
+    func awaitIdle(timeout: TimeInterval) async -> Bool {
+        let done = completionOfQueuedWork()
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: done.wait(timeout: .now() + timeout) == .success)
+            }
+        }
+    }
+
+    private func completionOfQueuedWork() -> DispatchSemaphore {
         let done = DispatchSemaphore(value: 0)
         queue.async { done.signal() }
-        return done.wait(timeout: .now() + timeout) == .success
+        return done
     }
 
     /// Invoke `block` after work already queued on the serial filter queue has

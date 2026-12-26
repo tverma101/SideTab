@@ -394,8 +394,8 @@ final class NightShiftMirror {
         // Even when the mirror is already inactive, a stranded snapshot may
         // still be waiting for its first successful hand-back. Stop/Quit is a
         // direct release opportunity, not only a timer retry.
-        filter.release()
         filter.setClientScope(nil)
+        filter.release()
         scheduleRestoreRetryIfNeeded()
     }
 
@@ -474,9 +474,13 @@ final class NightShiftMirror {
         reconciliationTimer?.invalidate()
     }
 
-    /// Bounded so a wedged adb cannot hold up quitting.
-    func releaseForTermination(timeout: TimeInterval = 3) {
-        releaseNow()
-        filter.waitUntilIdle(timeout: timeout)
+    /// Server teardown has already queued the release. Allow time for the
+    /// several adb round trips needed to hand back the panel on a live tablet.
+    func finishReleaseForTermination(timeout: TimeInterval = 10) async {
+        stopRestoreRetry()
+        let finished = await filter.awaitIdle(timeout: timeout)
+        if !finished {
+            debugLog("NightShift: quit restore timed out; pending settings will be retried at launch")
+        }
     }
 }

@@ -158,6 +158,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Display transform published for StreamingServer's network queue.
     private let displayTransformStore = DisplayTransformStore()
     private var isStartingServer: Bool { startGeneration.hasInFlightStart }
+    @MainActor private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("✅ App launched")
@@ -245,6 +246,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func refreshStatusIndicators(forceSurfaceProbe: Bool = false) {
+        guard !isTerminating else { return }
         let settingsVisible = settingsWindow?.window?.isVisible == true
         guard settingsVisible || runtime.isRunning else { return }
         let usbDisplaySleeping = settings.connectionMode == .usb && screenCapture?.displaySleeping == true
@@ -1122,7 +1124,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// `startGeneration` against the main-actor `stopServer()`.
     func startServer() async {
         guard let token = await beginStart() else {
-            debugLog("startServer() ignored — already starting or already running")
+            debugLog("startServer() ignored — already starting, running, or terminating")
             return
         }
         let attempt = StartAttempt()
@@ -1593,7 +1595,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// have to be read together.
     @MainActor
     private func beginStart() -> StartGeneration.Token? {
-        guard !isStartingServer, !runtime.isRunning else { return nil }
+        guard !isTerminating, !isStartingServer, !runtime.isRunning else { return nil }
         return startGeneration.begin()
     }
 
@@ -2310,13 +2312,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         momentumAccumY = 0
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        // Stop momentum scrolling
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        // Stop producers of new adb work and retire the stream before waiting
+        // for its Eye comfort restore. AppKit keeps handling events meanwhile.
         stopMomentumScroll()
-
-        // The status timers are scheduled on the main run loop and are not
-        // tied to cancellables: left alone they kept firing (and could spawn
-        // adb) for the whole termination sequence.
         statusRefreshTimer?.invalidate()
         statusRefreshTimer = nil
         replugRecoveryEndTimer?.invalidate()
@@ -2328,14 +2329,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Flush any debounced brightness persist so the last drag position
         // is not lost to the debounce window on quit.
         nativeBrightness?.flushPersistedLevel()
-
-        // Hand the tablet its own Eye comfort settings back before quitting.
-        nightShiftMirror.releaseForTermination()
-
-        // Stop server and cleanup
         stopServer()
+        Task { @MainActor in
+            await nightShiftMirror.finishReleaseForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
-        // Cancel all combine subscriptions
+    func applicationWillTerminate(_ notification: Notification) {
         cancellables.removeAll()
     }
 
