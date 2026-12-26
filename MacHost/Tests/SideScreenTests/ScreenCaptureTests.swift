@@ -145,6 +145,34 @@ final class ScreenCaptureTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
     }
 
+    /// Blocked work used to take the timer down with it: once every
+    /// global-queue thread was stuck, a hung capture restart never timed out
+    /// and only relaunching the app recovered it.
+    func testBoundedTimeoutFiresWhenGlobalQueueThreadsAreExhausted() async {
+        let release = DispatchSemaphore(value: 0)
+        let blockers = 80
+        for _ in 0..<blockers {
+            DispatchQueue.global(qos: .utility).async { release.wait() }
+        }
+        defer { for _ in 0..<blockers { release.signal() } }
+
+        let probe = expectation(description: "global queues are exhausted")
+        probe.isInverted = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) { probe.fulfill() }
+        await fulfillment(of: [probe], timeout: 1)
+
+        let gate = ManualGate()
+        let timedOut = expectation(description: "timeout fired")
+        Task {
+            _ = try? await ScreenCapture.withBoundedTimeout(seconds: 0.2, description: "test-starved") {
+                try await gate.wait()
+            }
+            timedOut.fulfill()
+        }
+        await fulfillment(of: [timedOut], timeout: 5)
+        gate.open()
+    }
+
     func testNativeCadenceSamplesWithHeadroomAcrossUSBAndWireless() {
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 60, connectionMode: .usb), CMTime(value: 1, timescale: 120))
         XCTAssertEqual(ScreenCapture.minimumFrameInterval(targetFPS: 60, displayFPS: 120, connectionMode: .usb), CMTime(value: 1, timescale: 60))

@@ -300,6 +300,24 @@ class StreamingServer {
     }
     var onWirelessClientPaired: ((String) -> Void)?
 
+    /// Pairing token checked for LAN clients that arrive while the server is in
+    /// USB mode. nil keeps the plain rejection. It is separate from
+    /// `expectedAuthToken` because it never admits a stream and is never
+    /// advertised: it only lets the Mac answer a paired tablet with a reason.
+    var usbModeWirelessToken: Data? {
+        get { sessionState.withLock { $0.usbModeWirelessToken } }
+        set { sessionState.withLock { $0.usbModeWirelessToken = newValue } }
+    }
+    /// Asked once per authenticated Wi-Fi request in USB mode. The reply says
+    /// whether the host is about to switch to wireless.
+    var onWirelessRequestInUSBMode: ((_ deviceName: String, _ reply: @escaping (Bool) -> Void) -> Void)?
+    /// Test seam: lets a loopback test client take the LAN path.
+    var isLocalEndpoint: (NWEndpoint) -> Bool = { $0.isLoopback }
+    /// networkQueue only. Never the live session's `connection`, so a Wi-Fi
+    /// request cannot displace a USB client.
+    private var usbModeWirelessRequests: [NWConnection] = []
+    private static let maxUSBModeWirelessRequests = 4
+
     // Bulk path queues run at .userInitiated: video frames and connection
     // housekeeping are important but not latency-critical, and
     // .userInteractive would pin them to P-cores continuously. The control
@@ -364,6 +382,7 @@ class StreamingServer {
         /// can rotate the token mid-session, so this is read and written from
         /// both the network queue and the main actor and must stay in the lock.
         var expectedAuthToken: Data?
+        var usbModeWirelessToken: Data?
     }
     private let sessionState = OSAllocatedUnfairLock(initialState: SessionState())
 
@@ -1088,12 +1107,70 @@ class StreamingServer {
 
     private func handleConnection(_ newConnection: NWConnection) {
         debugLog("New connection incoming...")
+        if transportMode == .usb, !isLocalEndpoint(newConnection.endpoint) {
+            answerWirelessRequestInUSBMode(newConnection)
+            return
+        }
         if connectionReady, connection != nil {
             debugLog("Live client streaming — new connection held as contender until it speaks")
             armContender(newConnection)
             return
         }
         installConnection(newConnection)
+    }
+
+    /// The Mac is in USB mode, so this client never gets a stream. A paired
+    /// tablet still gets told why, because a silent close looks exactly like a
+    /// dead network and it keeps retrying Wi-Fi forever.
+    private func answerWirelessRequestInUSBMode(_ conn: NWConnection) {
+        guard !isStopped, let token = usbModeWirelessToken,
+              usbModeWirelessRequests.count < Self.maxUSBModeWirelessRequests else {
+            debugLog("Rejecting LAN client: USB mode is active")
+            conn.cancel()
+            return
+        }
+        usbModeWirelessRequests.append(conn)
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            switch state {
+            case .ready:
+                self.runAuthHandshake(
+                    connection: conn,
+                    expectedToken: token,
+                    onAuthenticated: { [weak self, weak conn] deviceName in
+                        guard let self, let conn else { return }
+                        self.replyToWirelessRequest(from: deviceName, on: conn)
+                    }
+                )
+            case .failed:
+                conn.cancel()
+                self.usbModeWirelessRequests.removeAll { $0 === conn }
+            case .cancelled:
+                self.usbModeWirelessRequests.removeAll { $0 === conn }
+            default:
+                break
+            }
+        }
+        conn.start(queue: networkQueue)
+    }
+
+    private func replyToWirelessRequest(from deviceName: String, on conn: NWConnection) {
+        guard let decide = onWirelessRequestInUSBMode else {
+            sendAuthResponse(conn, status: .hostInUSBMode, thenClose: true)
+            return
+        }
+        // The host answers from its main actor. Bound the wait so a stuck host
+        // cannot hold this slot open.
+        networkQueue.asyncAfter(deadline: .now() + 5) { [weak conn] in conn?.cancel() }
+        decide(deviceName) { [weak self, weak conn] switching in
+            guard let self, let conn else { return }
+            debugLog("Paired tablet asked for Wi-Fi in USB mode — \(switching ? "switching" : "staying on USB")")
+            self.sendAuthResponse(
+                conn,
+                status: switching ? .hostSwitchingToWireless : .hostInUSBMode,
+                thenClose: true
+            )
+        }
     }
 
     /// Full takeover path used when no live client is streaming (or a
@@ -1792,6 +1869,7 @@ class StreamingServer {
     private func runAuthHandshake(
         connection conn: NWConnection,
         expectedToken: Data,
+        onAuthenticated: ((String) -> Void)? = nil,
         onSuccess: (() -> Void)? = nil
     ) {
         let deadline = DispatchWorkItem {
@@ -1849,6 +1927,10 @@ class StreamingServer {
                     if WirelessAuth.validate(parsed.token, expected: expectedToken) {
                         deadline.cancel()
                         debugLog("Wireless auth OK — device: \(parsed.deviceName)")
+                        if let onAuthenticated {
+                            onAuthenticated(parsed.deviceName)
+                            return
+                        }
                         self.sendAuthResponse(conn, status: .ok, thenClose: false)
                         self.onWirelessClientPaired?(parsed.deviceName)
                         if let onSuccess {
@@ -2646,6 +2728,8 @@ class StreamingServer {
             connection?.cancel()
             listener?.cancel()
             if let c = contender { clearContender(c, cancelSocket: true) }
+            usbModeWirelessRequests.forEach { $0.cancel() }
+            usbModeWirelessRequests.removeAll()
             connection = nil
             listener = nil
         }

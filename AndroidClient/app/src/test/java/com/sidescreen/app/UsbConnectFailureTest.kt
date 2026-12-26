@@ -42,6 +42,11 @@ class UsbConnectFailureTest {
     }
 
     @Test
+    fun aSilentTunnelIsNotReportedAsAStoppedMacServer() {
+        assertEquals(UsbConnectFailure.TUNNEL_STUCK, UsbConnectFailure.from(UsbTunnelSilentException()))
+    }
+
+    @Test
     fun anyOtherFailureIsOther() {
         assertEquals(UsbConnectFailure.OTHER, UsbConnectFailure.from(IOException("reset by peer")))
     }

@@ -272,6 +272,14 @@ class ScreenCapture {
         sessionLock.withLock { !$0.isStreaming && $0.generation == gen }
     }
 
+    /// Dedicated so the bound still fires when blocked work has used up every
+    /// global-queue thread. That is exactly when a hang needs its timeout: a
+    /// timer on a global queue stays silent there and the restart never ends.
+    private static let boundedTimeoutQueue = DispatchQueue(
+        label: "com.sidescreen.bounded-timeout",
+        qos: .userInitiated
+    )
+
     /// Hard wall-clock bound for an async API that is known to hang.
     /// `Task.sleep` cannot provide one: a throwing task group always awaits
     /// every child, and `cancelAll()` cannot un-park a hung XPC continuation,
@@ -295,7 +303,7 @@ class ScreenCapture {
                     debugLog("\(description) timed out after \(budget)s")
                 }
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timeoutWork)
+            boundedTimeoutQueue.asyncAfter(deadline: .now() + seconds, execute: timeoutWork)
             Task {
                 do {
                     let value = try await operation()

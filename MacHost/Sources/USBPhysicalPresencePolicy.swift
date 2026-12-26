@@ -54,4 +54,21 @@ struct USBPhysicalPresencePolicy {
         }
         return IOIteratorIsValid(iterator) != 0 ? attachments : nil
     }
+
+    /// True when a USB device on this Mac publishes the Android debugging
+    /// interface (class 0xFF, subclass 0x42, protocol 1). macOS sees this even
+    /// when the adb server has lost the tablet, which is what separates "adb
+    /// needs a restart" from "no cable".
+    static func debuggingInterfaceAttached() -> Bool {
+        guard let matching = IOServiceMatching("IOUSBHostInterface") as NSMutableDictionary? else { return false }
+        matching[kIOPropertyMatchKey] = [
+            "bInterfaceClass": 0xFF,
+            "bInterfaceSubClass": 0x42,
+            "bInterfaceProtocol": 1,
+        ]
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        IOObjectRelease(service)
+        return true
+    }
 }

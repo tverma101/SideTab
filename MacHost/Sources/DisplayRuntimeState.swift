@@ -22,6 +22,9 @@ final class DisplayRuntimeState: ObservableObject {
     /// next to the Repair USB Bridge button.
     @Published var usbRepairInFlight = false
     @Published var usbRepairResult: String?
+    /// Why the app changed the connection mode by itself. Cleared when the
+    /// user picks a mode.
+    @Published var connectionNotice: String?
     @Published var wifiConnected = false
     @Published var listeningAddress: String?
     @Published var isRunning = false

@@ -15,6 +15,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Locale
@@ -63,7 +64,7 @@ class StreamClient(
         val output: DataOutputStream?,
         val input: DataInputStream?,
         val socket: Socket?,
-        val pendingSocket: Socket?,
+        val pendingSockets: List<Socket>,
     )
 
     private data class VideoProbe(
@@ -97,8 +98,11 @@ class StreamClient(
     @Volatile
     private var transportGeneration = 0L
 
-    @Volatile
-    private var pendingSocket: Socket? = null
+    /**
+     * Sockets that are connecting or authenticating. More than one while
+     * several addresses of the same Mac are raced. Guarded by [transportLock].
+     */
+    private val pendingSockets = mutableSetOf<Socket>()
 
     @Volatile
     private var connectionAttemptCancelled = false
@@ -124,6 +128,7 @@ class StreamClient(
     @Volatile var onConnectionStatus: ((Boolean) -> Unit)? = null
     @Volatile var onHostVideoStandbyChanged: ((Boolean) -> Unit)? = null
     @Volatile internal var onWirelessRetrying: ((attempt: Int, maxAttempts: Int) -> Unit)? = null
+    @Volatile internal var onWirelessHostSwitching: (() -> Unit)? = null
     @Volatile var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
     @Volatile var onStats: ((Double, Double) -> Unit)? = null
     @Volatile var onCodecSelected: ((Boolean) -> Unit)? = null
@@ -337,6 +342,7 @@ class StreamClient(
             controlChannel.setNetwork(null)
             controlChannel.setHost(controlHost)
             var connectionEstablished = false
+            var awaitingFirstByte = false
             try {
                 val s = Socket()
                 if (!registerPendingSocket(s)) {
@@ -352,13 +358,27 @@ class StreamClient(
                 // The local adb reverse listener can accept TCP even when
                 // nothing is listening on the Mac. Wait for video or HOST_IDLE
                 // so an early EOF is reported as a failed connection.
-                receiveData(generation) {
+                awaitingFirstByte = true
+                s.soTimeout = USB_FIRST_BYTE_TIMEOUT_MS
+                receiveData(
+                    generation,
+                    onFirstByte = {
+                        awaitingFirstByte = false
+                        s.soTimeout = 0
+                    },
+                ) {
                     connectionEstablished = true
                     onConnectionStatus?.invoke(true)
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (caught: Exception) {
+                val e =
+                    if (awaitingFirstByte && caught is SocketTimeoutException) {
+                        UsbTunnelSilentException()
+                    } else {
+                        caught
+                    }
                 if (!connectionAttemptCancelled) {
                     Log.e(TAG, "❌ Connection error", e)
                     // The caller owns initial-connect failure reporting. Once a
@@ -380,6 +400,10 @@ class StreamClient(
         object TokenRejected : WirelessConnectError("Token rejected — re-pair required")
 
         object ProtocolError : WirelessConnectError("Connection error, please rescan QR")
+
+        object HostInUsbMode : WirelessConnectError("The Mac is set to USB")
+
+        object HostSwitching : WirelessConnectError("The Mac is switching to wireless")
     }
 
     /**
@@ -410,6 +434,7 @@ class StreamClient(
         var everConnected = false
         var reconnectAttempt = 0
         var terminalError: WirelessConnectError? = null
+        val hostSwitch = HostSwitchWait()
 
         try {
             while (!connectionAttemptCancelled) {
@@ -469,6 +494,7 @@ class StreamClient(
                     try {
                         receiveData(generation, onSync = { receivedSyncFrame = true }) {
                             everConnected = true
+                            hostSwitch.onConnected()
                             lastReadyHost = connectedHost
                             onConnectionStatus?.invoke(true)
                         }
@@ -480,14 +506,25 @@ class StreamClient(
                     }
                 } catch (e: WirelessConnectError) {
                     cleanupTransport()
-                    terminalError = e
+                    if (e is WirelessConnectError.HostSwitching) hostSwitch.onAnnounced()
+                    val restarting =
+                        e is WirelessConnectError.HostSwitching || e is WirelessConnectError.NetworkUnreachable
+                    // The caller has no "switching" outcome: once the wait is
+                    // over, a Mac that never came back is simply unreachable.
+                    terminalError = if (restarting) WirelessConnectError.NetworkUnreachable else e
+                    if (restarting && hostSwitch.isWaiting) {
+                        onWirelessHostSwitching?.invoke()
+                        delay(HostSwitchWait.RETRY_DELAY_MS)
+                        continue
+                    }
                     // Stop retrying a rejected token or a framing mismatch, and
                     // stop retrying a host we never reached. Identity/protocol
                     // outcomes only throw below; MainActivity's catch owns the
                     // cleanup and the specific repair panel.
                     if (!everConnected ||
                         e is WirelessConnectError.TokenRejected ||
-                        e is WirelessConnectError.ProtocolError
+                        e is WirelessConnectError.ProtocolError ||
+                        e is WirelessConnectError.HostInUsbMode
                     ) {
                         break
                     }
@@ -505,6 +542,10 @@ class StreamClient(
                 } catch (e: IOException) {
                     cleanupTransport()
                     terminalError = WirelessConnectError.NetworkUnreachable
+                    if (hostSwitch.isWaiting) {
+                        delay(HostSwitchWait.RETRY_DELAY_MS)
+                        continue
+                    }
                     if (!everConnected) {
                         break
                     }
@@ -564,22 +605,32 @@ class StreamClient(
         controlChannel.setNetwork(wifiNetwork)
         var anyUnreachable = false
         var anyTokenRejected = false
-        for ((index, targetHost) in retryHosts.withIndex()) {
+        val remaining = retryHosts.toMutableList()
+        while (remaining.isNotEmpty() && !connectionAttemptCancelled) {
+            val racing = remaining.toList()
+            val outcome =
+                HostRace.run<Socket>(
+                    count = racing.size,
+                    staggerMs = WIRELESS_HOST_STAGGER_MS,
+                    isCancelled = { connectionAttemptCancelled },
+                    discard = ::closePending,
+                ) { index, abandoned ->
+                    connectWirelessSocket(racing[index], wifiNetwork, connectTimeoutMs, abandoned)
+                }
+            if (outcome.failed.isNotEmpty()) anyUnreachable = true
+            outcome.failed.forEach { remaining.remove(racing[it]) }
+            val connectingSocket = outcome.connection ?: break
+            val targetHost = racing[checkNotNull(outcome.winnerIndex)]
+            remaining.remove(targetHost)
+            closePendingExcept(connectingSocket)
             try {
                 val generation =
-                    openWirelessTransportOnHost(
-                        targetHost,
-                        token,
-                        deviceName,
-                        connectTimeoutMs,
-                        handshakeTimeoutMs,
-                        wifiNetwork,
-                    )
+                    authenticateWirelessSocket(connectingSocket, token, deviceName, handshakeTimeoutMs)
                 connectedHost = targetHost
                 if (controlHostFollowsVideo) {
                     controlChannel.setHost(targetHost)
                 }
-                Log.i(TAG, "connectWireless: video handshake succeeded on host ${index + 1}/${retryHosts.size} $targetHost")
+                Log.i(TAG, "connectWireless: video handshake succeeded on $targetHost")
                 return generation
             } catch (error: WirelessConnectError) {
                 if (connectionAttemptCancelled) throw error
@@ -587,30 +638,30 @@ class StreamClient(
                     is WirelessConnectError.NetworkUnreachable -> anyUnreachable = true
                     is WirelessConnectError.TokenRejected -> anyTokenRejected = true
                     is WirelessConnectError.ProtocolError -> Unit
+                    // Only the paired Mac can send these, so this is the right host.
+                    is WirelessConnectError.HostInUsbMode,
+                    is WirelessConnectError.HostSwitching,
+                    -> throw error
                 }
-                Log.w(TAG, "connectWireless: host ${index + 1}/${retryHosts.size} $targetHost failed; trying next candidate")
+                Log.w(TAG, "connectWireless: $targetHost failed; ${remaining.size} candidates left")
             }
         }
         // A stale address can belong to a different host now. Only offer
         // re-pairing when no candidate was merely unreachable (which should
         // still trigger Bonjour discovery to find the real Mac).
         throw when {
-            anyUnreachable -> WirelessConnectError.NetworkUnreachable
+            anyUnreachable || connectionAttemptCancelled -> WirelessConnectError.NetworkUnreachable
             anyTokenRejected -> WirelessConnectError.TokenRejected
             else -> WirelessConnectError.ProtocolError
         }
     }
 
-    private fun openWirelessTransportOnHost(
-        targetHost: String,
+    private fun authenticateWirelessSocket(
+        connectingSocket: Socket,
         token: ByteArray,
         deviceName: String,
-        connectTimeoutMs: Int,
         handshakeTimeoutMs: Int,
-        wifiNetwork: Network?,
     ): Long {
-        val connectingSocket = connectWirelessSocket(targetHost, wifiNetwork, connectTimeoutMs)
-
         if (connectionAttemptCancelled) {
             closePending(connectingSocket)
             throw WirelessConnectError.NetworkUnreachable
@@ -687,6 +738,16 @@ class StreamClient(
                 throw WirelessConnectError.TokenRejected
             }
 
+            AuthHandshake.ResponseStatus.HOST_IN_USB_MODE -> {
+                closePending(connectingSocket)
+                throw WirelessConnectError.HostInUsbMode
+            }
+
+            AuthHandshake.ResponseStatus.HOST_SWITCHING_TO_WIRELESS -> {
+                closePending(connectingSocket)
+                throw WirelessConnectError.HostSwitching
+            }
+
             else -> {
                 closePending(connectingSocket)
                 throw WirelessConnectError.ProtocolError
@@ -705,7 +766,9 @@ class StreamClient(
         targetHost: String,
         wifiNetwork: Network?,
         connectTimeoutMs: Int,
+        abandoned: () -> Boolean,
     ): Socket {
+        val wifiIsDefaultRoute = wifiNetwork != null && isActiveNetwork(wifiNetwork)
         val routes: List<Pair<String, () -> Socket>> = buildList {
             if (wifiNetwork != null) {
                 add("WiFi-factory" to { wifiNetwork.socketFactory.createSocket() })
@@ -721,8 +784,8 @@ class StreamClient(
         }
         var lastError: IOException? = null
 
-        routes.forEachIndexed { index, route ->
-            if (connectionAttemptCancelled) {
+        for ((index, route) in routes.withIndex()) {
+            if (connectionAttemptCancelled || abandoned()) {
                 throw WirelessConnectError.NetworkUnreachable
             }
             var candidate: Socket? = null
@@ -757,6 +820,7 @@ class StreamClient(
                     "connectWireless: TCP ${route.first} route ${index + 1}/${routes.size} failed: " +
                         "${e.javaClass.simpleName}: ${e.message}",
                 )
+                if (routeFailureIsFinal(e, wifiIsDefaultRoute)) break
             }
         }
 
@@ -767,6 +831,9 @@ class StreamClient(
         }
         throw WirelessConnectError.NetworkUnreachable
     }
+
+    private fun isActiveNetwork(network: Network): Boolean =
+        context?.getSystemService(ConnectivityManager::class.java)?.activeNetwork == network
 
     @Suppress("DEPRECATION") // Include available WiFi when cellular is the active default route.
     private fun selectWifiNetwork(): Network? {
@@ -800,10 +867,9 @@ class StreamClient(
         val output = DataOutputStream(s.getOutputStream())
         val generation =
             synchronized(transportLock) {
-                if (connectionAttemptCancelled || pendingSocket !== s) {
+                if (connectionAttemptCancelled || !pendingSockets.remove(s)) {
                     throw IOException("Transport retired before protocol startup")
                 }
-                pendingSocket = null
                 transportGeneration += 1
                 socket = s
                 inputStream = input
@@ -933,15 +999,19 @@ class StreamClient(
             if (connectionAttemptCancelled) {
                 false
             } else {
-                pendingSocket = candidate
+                pendingSockets += candidate
                 true
             }
         }
 
     private fun clearPendingSocket(expected: Socket) {
-        synchronized(transportLock) {
-            if (pendingSocket === expected) pendingSocket = null
-        }
+        synchronized(transportLock) { pendingSockets -= expected }
+    }
+
+    /** Ends the addresses that lost the race without waiting for their timeout. */
+    private fun closePendingExcept(winner: Socket) {
+        val losers = synchronized(transportLock) { pendingSockets.filter { it !== winner } }
+        losers.forEach(::closePending)
     }
 
     private fun closePending(expected: Socket) {
@@ -965,6 +1035,7 @@ class StreamClient(
     private suspend fun receiveData(
         generation: Long,
         onSync: () -> Unit = {},
+        onFirstByte: () -> Unit = {},
         onReady: () -> Unit,
     ) =
         withContext(Dispatchers.IO) {
@@ -977,7 +1048,7 @@ class StreamClient(
             withStandbyAwareVideoStartupDeadline(videoSocket, VIDEO_START_TIMEOUT_MS, onTimeout = {
                 diagLog { "Video startup timed out waiting for a sync frame (generation=$generation)" }
             }) { onStartupSignal ->
-                readVideoMessages(input, generation, onStartupSignal, onSync, onReady)
+                readVideoMessages(input, generation, onStartupSignal, onSync, onFirstByte, onReady)
             }
         }
 
@@ -986,6 +1057,7 @@ class StreamClient(
         generation: Long,
         onStartupSignal: (VideoStartupSignal) -> Boolean,
         onSync: () -> Unit,
+        onFirstByte: () -> Unit,
         onReady: () -> Unit,
     ) {
         val pongBuffer = ByteArray(8)
@@ -993,6 +1065,7 @@ class StreamClient(
         var idle = false
         var waitingForSync = true
         var readyAnnounced = false
+        var sawFirstByte = false
         fun announceReady() {
             if (!readyAnnounced && isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
                 readyAnnounced = true
@@ -1013,6 +1086,10 @@ class StreamClient(
 
         while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
             val type = input.readByte()
+            if (!sawFirstByte) {
+                sawFirstByte = true
+                onFirstByte()
+            }
             // Any byte off the video socket is proof the host is alive, not
             // just video frames. The probe watchdog used to watch frame
             // arrivals only, so a stream that was demonstrably alive but
@@ -1744,10 +1821,6 @@ class StreamClient(
 
     fun disconnect() {
         connectionAttemptCancelled = true
-        try {
-            pendingSocket?.close()
-        } catch (_: Exception) {
-        }
         cleanupTransport()
         shutdownTouchExecutor()
         onConnectionStatus?.invoke(false)
@@ -1770,12 +1843,12 @@ class StreamClient(
                         output = outputStream,
                         input = inputStream,
                         socket = socket,
-                        pendingSocket = pendingSocket,
+                        pendingSockets = pendingSockets.toList(),
                     )
                 outputStream = null
                 inputStream = null
                 socket = null
-                pendingSocket = null
+                pendingSockets.clear()
                 isConnected = false
                 hostVideoIdle = false
                 state
@@ -1788,7 +1861,7 @@ class StreamClient(
 
         // Close sockets before wrappers so a pending read or write can leave.
         runCatching { retired.socket?.close() }
-        runCatching { retired.pendingSocket?.close() }
+        retired.pendingSockets.forEach { runCatching { it.close() } }
         try {
             retired.output?.close()
         } catch (_: Exception) {
@@ -1881,6 +1954,11 @@ class StreamClient(
         private const val VIDEO_PROBE_INTERVAL_NS = 3_000_000_000L
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val VIDEO_START_TIMEOUT_MS = 20_000L
+        // The host sends its display config about 250 ms after a real connect.
+        private const val USB_FIRST_BYTE_TIMEOUT_MS = 5_000
+        // Long enough for a healthy address to win alone, short enough that a
+        // dead one is not waited for.
+        private const val WIRELESS_HOST_STAGGER_MS = 300L
         // Five-second USB safety GOP plus one second of scheduling/decode slack.
         // Wireless uses a 30-second fallback GOP on MacHost, so give it 35s
         // before asking for an unsolicited keyframe refresh.
@@ -1983,11 +2061,32 @@ class StreamClient(
             terminal: WirelessConnectError?,
         ): WirelessLoopOutcome {
             if (cancelled) return WirelessLoopOutcome.CANCELLED
-            if (!everConnected || terminal is WirelessConnectError.TokenRejected || terminal is WirelessConnectError.ProtocolError) {
+            if (!everConnected ||
+                terminal is WirelessConnectError.TokenRejected ||
+                terminal is WirelessConnectError.ProtocolError ||
+                terminal is WirelessConnectError.HostInUsbMode
+            ) {
                 return WirelessLoopOutcome.THROW
             }
             return WirelessLoopOutcome.REPORT_DISCONNECT
         }
+
+        /**
+         * Whether another route to the same address can still help. When Wi-Fi
+         * is already the default route they all take the same path, so an
+         * address nobody answers at is dead on every one of them. Android wraps
+         * that case in a plain ConnectException that names the errno.
+         */
+        internal fun routeFailureIsFinal(
+            error: IOException,
+            wifiIsDefaultRoute: Boolean,
+        ): Boolean =
+            wifiIsDefaultRoute &&
+                (
+                    error is SocketTimeoutException ||
+                        error is NoRouteToHostException ||
+                        error.message?.contains("EHOSTUNREACH") == true
+                )
 
         internal fun reconnectDelayMs(attempt: Int): Long {
             val shift = (attempt - 1).coerceIn(0, 20)

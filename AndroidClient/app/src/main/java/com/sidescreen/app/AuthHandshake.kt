@@ -9,6 +9,12 @@ object AuthHandshake {
         INVALID_TOKEN(0x01),
         INVALID_MAGIC(0x02),
         INVALID_NAME(0x03),
+
+        /** The token is valid, but the Mac is staying in USB mode. */
+        HOST_IN_USB_MODE(0x04),
+
+        /** The token is valid and the Mac is restarting in wireless mode. */
+        HOST_SWITCHING_TO_WIRELESS(0x05),
         ;
 
         companion object {

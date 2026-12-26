@@ -85,4 +85,21 @@ final class StatusDetectorTests: XCTestCase {
         XCTAssertTrue(status.hint.contains("Repair USB Bridge"))
         XCTAssertFalse(status.hint.contains("cable"))
     }
+
+    // MARK: - Attached but missing from ADB
+
+    func testCableWithoutAnADBListingIsReportedAsLost() {
+        XCTAssertEqual(StatusDetector.refine(.notDetected, debuggingInterfaceAttached: { true }), .attachedButUnlisted)
+        XCTAssertEqual(StatusDetector.refine(.notDetected, debuggingInterfaceAttached: { false }), .notDetected)
+        XCTAssertTrue(ADBUSBDeviceStatus.attachedButUnlisted.needsAction)
+        XCTAssertFalse(ADBUSBDeviceStatus.attachedButUnlisted.isConnected)
+    }
+
+    func testAListedTabletSkipsTheCableLookup() {
+        let status = StatusDetector.refine(.offline(serial: "T")) {
+            XCTFail("a listed tablet needs no cable lookup")
+            return true
+        }
+        XCTAssertEqual(status, .offline(serial: "T"))
+    }
 }

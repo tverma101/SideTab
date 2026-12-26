@@ -11,7 +11,7 @@ data class WirelessRecoveryActions(
     val rescanLabel: String,
 ) {
     companion object {
-        const val SCAN_QR_LABEL = "Scan QR Code"
+        const val SCAN_QR_LABEL = "Scan QR code"
         const val SCAN_QR_INSTEAD_LABEL = "Pair again (scan QR)"
 
         fun forState(
