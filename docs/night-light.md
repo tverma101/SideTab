@@ -104,7 +104,8 @@ settings are saved in UserDefaults
 (`SideScreen_nightShiftEyeComfortSnapshots`, by `ro.serialno`) before the
 first override, so a quit or crash cannot lose them. If a release finds no
 tablet (cable already out, adb slow at quit), it is retried every 15 s and
-from the next launch until the saved settings are back on the tablet. While
+from the next launch until the saved settings are back on the tablet. On quit,
+the host stops the stream and gives the restore up to 10 s to finish. While
 mirroring, adb/probe/write failures are retried by re-emitting the current
 known target every 15 s rather than waiting for the next Night Shift change.
 

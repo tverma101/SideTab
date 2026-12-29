@@ -706,6 +706,47 @@ final class NightShiftTabletFilterTests: XCTestCase {
 
     // MARK: - Mirror lifecycle
 
+    @MainActor
+    func testQuitWaitsForTabletRestoreWithoutBlockingTheMainActor() async {
+        let original = EyeComfortSettings(filter: 1, level: 2, scheduled: 1, type: 2)
+        let tablet = FakeSamsungTablet(original, serial: "R52")
+        let restoreStarted = expectation(description: "tablet is waiting for the off intent to execute")
+        let allowRestore = DispatchSemaphore(value: 0)
+        let store = makeStore()
+        let filter = NightShiftTabletFilter(
+            listDevices: { "List of devices attached\nR52 device usb:1-1 model:SM_X800\n" },
+            reverseList: reverseMappingForTests,
+            shell: { _, script in tablet.run(script) },
+            snapshots: store,
+            pause: { _ in
+                restoreStarted.fulfill()
+                _ = allowRestore.wait(timeout: .now() + 2)
+                tablet.settle()
+            }
+        )
+        let reading = NightShiftReading(active: true, automaticScheduleEnabled: false, strength: 0.9, kelvin: 3_000)
+        let mirror = NightShiftMirror(
+            monitor: NightShiftMonitor(pollS: 60, probe: { reading }),
+            filter: filter,
+            isEnabled: { true }
+        )
+        connectUSB(mirror, generation: 1)
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+        XCTAssertEqual(tablet.panelLevel, 9)
+        tablet.autoSettle = false
+
+        let quit = Task { @MainActor in
+            mirror.releaseNow()
+            await mirror.finishReleaseForTermination()
+            XCTAssertEqual(tablet.settings, original)
+            XCTAssertFalse(filter.hasPendingRestores)
+        }
+        await fulfillment(of: [restoreStarted], timeout: 1)
+        XCTAssertEqual(store.snapshot(for: "R52"), original)
+        allowRestore.signal()
+        await quit.value
+    }
+
     func testMirrorGracePreservesTheSamePhysicalReconnect() async {
         await MainActor.run {
             let tablet = FakeSamsungTablet(EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2), serial: "R52")
