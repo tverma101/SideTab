@@ -92,6 +92,36 @@ final class USBModeWirelessRequestTests: XCTestCase {
         XCTAssertTrue(reply.isEmpty)
     }
 
+    func testTokenRotationWhileRequestIsInFlightRejectsTheOldToken() async throws {
+        let server = makeServer()
+        server.onWirelessRequestInUSBMode = { _, _ in XCTFail("rotated token reached the host") }
+        server.start()
+        defer { server.stop() }
+        for _ in 0..<200 where (server.boundVideoPort ?? .any) == .any {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let port = try XCTUnwrap(server.boundVideoPort)
+        let client = NWConnection(host: .ipv4(.loopback), port: port, using: .tcp)
+        defer { client.cancel() }
+        client.start(queue: .global())
+        // Let the accepted USB-mode connection capture its auth generation.
+        for _ in 0..<200 {
+            if case .ready = client.state { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        server.usbModeWirelessToken = Data(repeating: 8, count: 32)
+        client.send(content: request(token: token), completion: .contentProcessed { _ in })
+        let reply = try await ScreenCapture.withBoundedTimeout(seconds: 5, description: "rotated handshake reply") {
+            await withCheckedContinuation { continuation in
+                client.receive(minimumIncompleteLength: 5, maximumLength: 5) { data, _, _, _ in
+                    continuation.resume(returning: data ?? Data())
+                }
+            }
+        }
+        XCTAssertEqual(reply, HandshakeCodec.encodeResponse(status: .invalidToken))
+    }
+
     private func exchange(_ request: Data, with server: StreamingServer) async throws -> Data {
         for _ in 0..<200 where (server.boundVideoPort ?? .any) == .any {
             try await Task.sleep(nanoseconds: 10_000_000)

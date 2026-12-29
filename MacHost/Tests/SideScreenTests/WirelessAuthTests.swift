@@ -148,6 +148,29 @@ final class AppDelegatePairingPublicationTests: XCTestCase {
     }
 
     @MainActor
+    func testUSBReplyTokenIsFencedAcrossStartupPublicationAndReset() {
+        let app = AppDelegate()
+        let usb = StreamingServer(port: 0, controlPort: 0)
+        let oldToken = Data(repeating: 0x51, count: 32)
+        let newToken = Data(repeating: 0x52, count: 32)
+        let loadRevision = app.pairingStartupRevision
+
+        // A reset that landed after the USB start loaded its snapshot wins.
+        app.adoptPairingToken(newToken)
+        XCTAssertTrue(app.publishStreamingServer(usb, mode: .usb,
+                                                 loadedPairingToken: oldToken,
+                                                 loadRevision: loadRevision))
+        XCTAssertNil(usb.expectedAuthToken)
+        XCTAssertEqual(usb.usbModeWirelessToken, newToken)
+
+        // A later reset still revokes the USB-mode reply token.
+        let newerToken = Data(repeating: 0x53, count: 32)
+        app.adoptPairingToken(newerToken)
+        XCTAssertEqual(usb.usbModeWirelessToken, newerToken)
+        XCTAssertNil(usb.expectedAuthToken)
+    }
+
+    @MainActor
     func testResetWhileUSBPublishedNeverInstallsAPairingCredentialOnUSB() {
         let app = AppDelegate()
         let usb = StreamingServer(port: 0, controlPort: 0)
