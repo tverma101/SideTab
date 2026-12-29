@@ -11,6 +11,10 @@ enum HandshakeStatus: UInt8 {
     case invalidToken = 0x01
     case invalidMagic = 0x02
     case invalidName = 0x03
+    /// Valid token, but the Mac is staying in USB mode.
+    case hostInUSBMode = 0x04
+    /// Valid token, and the Mac is restarting its server in wireless mode.
+    case hostSwitchingToWireless = 0x05
 }
 
 struct ParsedHandshake {

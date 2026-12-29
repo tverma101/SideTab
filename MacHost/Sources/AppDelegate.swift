@@ -178,6 +178,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Setup settings window
         setupSettingsWindow()
 
+        // Resolve the startup mode before the mode observer exists. Assigning
+        // it afterwards made every launch start the server, tear it down and
+        // start it again.
+        if settings.autoStartStreamingOnLaunch {
+            settings.connectionMode = settings.startupMode.resolved(lastUsed: settings.connectionMode)
+        }
+
         // Setup settings observers
         setupSettingsObservers()
 
@@ -217,7 +224,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // chosen Startup mode if enabled. No blocking permission modal here —
         // it cannot be acted on when the Mac is headless.
         if settings.autoStartStreamingOnLaunch {
-            settings.connectionMode = settings.startupMode
             Task {
                 // CAMPAIGN FORK: forceStart bypass (proven pattern) — skips the
                 // permission/SCShareableContent dance so cold starts bind fast
@@ -776,6 +782,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A paired tablet asked for Wi-Fi while this Mac is in USB mode.
+    @MainActor
+    private func answerWirelessRequest(
+        from deviceName: String,
+        server: StreamingServer?,
+        reply: @escaping (Bool) -> Void
+    ) {
+        guard let server, streamingServer === server, settings.connectionMode == .usb else {
+            reply(false)
+            return
+        }
+        let switching = WirelessRequestPolicy.shouldSwitchToWireless(
+            enabled: settings.followTabletToWireless,
+            hasPairedDevice: !pairedDeviceStore.all().isEmpty,
+            clientConnected: runtime.clientConnected,
+            sinceExplicitUSBChoice: settings.lastExplicitUSBChoice.map { ContinuousClock.now - $0 }
+        )
+        reply(switching)
+        guard switching else { return }
+        Task { @MainActor [weak self, weak server] in
+            // Let the reply reach the tablet before the restart closes its socket.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, let server, self.streamingServer === server,
+                  self.settings.connectionMode == .usb, !self.runtime.clientConnected else { return }
+            debugLog("Switching to wireless for paired tablet \(deviceName)")
+            self.settings.connectionMode = .wireless
+            self.runtime.connectionNotice = "Switched to Wireless because \(deviceName) asked for Wi-Fi."
+        }
+    }
+
     func setupSettingsObservers() {
         // `@Published` emits in `willSet`, before `settings.gamingBoost` mutates,
         // so compute bitrate/quality from the emitted value rather than reading
@@ -904,13 +940,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func selectUSBMode() {
-        guard settings.connectionMode != .usb else { return }
-        settings.connectionMode = .usb
+        settings.chooseConnectionMode(.usb)
     }
 
     @objc private func selectWirelessMode() {
-        guard settings.connectionMode != .wireless else { return }
-        settings.connectionMode = .wireless
+        settings.chooseConnectionMode(.wireless)
     }
 
     func setupSettingsWindow() {
@@ -966,6 +1000,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        settings.onConnectionModeChosen = { [weak self] in
+            self?.runtime.connectionNotice = nil
+        }
         settings.onRepairUSBBridge = { [weak self] in
             // Same self-binding discipline as onToggleServer: hop to the main
             // actor without capturing a strong self in the stored closure.
@@ -993,6 +1030,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// move with it; auth alone leaves discovery searching for the old name.
     @MainActor
     func adoptPairingToken(_ token: Data) {
+        if streamingServer?.usbModeWirelessToken != nil {
+            // USB mode never advertises, but it must stop honouring the old token.
+            streamingServer?.usbModeWirelessToken = token
+            return
+        }
         streamingServer?.expectedAuthToken = token
         streamingServer?.updateAdvertisedServiceName(WirelessServiceIdentity.name(for: token))
     }
@@ -1298,6 +1340,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+            if sessionMode == .usb, !pairedDeviceStore.all().isEmpty {
+                // Only a tablet that already paired can hold this token, so
+                // never mint one here.
+                server.usbModeWirelessToken = WirelessAuth.load()
+                server.onWirelessRequestInUSBMode = { [weak self, weak server] deviceName, reply in
+                    Task { @MainActor [weak self, weak server] in
+                        guard let self else { return reply(false) }
+                        self.answerWirelessRequest(from: deviceName, server: server, reply: reply)
+                    }
+                }
+            }
             let transform = config.transform
             server.setDisplaySize(width: size.width, height: size.height, rotation: transform.rotation, flipHorizontal: transform.flipHorizontal, flipVertical: transform.flipVertical)
             // Publish the server AND its callback authority in one main-actor
@@ -1409,6 +1462,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.nightShiftMirror.clientDisconnected(sessionGeneration: event.sessionGeneration)
                     self.usbPresenceSession = nil
                     self.runtime.clientConnected = false
+                    // Old news once the session it explained is over.
+                    self.runtime.connectionNotice = nil
                     self.latestPerformanceSample = nil
                     if sessionMode == .usb {
                         self.usbReplugDetectionArmed = self.usbPresencePolicy.boundRegistryID != nil
@@ -2369,6 +2424,11 @@ extension AppDelegate: NSMenuDelegate {
         let statusLine = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+        if let detail = ConnectionSummary(settings: settings, runtime: runtime, isStarting: isStartingServer).detail {
+            let detailLine = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
+            detailLine.isEnabled = false
+            menu.addItem(detailLine)
+        }
         menu.addItem(.separator())
 
         // Start / Stop

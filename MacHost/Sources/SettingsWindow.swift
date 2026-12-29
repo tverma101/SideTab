@@ -162,8 +162,7 @@ struct SettingsView: View {
                 HStack(spacing: 6) {
                     ForEach(ConnectionMode.allCases, id: \.self) { mode in
                         Button(action: {
-                            guard settings.connectionMode != mode else { return }
-                            settings.connectionMode = mode
+                            settings.chooseConnectionMode(mode)
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: mode == .usb ? "cable.connector" : "wifi")
@@ -177,14 +176,20 @@ struct SettingsView: View {
                             .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(settings.connectionMode == mode ? .isSelected : [])
                     }
                 }
                 .padding(4)
                 .background(.ultraThinMaterial)
                 .cornerRadius(8)
                 .padding(.horizontal, 20)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
                 .background(.ultraThinMaterial)
+
+                // Pinned with the picker: the one line that says whether the
+                // tablet can connect right now, and what to do if it cannot.
+                ConnectionSummaryView(settings: settings, runtime: runtime)
 
                 Rectangle()
                     .fill(Color.primary.opacity(0.06))
@@ -461,13 +466,29 @@ struct SettingsView: View {
                                     }
                                     Spacer()
                                     Picker("", selection: $settings.startupMode) {
-                                        Text("USB").tag(ConnectionMode.usb)
-                                        Text("Wireless").tag(ConnectionMode.wireless)
+                                        Text("Last used").tag(StartupMode.lastUsed)
+                                        Text("USB").tag(StartupMode.usb)
+                                        Text("Wireless").tag(StartupMode.wireless)
                                     }
                                     .pickerStyle(.segmented)
                                     .labelsHidden()
-                                    .frame(width: 150)
+                                    .frame(width: 210)
                                     .disabled(!settings.autoStartStreamingOnLaunch)
+                                }
+
+                                Divider()
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Follow the tablet to Wi-Fi")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("When this Mac is on USB with nothing connected, let an already paired tablet switch it to Wireless.")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Toggle("Follow the tablet to Wi-Fi", isOn: $settings.followTabletToWireless)
+                                        .labelsHidden()
                                 }
                             }
                         }
@@ -1212,8 +1233,24 @@ class DisplaySettings: ObservableObject {
     @Published var autoStartStreamingOnLaunch: Bool {
         didSet { save("autoStartStreamingOnLaunch", autoStartStreamingOnLaunch) }
     }
-    @Published var startupMode: ConnectionMode {
+    @Published var startupMode: StartupMode {
         didSet { save("startupMode", startupMode.rawValue) }
+    }
+    @Published var followTabletToWireless: Bool {
+        didSet { save("followTabletToWireless", followTabletToWireless) }
+    }
+
+    /// When the user last picked USB on this Mac, as opposed to the app picking
+    /// it. Not persisted: it only settles a disagreement with the tablet.
+    private(set) var lastExplicitUSBChoice: ContinuousClock.Instant?
+    /// Fired for a mode the user picked, including re-picking the current one.
+    var onConnectionModeChosen: (() -> Void)?
+
+    func chooseConnectionMode(_ mode: ConnectionMode) {
+        lastExplicitUSBChoice = mode == .usb ? .now : nil
+        onConnectionModeChosen?()
+        guard connectionMode != mode else { return }
+        connectionMode = mode
     }
 
     // Runtime state (not persisted) lives in DisplayRuntimeState and
@@ -1253,8 +1290,9 @@ class DisplaySettings: ObservableObject {
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
-        let startupRaw = defaults.string(forKey: keyPrefix + "startupMode") ?? modeRaw
-        self.startupMode = ConnectionMode(rawValue: startupRaw) ?? .usb
+        self.startupMode = defaults.string(forKey: keyPrefix + "startupMode")
+            .flatMap(StartupMode.init(rawValue:)) ?? .lastUsed
+        self.followTabletToWireless = defaults.object(forKey: keyPrefix + "followTabletToWireless") as? Bool ?? true
 
         defaults.set(Self.fixedResolution, forKey: keyPrefix + "resolution")
         defaults.set(true, forKey: keyPrefix + "hiDPI")
@@ -1366,7 +1404,8 @@ class DisplaySettings: ObservableObject {
         // and the value in memory disagree after a reset.
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical",
-                    "touchEnabled", "connectionMode", "autoStartStreamingOnLaunch", "startupMode"]
+                    "touchEnabled", "connectionMode", "autoStartStreamingOnLaunch", "startupMode",
+                    "followTabletToWireless"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1384,7 +1423,8 @@ class DisplaySettings: ObservableObject {
         touchEnabled = true
         connectionMode = .usb
         autoStartStreamingOnLaunch = false
-        startupMode = .usb
+        startupMode = .lastUsed
+        followTabletToWireless = true
 
         print("Settings reset to defaults")
     }

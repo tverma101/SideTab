@@ -5,9 +5,11 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withStarted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -38,6 +40,7 @@ class WirelessTabController(
     ) -> Unit,
     private val launchQrScanner: () -> Unit,
     private val requestCameraPermission: () -> Unit,
+    private val onStateChanged: () -> Unit = {},
 ) {
     data class Views(
         val connecting: View,
@@ -55,18 +58,17 @@ class WirelessTabController(
         val idleForgetButton: Button,
         val openSettingsButton: Button,
         val connectedMacName: TextView,
-        val connectedMacIp: TextView,
         val connectingLabel: TextView,
         val connectingSubtitle: TextView,
         val idleMacName: TextView,
-        val idleMacIp: TextView,
         val repairTitle: TextView,
         val repairMessage: TextView,
     )
 
     enum class State { FIRST_TIME, CONNECTING, CONNECTED, PAIRED_IDLE, REPAIR_NEEDED, PERM_DENIED }
 
-    private var state: State = State.FIRST_TIME
+    var state: State = State.FIRST_TIME
+        private set
     private val discovery = SideScreenDiscovery(activity.applicationContext)
     private var discoveryRecoveryArmed = true
     private var discoveryRecoveryInFlight = false
@@ -77,6 +79,10 @@ class WirelessTabController(
     private var lastAttemptedEntry: PairedHostStorage.Entry? = null
     private var discoveryConnectionEntry: PairedHostStorage.Entry? = null
     private var pendingPairingSave: Job? = null
+    private var autoRetryJob: Job? = null
+
+    /** Reconnects left without a tap. Refilled by a live session or a manual Reconnect. */
+    private var autoRetriesLeft = 0
 
     private fun cachedEntry(): PairedHostStorage.Entry? {
         lastAttemptedEntry?.let { return it }
@@ -92,11 +98,47 @@ class WirelessTabController(
         views.openSettingsButton.setOnClickListener { cameraPerm.openAppSettings() }
         views.forgetButton.setOnClickListener { forgetPairing() }
         views.idleForgetButton.setOnClickListener { forgetPairing() }
-        views.reconnectButton.setOnClickListener { startManualReconnect() }
-        views.repairReconnectButton.setOnClickListener { startManualReconnect() }
+        views.reconnectButton.setOnClickListener { reconnectNow() }
+        views.repairReconnectButton.setOnClickListener { reconnectNow() }
     }
 
-    private fun startManualReconnect() {
+    val hasPairing: Boolean get() = cachedEntry() != null
+
+    /** The user asked for Wi-Fi with the saved pairing. */
+    fun reconnectNow() {
+        autoRetriesLeft = MAX_AUTO_RETRIES
+        startReconnect()
+    }
+
+    private fun stopAutoRetry() {
+        autoRetriesLeft = 0
+        autoRetryJob?.cancel()
+        autoRetryJob = null
+    }
+
+    /**
+     * A Mac that slept, moved networks or relaunched comes back on its own.
+     * Without this the tablet gave up after one round and stayed on the repair
+     * panel until someone tapped it.
+     */
+    private fun scheduleAutoRetry() {
+        autoRetryJob?.cancel()
+        autoRetryJob = null
+        if (autoRetriesLeft <= 0) return
+        autoRetriesLeft -= 1
+        autoRetryJob =
+            activity.lifecycleScope.launch {
+                delay(AUTO_RETRY_DELAY_MS)
+                activity.lifecycle.withStarted {
+                    autoRetryJob = null
+                    if (state == State.REPAIR_NEEDED) startReconnect()
+                }
+            }
+    }
+
+    private fun startReconnect() {
+        autoRetryJob?.cancel()
+        autoRetryJob = null
         discoveryRecoveryInFlight = false
         discoveryConnectionEntry = null
         discovery.cancel()
@@ -106,11 +148,15 @@ class WirelessTabController(
                 return
             }
         discoveryRecoveryArmed = true
-        showConnecting("Reconnecting to ${entry.macName}", EndpointFormat.of(entry.host, entry.port))
+        showConnecting(
+            activity.getString(R.string.wireless_reconnecting_mac, entry.macName),
+            activity.getString(R.string.wireless_checking_network),
+        )
         attemptReconnect(entry)
     }
 
     private fun forgetPairing() {
+        stopAutoRetry()
         discovery.cancel()
         discoveryRecoveryInFlight = false
         discoveryRecoveryArmed = false
@@ -123,6 +169,14 @@ class WirelessTabController(
         storage.clear()
         lastAttemptedEntry = null
         transition(State.FIRST_TIME)
+    }
+
+    /** The Mac accepted the request and is restarting its server in wireless mode. */
+    fun onHostSwitching() {
+        showConnecting(
+            activity.getString(R.string.wireless_host_switching, cachedEntry()?.macName ?: "Mac"),
+            activity.getString(R.string.wireless_host_switching_detail),
+        )
     }
 
     fun onStreamRetrying(
@@ -168,6 +222,7 @@ class WirelessTabController(
         views.pairedIdle.visibility = if (next == State.PAIRED_IDLE) View.VISIBLE else View.GONE
         views.repair.visibility = if (next == State.REPAIR_NEEDED) View.VISIBLE else View.GONE
         views.permDenied.visibility = if (next == State.PERM_DENIED) View.VISIBLE else View.GONE
+        onStateChanged()
     }
 
     /**
@@ -187,6 +242,7 @@ class WirelessTabController(
     }
 
     fun onScanResult(url: String) {
+        stopAutoRetry()
         discovery.cancel()
         discoveryRecoveryInFlight = false
         discoveryConnectionEntry = null
@@ -218,7 +274,10 @@ class WirelessTabController(
         // Reconnect action even if persistence fails.
         persistPairing(entry)
         discoveryRecoveryArmed = true
-        showConnecting("Connecting to ${parsed.macName}", EndpointFormat.of(parsed.host, parsed.port))
+        showConnecting(
+            activity.getString(R.string.wireless_connecting_mac, parsed.macName),
+            activity.getString(R.string.wireless_checking_network),
+        )
         onConnectRequested(
             parsed.host,
             parsed.port,
@@ -231,6 +290,7 @@ class WirelessTabController(
     }
 
     fun onUserDisconnected() {
+        stopAutoRetry()
         discoveryRecoveryArmed = true
         discoveryRecoveryInFlight = false
         discoveryConnectionEntry = null
@@ -247,7 +307,19 @@ class WirelessTabController(
         discoveryConnectionEntry = null
         val cached = cachedEntry()
         when (error) {
-            is StreamClient.WirelessConnectError.NetworkUnreachable -> {
+            is StreamClient.WirelessConnectError.HostInUsbMode -> {
+                stopAutoRetry()
+                discovery.cancel()
+                discoveryRecoveryInFlight = false
+                views.repairTitle.text = activity.getString(R.string.wireless_host_usb_title)
+                views.repairMessage.text = activity.getString(R.string.wireless_host_usb)
+                configureRepairActions(needsRePair = false, entry = cached)
+                transition(State.REPAIR_NEEDED)
+            }
+
+            is StreamClient.WirelessConnectError.HostSwitching,
+            is StreamClient.WirelessConnectError.NetworkUnreachable,
+            -> {
                 when (WirelessDropDecision.forDrop(cached != null, discoveryRecoveryArmed, discoveryRecoveryInFlight)) {
                     WirelessDropDecision.Action.AWAIT_PENDING_RECOVERY -> return
                     WirelessDropDecision.Action.START_RECOVERY -> {
@@ -260,6 +332,7 @@ class WirelessTabController(
             }
 
             is StreamClient.WirelessConnectError.TokenRejected -> {
+                stopAutoRetry()
                 discovery.cancel()
                 discoveryRecoveryInFlight = false
                 discoveryRecoveryArmed = false
@@ -275,6 +348,7 @@ class WirelessTabController(
             }
 
             is StreamClient.WirelessConnectError.ProtocolError -> {
+                stopAutoRetry()
                 discovery.cancel()
                 discoveryRecoveryInFlight = false
                 discoveryRecoveryArmed = false
@@ -330,7 +404,7 @@ class WirelessTabController(
             val deviceName = AuthHandshake.sanitizeDeviceName(android.os.Build.MODEL)
             showConnecting(
                 activity.getString(R.string.wireless_reconnecting_mac, updated.macName),
-                EndpointFormat.of(updated.host, updated.port),
+                activity.getString(R.string.wireless_checking_network),
             )
             onConnectRequested(
                 updated.host,
@@ -372,18 +446,21 @@ class WirelessTabController(
 
     private fun showNetworkRepair(cached: PairedHostStorage.Entry?) {
         views.repairTitle.text = activity.getString(R.string.wireless_repair_network_title)
-        views.repairMessage.text =
+        val message =
             if (cached != null) {
-                activity.getString(
-                    R.string.wireless_repair_network_cached,
-                    cached.macName,
-                    EndpointFormat.of(cached.host, cached.port),
-                )
+                activity.getString(R.string.wireless_repair_network_cached, cached.macName)
             } else {
                 activity.getString(R.string.wireless_repair_network)
             }
+        views.repairMessage.text =
+            if (cached != null && autoRetriesLeft > 0) {
+                message + "\n\n" + activity.getString(R.string.wireless_repair_auto_retry)
+            } else {
+                message
+            }
         configureRepairActions(needsRePair = cached == null, entry = cached)
         transition(State.REPAIR_NEEDED)
+        if (cached != null) scheduleAutoRetry()
     }
 
     /**
@@ -414,6 +491,9 @@ class WirelessTabController(
         macName: String,
         ip: String,
     ) {
+        autoRetryJob?.cancel()
+        autoRetryJob = null
+        autoRetriesLeft = MAX_AUTO_RETRIES
         discoveryRecoveryArmed = true
         discoveryRecoveryInFlight = false
         val validated = discoveryConnectionEntry ?: lastAttemptedEntry
@@ -426,13 +506,11 @@ class WirelessTabController(
             }
         }
         views.connectedMacName.text = macName
-        views.connectedMacIp.text = ip
         transition(State.CONNECTED)
     }
 
     private fun showPairedIdle(entry: PairedHostStorage.Entry) {
         views.idleMacName.text = entry.macName
-        views.idleMacIp.text = EndpointFormat.of(entry.host, entry.port)
         transition(State.PAIRED_IDLE)
     }
 
@@ -452,6 +530,7 @@ class WirelessTabController(
     }
 
     fun close() {
+        stopAutoRetry()
         discoveryRecoveryInFlight = false
         discovery.cancel()
     }
@@ -487,5 +566,11 @@ class WirelessTabController(
             entry.effectiveControlPort(),
             entry.alternateHosts,
         )
+    }
+
+    private companion object {
+        /** About three minutes, counting the time each round takes. */
+        const val MAX_AUTO_RETRIES = 8
+        const val AUTO_RETRY_DELAY_MS = 15_000L
     }
 }

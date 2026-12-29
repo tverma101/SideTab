@@ -1,6 +1,8 @@
 package com.sidescreen.app
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.Dialog
@@ -40,6 +42,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
@@ -382,9 +386,11 @@ class MainActivity : AppCompatActivity() {
         binding.modeToggleGroup.check(if (saved == ConnectionMode.WIRELESS) R.id.modeWireless else R.id.modeUSB)
         applyModeVisibility(saved)
 
-        binding.modeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
+        binding.modeToggleGroup.setOnCheckedChangeListener { _, checkedId ->
             val mode = if (checkedId == R.id.modeWireless) ConnectionMode.WIRELESS else ConnectionMode.USB
+            // check() also reports the button being cleared and can report the
+            // new one twice. Only a real change may retire a session.
+            if (mode == prefs.connectionMode) return@setOnCheckedChangeListener
             val leavingWireless = prefs.connectionMode == ConnectionMode.WIRELESS && mode == ConnectionMode.USB
             prefs.connectionMode = mode
             if (mode == ConnectionMode.WIRELESS && streamClient?.isWirelessSession == false) {
@@ -407,12 +413,15 @@ class MainActivity : AppCompatActivity() {
         binding.usbModeContent.visibility = if (mode == ConnectionMode.USB) View.VISIBLE else View.GONE
         binding.wirelessModeContent.visibility = if (mode == ConnectionMode.WIRELESS) View.VISIBLE else View.GONE
         if (mode == ConnectionMode.WIRELESS) {
+            hideUsbProblem()
+            setUsbLinkTone(LinkTone.IDLE)
             // Wired recovery must never outlive the mode it belongs to: the
             // resume target is a wired endpoint, and switching to Wireless means
             // the user is no longer asking for a USB session.
             cancelUsbRecovery()
             lastUsbSession?.everConnected = false
         }
+        renderLink()
         // The checklist reports local USB prerequisites for the USB tab.
         if (mode == ConnectionMode.WIRELESS) {
             stopChecklistUpdates()
@@ -442,11 +451,9 @@ class MainActivity : AppCompatActivity() {
                         idleForgetButton = binding.wirelessIdleForgetButton,
                         openSettingsButton = binding.wirelessOpenSettingsButton,
                         connectedMacName = binding.connectedMacName,
-                        connectedMacIp = binding.connectedMacIp,
                         connectingLabel = binding.connectingLabel,
                         connectingSubtitle = binding.connectingSubtitle,
                         idleMacName = binding.idleMacName,
-                        idleMacIp = binding.idleMacIp,
                         repairTitle = binding.repairTitle,
                         repairMessage = binding.repairMessage,
                     ),
@@ -462,9 +469,10 @@ class MainActivity : AppCompatActivity() {
                     cameraPerm.markRequested()
                     cameraPermLauncher.launch(Manifest.permission.CAMERA)
                 },
+                onStateChanged = { renderLink() },
             )
         wirelessController.bind()
-        binding.wirelessDisconnectButton.setOnClickListener {
+        val endWireless = {
             disconnect()
             // The generation fence intentionally suppresses the stale client's
             // disconnected callback. Update the wireless state explicitly so a
@@ -472,6 +480,8 @@ class MainActivity : AppCompatActivity() {
             // its Reconnect action visible.
             wirelessController.onUserDisconnected()
         }
+        binding.wirelessDisconnectButton.setOnClickListener { endWireless() }
+        binding.wirelessCancelButton.setOnClickListener { endWireless() }
         if (prefs.connectionMode == ConnectionMode.WIRELESS) {
             wirelessController.show()
         }
@@ -924,17 +934,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupUI() {
         binding.connectButton.setOnClickListener {
-            when (val result = UsbConnectionTarget.parse(
-                binding.hostInput.text.toString(),
-                binding.portInput.text.toString(),
-            )) {
-                is UsbConnectionTarget.ParseResult.Valid -> {
-                    updateStatus(getString(R.string.connecting_status))
-                    connect(result.target.host, result.target.port)
-                }
-                UsbConnectionTarget.ParseResult.InvalidHost -> showError(getString(R.string.usb_host_invalid))
-                UsbConnectionTarget.ParseResult.InvalidPort -> showError(getString(R.string.usb_port_invalid))
-            }
+            if (usbLinkTone == LinkTone.WORKING) disconnect() else connectOverUsb()
+        }
+        binding.usbUseWifiButton.setOnClickListener {
+            // Checking the toggle retires the USB attempt and shows the tab.
+            binding.modeToggleGroup.check(R.id.modeWireless)
+            wirelessController.reconnectNow()
         }
 
         // Advanced settings toggle
@@ -942,11 +947,151 @@ class MainActivity : AppCompatActivity() {
         binding.showAdvanced.setOnClickListener {
             advancedVisible = !advancedVisible
             binding.advancedSettings.visibility = if (advancedVisible) View.VISIBLE else View.GONE
-            binding.showAdvanced.text = if (advancedVisible) "Hide Advanced Settings" else "Advanced Settings"
+            binding.showAdvanced.setText(
+                if (advancedVisible) R.string.ui_hide_advanced_settings else R.string.ui_advanced_settings,
+            )
         }
 
         // Initial status
-        updateStatus("Ready to connect")
+        updateStatus(getString(R.string.usb_connect_title))
+        // Taskbar, status bar, cutout and keyboard all cover part of this
+        // screen on a tablet, so the column keeps clear of them.
+        ViewCompat.setOnApplyWindowInsetsListener(binding.settingsPanel) { view, insets ->
+            val bars =
+                insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or
+                        WindowInsetsCompat.Type.displayCutout() or
+                        WindowInsetsCompat.Type.ime(),
+                )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+    }
+
+    private enum class LinkTone(
+        val color: Int,
+    ) {
+        IDLE(R.color.ss_outline_strong),
+        WORKING(R.color.ss_accent),
+        READY(R.color.ss_success),
+        FAILED(R.color.ss_error),
+    }
+
+    private var usbLinkTone = LinkTone.IDLE
+    private var linkPulse: ObjectAnimator? = null
+
+    private fun setUsbLinkTone(tone: LinkTone) {
+        usbLinkTone = tone
+        // An attempt can take seconds and an automatic resume much longer, so
+        // the main button stops it instead of offering to start it again.
+        val working = tone == LinkTone.WORKING
+        binding.connectButton.setText(if (working) R.string.ui_cancel else R.string.ui_connect)
+        binding.connectButton.backgroundTintList =
+            getColorStateList(if (working) R.color.ss_surface_strong else R.color.primary_button_bg)
+        binding.connectButton.setTextColor(
+            getColorStateList(if (working) R.color.ss_text_primary else R.color.primary_button_text),
+        )
+        renderLink()
+    }
+
+    /** Main thread. Colours the line between the Mac and the tablet for the visible tab. */
+    private fun renderLink() {
+        val wireless = prefs.connectionMode == ConnectionMode.WIRELESS
+        val tone =
+            when {
+                !wireless -> usbLinkTone
+                !::wirelessController.isInitialized -> LinkTone.IDLE
+                else ->
+                    when (wirelessController.state) {
+                        WirelessTabController.State.CONNECTING -> LinkTone.WORKING
+                        WirelessTabController.State.CONNECTED -> LinkTone.READY
+                        WirelessTabController.State.REPAIR_NEEDED -> LinkTone.FAILED
+                        else -> LinkTone.IDLE
+                    }
+            }
+        val color = getColor(tone.color)
+        binding.linkGlyph.setImageResource(if (wireless) R.drawable.ic_link_wifi else R.drawable.ic_link_usb)
+        binding.linkGlyph.setColorFilter(if (tone == LinkTone.IDLE) getColor(R.color.ss_text_secondary) else color)
+        binding.linkLineStart.setBackgroundColor(color)
+        binding.linkLineEnd.setBackgroundColor(color)
+        if (tone == LinkTone.WORKING && binding.settingsPanel.visibility == View.VISIBLE) {
+            if (linkPulse == null) {
+                linkPulse =
+                    ObjectAnimator.ofFloat(binding.linkGlyph, View.ALPHA, 1f, 0.25f).apply {
+                        duration = 700
+                        repeatMode = ValueAnimator.REVERSE
+                        repeatCount = ValueAnimator.INFINITE
+                        start()
+                    }
+            }
+        } else {
+            linkPulse?.cancel()
+            linkPulse = null
+            binding.linkGlyph.alpha = 1f
+        }
+    }
+
+    /** Main thread. A failure reason replaces the detail line while it is showing. */
+    private fun setUsbDetail(textRes: Int?) {
+        textRes?.let(binding.usbDetailText::setText)
+        binding.usbDetailText.visibility =
+            if (textRes == null || binding.usbProblemText.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    private fun connectOverUsb() {
+        when (val result = UsbConnectionTarget.parse(
+            binding.hostInput.text.toString(),
+            binding.portInput.text.toString(),
+        )) {
+            is UsbConnectionTarget.ParseResult.Valid -> {
+                updateStatus(getString(R.string.connecting_status))
+                hideUsbProblem()
+                setUsbDetail(R.string.usb_connecting_detail)
+                setUsbLinkTone(LinkTone.WORKING)
+                connect(result.target.host, result.target.port)
+            }
+            UsbConnectionTarget.ParseResult.InvalidHost -> showError(getString(R.string.usb_host_invalid))
+            UsbConnectionTarget.ParseResult.InvalidPort -> showError(getString(R.string.usb_port_invalid))
+        }
+    }
+
+    /** Main thread. Says what failed and offers Wi-Fi when a pairing exists. */
+    private fun showUsbProblem(message: String) {
+        binding.usbProblemText.text = message
+        binding.usbUseWifiButton.visibility = if (wirelessController.hasPairing) View.VISIBLE else View.GONE
+        binding.usbProblemText.visibility = View.VISIBLE
+        binding.usbDetailText.visibility = View.GONE
+    }
+
+    private fun hideUsbProblem() {
+        binding.usbProblemText.visibility = View.GONE
+        binding.usbUseWifiButton.visibility = View.GONE
+    }
+
+    // The Mac app owns adb reverse and repairs the bridge on its own; these
+    // messages must never send a tablet user to a Mac Terminal.
+    private fun usbFailureMessage(error: Exception): String =
+        when (UsbConnectFailure.from(error)) {
+            UsbConnectFailure.MAC_SERVER_NOT_RUNNING -> getString(R.string.usb_fail_mac_server_not_running)
+            UsbConnectFailure.CANNOT_REACH_MAC -> getString(R.string.usb_fail_cannot_reach_mac)
+            UsbConnectFailure.TIMED_OUT -> getString(R.string.usb_fail_timed_out)
+            UsbConnectFailure.TUNNEL_STUCK -> getString(R.string.usb_fail_tunnel_stuck)
+            UsbConnectFailure.OTHER ->
+                getString(R.string.usb_fail_generic, error.message ?: error.javaClass.simpleName)
+        }
+
+    /**
+     * The Mac answered over Wi-Fi that it is staying on USB. With a cable in
+     * place, go there. The cable is the more private path, so it needs no tap.
+     */
+    private fun handleHostInUsbMode(error: StreamClient.WirelessConnectError) {
+        if (usbStateConfigured != true) {
+            wirelessController.onConnectError(error)
+            return
+        }
+        toast(getString(R.string.wireless_host_usb_using_cable))
+        binding.modeToggleGroup.check(R.id.modeUSB)
+        connectOverUsb()
     }
 
     private fun showError(message: String) {
@@ -2255,7 +2400,7 @@ class MainActivity : AppCompatActivity() {
         macServerKnownAvailable = false
         updateStatus("Disconnected")
         binding.connectButton.isEnabled = true
-        binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_red)
+        setUsbLinkTone(LinkTone.FAILED)
         binding.streamStatusBarBinding.linkStateText.text = getString(R.string.ui_dash_placeholder)
         stopPingTimer()
         cancelAutoDisconnect()
@@ -2319,6 +2464,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        client.onWirelessHostSwitching = {
+            runOnUiThread {
+                if (isCurrentConnection(client, generation)) wirelessController.onHostSwitching()
+            }
+        }
+
         client.onConnectionStatus = { connected ->
             runOnUiThread {
                 if (!isCurrentConnection(client, generation)) {
@@ -2330,9 +2481,10 @@ class MainActivity : AppCompatActivity() {
                 if (connected) {
                     isConnected = true
                     macServerKnownAvailable = true
+                    hideUsbProblem()
                     updateStatus("Connected - Streaming active")
                     binding.connectButton.isEnabled = false
-                    binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_green)
+                    setUsbLinkTone(LinkTone.READY)
                     binding.streamStatusBarBinding.linkStateText.text = getString(R.string.link_state_live)
                     // TCP acceptance alone does not prove video works. Keep
                     // outage budgets until this session renders real output.
@@ -2350,6 +2502,7 @@ class MainActivity : AppCompatActivity() {
                     stopChecklistUpdates()
                     enableFullscreenMode()
                     binding.settingsPanel.visibility = View.GONE
+                    renderLink()
                     applySettingsButtonVisibility()
                     // Seed the live input mode. Nothing is in flight at connect,
                     // so this bypasses the gesture-abort path deliberately.
@@ -2484,7 +2637,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishUsbResume() {
         usbReconnectJob = null
-        toast(getString(R.string.usb_fail_mac_server_not_running))
+        // A failed resume attempt already said why. This covers an outage that
+        // ran out of time before any attempt could report.
+        if (binding.usbProblemText.visibility != View.VISIBLE) {
+            showUsbProblem(getString(R.string.usb_fail_mac_server_not_running))
+        }
     }
 
     /**
@@ -2522,7 +2679,9 @@ class MainActivity : AppCompatActivity() {
                     "USB session resume attempt ${usbReconnectPolicy.attemptCount} " +
                         "(grace ${graceMs}ms)",
                 )
-                updateStatus("Connection lost — reconnecting to the Mac…")
+                updateStatus(getString(R.string.usb_resuming_status))
+                setUsbDetail(null)
+                setUsbLinkTone(LinkTone.WORKING)
                 connectUsb(session)
             }
     }
@@ -2581,6 +2740,10 @@ class MainActivity : AppCompatActivity() {
                 // callback: clearing streamClient first would make the status
                 // handler's drop fence fail and silently skip the next attempt.
                 log("USB resume attempt did not establish: ${e.message}")
+                val message = usbFailureMessage(e)
+                runOnUiThread {
+                    if (activeConnectionGeneration == generation) showUsbProblem(message)
+                }
             }
         }
     }
@@ -2644,7 +2807,11 @@ class MainActivity : AppCompatActivity() {
                     if (!isCurrentConnection(client, generation)) return@runOnUiThread
                     streamClient = null
                     clearDroppedStreamUi()
-                    wirelessController.onConnectError(error)
+                    if (error is StreamClient.WirelessConnectError.HostInUsbMode) {
+                        handleHostInUsbMode(error)
+                    } else {
+                        wirelessController.onConnectError(error)
+                    }
                 }
             }
         }
@@ -2685,6 +2852,7 @@ class MainActivity : AppCompatActivity() {
                 controlPort = controlPort,
             )
         streamClient = client
+        hideUsbProblem()
         // Remember the wired endpoint while the user is asking for it, so a drop
         // of a session that actually reached "connected" can be resumed without
         // requiring the connection card to be visible again.
@@ -2699,30 +2867,12 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 if (activeConnectionGeneration != generation) return@launch
-                // The Mac app owns adb reverse and repairs the bridge on its
-                // own; these messages must never send a tablet user to a
-                // Mac Terminal.
-                val errorMessage =
-                    when (UsbConnectFailure.from(e)) {
-                        UsbConnectFailure.MAC_SERVER_NOT_RUNNING ->
-                            getString(R.string.usb_fail_mac_server_not_running)
-
-                        UsbConnectFailure.CANNOT_REACH_MAC ->
-                            getString(R.string.usb_fail_cannot_reach_mac)
-
-                        UsbConnectFailure.TIMED_OUT ->
-                            getString(R.string.usb_fail_timed_out, port)
-
-                        UsbConnectFailure.OTHER ->
-                            getString(
-                                R.string.usb_fail_generic,
-                                e.message ?: e.javaClass.simpleName,
-                            )
-                    }
+                val errorMessage = usbFailureMessage(e)
                 runOnUiThread {
                     if (activeConnectionGeneration != generation) return@runOnUiThread
-                    updateStatus("Connection failed")
-                    showError(errorMessage)
+                    updateStatus(getString(R.string.usb_failed_status))
+                    setUsbLinkTone(LinkTone.FAILED)
+                    showUsbProblem(errorMessage)
                 }
             }
         }
@@ -2786,7 +2936,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             updateStatus("Disconnected")
             binding.connectButton.isEnabled = true
-            binding.statusIndicator.setBackgroundResource(R.drawable.status_indicator_neutral)
+            setUsbLinkTone(LinkTone.IDLE)
             binding.streamStatusBarBinding.linkStateText.text = getString(R.string.ui_dash_placeholder)
             disableFullscreenMode()
             resetOrientationToSensor()
@@ -3500,21 +3650,14 @@ class MainActivity : AppCompatActivity() {
 
         updateChecklistItem(binding.checkDeveloperMode, isDeveloperModeEnabled)
         updateChecklistItem(binding.checkUsbDebugging, isAdbEnabled)
-        updateChecklistItem(binding.checkUsbConnected, isUsbConnected)
+        // Nothing to do here while both are on, so the list stays out of the way.
+        val tabletReady = isDeveloperModeEnabled && isAdbEnabled
+        binding.checklistContainer.visibility = if (tabletReady) View.GONE else View.VISIBLE
 
         // Do not probe the Mac here. A short health-check socket is still an
         // unsolicited connection and can be mistaken for a reconnect by the
         // host or by a user watching its logs.
-        updateChecklistItem(binding.checkMacServer, macServerKnownAvailable)
-        binding.textMacServer.text =
-            getString(
-                when (macServerKnownAvailable) {
-                    true -> R.string.ui_mac_server_running
-                    false -> R.string.ui_mac_server_not_responding
-                    null -> R.string.ui_mac_server_not_checked
-                },
-            )
-        updateMainStatus(readiness)
+        updateMainStatus(readiness, tabletReady)
     }
 
     private fun queryUsbSticky(): Intent? =
@@ -3533,20 +3676,34 @@ class MainActivity : AppCompatActivity() {
             status == BatteryManager.BATTERY_STATUS_FULL
     }
 
-    private fun updateMainStatus(state: ConnectionReadinessState) {
-        val (indicator, statusText) =
+    private fun updateMainStatus(
+        state: ConnectionReadinessState,
+        tabletReady: Boolean,
+    ) {
+        val (title, detail) =
             when (state) {
                 ConnectionReadinessState.LOCAL_SETUP_REQUIRED ->
-                    R.drawable.status_indicator_red to R.string.ui_not_ready_to_connect
+                    if (tabletReady) {
+                        R.string.usb_no_cable_title to R.string.usb_no_cable_detail
+                    } else {
+                        R.string.usb_setup_title to R.string.usb_setup_detail
+                    }
                 ConnectionReadinessState.SERVER_UNCHECKED ->
-                    R.drawable.status_indicator_neutral to R.string.ui_tap_connect_to_check_server
+                    R.string.usb_connect_title to R.string.usb_connect_detail
                 ConnectionReadinessState.SERVER_UNAVAILABLE ->
-                    R.drawable.status_indicator_red to R.string.ui_mac_server_not_responding
+                    R.string.ui_mac_server_not_responding to R.string.usb_connect_detail
                 ConnectionReadinessState.READY ->
-                    R.drawable.status_indicator_green to R.string.ui_ready_to_connect
+                    R.string.ui_ready_to_connect to R.string.usb_connect_detail
             }
-        binding.statusIndicator.setBackgroundResource(indicator)
-        binding.statusText.setText(statusText)
+        binding.statusText.setText(title)
+        setUsbDetail(detail)
+        setUsbLinkTone(
+            when (state) {
+                ConnectionReadinessState.SERVER_UNAVAILABLE -> LinkTone.FAILED
+                ConnectionReadinessState.READY -> LinkTone.READY
+                else -> LinkTone.IDLE
+            },
+        )
     }
 
     private fun updateChecklistItem(

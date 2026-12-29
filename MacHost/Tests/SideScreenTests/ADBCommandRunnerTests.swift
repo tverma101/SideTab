@@ -60,6 +60,40 @@ final class ADBCommandRunnerTests: XCTestCase {
         XCTAssertFalse(result.succeeded)
     }
 
+    /// Overlapping calls, as from the status probe, the presence probe and the
+    /// bridge repair, used to lose about one exit in a few hundred. The call was
+    /// reported as timed out and a dispatch thread was stranded for good.
+    func testOverlappingFastChildrenAllReportTheirExit() {
+        let lock = NSLock()
+        var lost = 0
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 3
+        for _ in 0..<2_000 {
+            queue.addOperation {
+                let result = ADBCommandRunner.run("/usr/bin/true", arguments: [], timeout: 2)
+                guard result?.succeeded != true else { return }
+                lock.lock()
+                lost += 1
+                lock.unlock()
+            }
+        }
+        queue.waitUntilAllOperationsAreFinished()
+        XCTAssertEqual(lost, 0, "exits lost out of 2000 runs")
+    }
+
+    /// `adb` can leave a daemon behind that inherited the pipe.
+    func testAGrandchildHoldingThePipeDoesNotHoldTheCaller() throws {
+        let started = Date()
+        let result = try XCTUnwrap(ADBCommandRunner.run(
+            "/bin/sh",
+            arguments: ["-c", "sleep 20 & echo ready"],
+            timeout: 5
+        ))
+        XCTAssertTrue(result.succeeded)
+        XCTAssertTrue(result.output.contains("ready"))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
     func testUnspawnableExecutableReportsNil() {
         XCTAssertNil(ADBCommandRunner.run("/nonexistent/adb", arguments: ["devices"]))
     }

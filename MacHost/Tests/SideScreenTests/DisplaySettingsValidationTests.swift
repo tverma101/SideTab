@@ -47,6 +47,23 @@ final class DisplaySettingsValidationTests: XCTestCase {
         XCTAssertEqual(DisplaySettings().rotation, 270)
     }
 
+    func testStartupModeKeepsAStoredChoiceAndDefaultsToLastUsed() {
+        XCTAssertEqual(DisplaySettings().startupMode, .lastUsed)
+        UserDefaults.standard.set("usb", forKey: "SideScreen_startupMode")
+        XCTAssertEqual(DisplaySettings().startupMode, .usb)
+    }
+
+    func testOnlyAUserChoiceOfUSBIsRemembered() {
+        let settings = DisplaySettings()
+        settings.connectionMode = .usb
+        XCTAssertNil(settings.lastExplicitUSBChoice)
+        settings.chooseConnectionMode(.usb)
+        XCTAssertNotNil(settings.lastExplicitUSBChoice)
+        settings.chooseConnectionMode(.wireless)
+        XCTAssertNil(settings.lastExplicitUSBChoice)
+        XCTAssertEqual(settings.connectionMode, .wireless)
+    }
+
     func testNonNumericValuesFallBackToDefaults() {
         UserDefaults.standard.set("nonsense", forKey: "SideScreen_port")
         UserDefaults.standard.set("nonsense", forKey: "SideScreen_refreshRate")

@@ -25,7 +25,10 @@ enum USBBridgeRepair {
               result.succeeded else {
             return .serverUnreachable
         }
-        return StatusDetector.usbDeviceStatus(from: result.output)
+        return StatusDetector.refine(
+            StatusDetector.usbDeviceStatus(from: result.output),
+            debuggingInterfaceAttached: USBPhysicalPresencePolicy.debuggingInterfaceAttached
+        )
     }
 
     /// Honest post-repair status for the checklist. A tablet that is still
@@ -38,6 +41,8 @@ enum USBBridgeRepair {
             return "ADB restarted; \(serial ?? "the tablet") is visible. Re-establishing the reverse tunnel…"
         case .notDetected:
             return "ADB restarted, but no tablet is visible. Replug the cable, check USB debugging on the tablet, then repair again."
+        case .attachedButUnlisted:
+            return "ADB restarted but has not listed the tablet yet. If this stays, replug the cable."
         case .serverUnreachable:
             return "Restarting ADB did not help — the ADB server still does not answer. Another process may be squatting port 5037."
         case let .authorizationRequired(serial):

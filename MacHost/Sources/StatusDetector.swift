@@ -9,6 +9,10 @@ enum ADBUSBDeviceStatus: Equatable {
     /// out. This is a *Mac-side* failure (wedged ADB server, squatted port
     /// 5037) and must not be reported as a missing tablet.
     case serverUnreachable
+    /// macOS sees the tablet's debugging interface on the cable, but the ADB
+    /// server does not list it. Seen after another tool restarted ADB: the
+    /// tablet keeps accepting connections into a tunnel that leads nowhere.
+    case attachedButUnlisted
 
     var readySerial: String? {
         guard case let .connected(serial) = self else { return nil }
@@ -22,7 +26,7 @@ enum ADBUSBDeviceStatus: Equatable {
 
     var needsAction: Bool {
         switch self {
-        case .authorizationRequired(_), .offline(_), .serverUnreachable:
+        case .authorizationRequired(_), .offline(_), .serverUnreachable, .attachedButUnlisted:
             return true
         case .notDetected, .connected(_):
             return false
@@ -43,6 +47,8 @@ enum ADBUSBDeviceStatus: Equatable {
             return "Tablet offline"
         case .serverUnreachable:
             return "ADB not responding"
+        case .attachedButUnlisted:
+            return "ADB lost the tablet"
         }
     }
 
@@ -60,6 +66,8 @@ enum ADBUSBDeviceStatus: Equatable {
             return "ADB sees \(serial) as offline. Reconnect the cable, unlock the tablet, and check for a USB debugging prompt."
         case .serverUnreachable:
             return "ADB is installed, but the ADB server on this Mac did not answer. Click Repair USB Bridge — it restarts ADB and re-establishes the reverse tunnel. The tablet is not necessarily at fault."
+        case .attachedButUnlisted:
+            return "The cable is connected and USB debugging is on, but ADB does not list the tablet. This happens when another tool restarts ADB. Click Repair USB Bridge, or replug the cable."
         }
     }
 }
@@ -78,7 +86,20 @@ enum StatusDetector {
         guard !wirelessModeActive else { return .notDetected }
         guard adbExecutablePath() != nil else { return .notDetected }
         guard let output = adbDevicesOutput() else { return .serverUnreachable }
-        return usbDeviceStatus(from: output)
+        return refine(
+            usbDeviceStatus(from: output),
+            debuggingInterfaceAttached: USBPhysicalPresencePolicy.debuggingInterfaceAttached
+        )
+    }
+
+    /// Only an empty ADB list needs the IOKit lookup; any listed state is
+    /// already more specific.
+    static func refine(
+        _ status: ADBUSBDeviceStatus,
+        debuggingInterfaceAttached: () -> Bool
+    ) -> ADBUSBDeviceStatus {
+        guard status == .notDetected, debuggingInterfaceAttached() else { return status }
+        return .attachedButUnlisted
     }
 
     static func physicalUSBSerialsForPresence() -> [String]? {
@@ -326,10 +347,9 @@ enum StatusDetector {
 /// Bounded `adb` (and `which`) invocation.
 ///
 /// Two traps are avoided here, both of which are reachable with a real adb:
-/// the pipe is drained on a separate queue WHILE the child runs (reading only
-/// after `waitUntilExit()` deadlocks once the child outgrows the 64 KB pipe
-/// buffer), and the wait has a deadline (`waitUntilExit()` has no timeout
-/// variant, and adb can block forever — TCP 5037 squatted by another process
+/// the pipe is drained WHILE the child runs (reading only after it exits
+/// deadlocks once the child outgrows the 64 KB pipe buffer), and the wait has a
+/// deadline (adb can block forever — TCP 5037 squatted by another process
 /// makes `adb devices` print its header and hang, `adb reverse` blocks on a
 /// wedged transport). An adb that never returns used to latch the USB status
 /// refresh and the self-healing reverse repair for the life of the process.
@@ -364,24 +384,36 @@ enum ADBCommandRunner {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+
+        // Installed before `run()` so a child that exits immediately cannot be
+        // missed. `waitUntilExit()` on a dispatch thread is not usable here: it
+        // sometimes never returns for a child that has already exited, and each
+        // of those strands one of the 64 global-queue threads for good. Once
+        // they are gone every global-queue timer in the app is dead.
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
+        let collector = OutputCollector()
+        let drained = DispatchSemaphore(value: 0)
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                drained.signal()
+                return
+            }
+            collector.append(chunk)
+        }
+        // A grandchild that inherited the pipe can hold it open past the
+        // child's exit. Dropping the handler releases it without parking a
+        // thread on an EOF that may never come.
+        defer { reader.readabilityHandler = nil }
+
         do {
             try process.run()
         } catch {
             return nil
-        }
-
-        let collector = OutputCollector()
-        let drained = DispatchGroup()
-        drained.enter()
-        DispatchQueue.global(qos: .utility).async {
-            collector.store(pipe.fileHandleForReading.readDataToEndOfFile())
-            drained.leave()
-        }
-
-        let exited = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            process.waitUntilExit()
-            exited.signal()
         }
 
         var timedOut = false
@@ -389,11 +421,13 @@ enum ADBCommandRunner {
             timedOut = true
             process.terminate()
             if exited.wait(timeout: .now() + killGrace) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                if exited.wait(timeout: .now() + killGrace) == .timedOut {
+                // A reaped pid can already belong to another process.
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                if exited.wait(timeout: .now() + killGrace) == .timedOut, process.isRunning {
                     // Never reaped. `terminationStatus` raises for a process
                     // that has not terminated, so it must not be read here.
-                    _ = drained.wait(timeout: .now() + killGrace)
                     return Result(output: text(collector.value()), exitCode: unreapedExitCode, timedOut: true)
                 }
             }
@@ -415,9 +449,9 @@ enum ADBCommandRunner {
         private let lock = NSLock()
         private var data = Data()
 
-        func store(_ data: Data) {
+        func append(_ chunk: Data) {
             lock.lock()
-            self.data = data
+            data.append(chunk)
             lock.unlock()
         }
 
