@@ -98,7 +98,7 @@ Verified against GitHub on 2026-12-29. "Green CI" below means the Android and ma
 | PR | Head → base | State | CI | Notes |
 | --- | --- | --- | --- | --- |
 | #105 Fence wireless authentication across token resets | `reputation/wireless-token-admission` → `main` | draft, mergeable; rebased onto `78db5ef` | green (Dec 29, `c1d4fcf`) | Generation-fenced wireless admission and token-reset handling, including USB-mode Wi-Fi request replies from #109. Keep draft; merge gate is real Mac + tablet pairing/reconnect/reset/USB validation. Active streams stay connected until stopped; not TLS. |
-| #107 Require informed consent before unencrypted wireless pairing | `reputation/explicit-cleartext-wireless-consent` → `reputation/wireless-token-admission` | draft, mergeable; stacked on #105 and rebased onto `c1d4fcf` | green (Dec 29, `868e2e8`) | Explicit opt-in for unencrypted wireless, legacy auto-start blocked until approved, revocation works while USB is selected. Keep draft until #105 merges and device validation passes; then retarget to `main` and recheck. |
+| #107 Require informed consent before unencrypted wireless pairing | `reputation/explicit-cleartext-wireless-consent` → `main` | draft, mergeable; retargeted to `main`, stacked on #105 (`c1d4fcf`) | green (Dec 29, `868e2e8`, run against the stacked base) | Explicit opt-in for unencrypted wireless, legacy auto-start blocked until approved, revocation works while USB is selected. Its diff includes #105's commits until #105 merges, then shrinks to this PR's commits. Keep draft; do not merge before #105 and device validation; recheck CI after #105 merges. |
 | #82 Controlled updates and bounded CodeQL scans | `ci/dependabot-public-hardening-20261028` → `main` | draft, mergeable; stale since Nov 26 | not re-run on current `main` | Adds Dependabot config and a CodeQL workflow. Uses tag refs (`actions/checkout@v4`, etc.) instead of immutable SHAs required by #106; Swift CodeQL and full CI are unverified at a current head. Rebase, pin actions, and recheck before adoption. |
 
 Closed without merge: #81 and #86 (Dec 29; superseded by landed work, branches retained), #52 (Oct 5), and #2, #32, #33, #36, #37, #54 (Sep 9). The evaluation-base drafts #38, #43, and #53 were closed on Dec 29.
@@ -106,7 +106,7 @@ Closed without merge: #81 and #86 (Dec 29; superseded by landed work, branches r
 ## Recommended next steps
 
 1. Validate #105 on a real Mac + Android tablet: pairing, reconnect, token reset during a request, USB-mode Wi-Fi request, and startup reset race. Keep it draft until that passes.
-2. After #105 merges, retarget #107 to `main`, recheck CI, and validate the consent gate and revoke-while-USB flow on real hardware. Keep it draft until then.
+2. Keep #107 draft until #105 merges. After #105 merges, recheck CI (its diff shrinks to #107's commits) and validate the consent gate and revoke-while-USB flow on real hardware.
 3. Decide #82: rebase it, replace tag refs with SHA-pinned actions to match #106, confirm Dependabot scope, and recheck Swift CodeQL and both CI lanes; or split it into smaller PRs.
 4. Implement and test Protocol V2/TLS and the lock/sleep/wake lifecycle before treating wireless as production-ready.
 5. Audit Android runtime ownership against current `main` and measure end-to-end latency before publishing performance claims.

@@ -1,6 +1,6 @@
 # Repository consolidation
 
-Updated 2026-12-29. Re-verified against GitHub 2026-12-29 (reviewed `main` = `78db5ef`; this review also adds documentation and CI workflow updates).
+Updated 2026-12-29. Re-verified against GitHub 2026-12-29 (reviewed code baseline `78db5ef`; this review also added documentation and CI workflow updates on `main`).
 
 ## Canonical repository
 
@@ -37,7 +37,7 @@ The September stack is fully merged: `main` included #75 `codex/rename-sidestab`
 Open on top of `main` as of 2026-12-29:
 
 - **#105** `reputation/wireless-token-admission` → `main`: draft, rebased onto `78db5ef`, both CI lanes green at `c1d4fcf`. Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Awaiting real Mac + tablet validation.
-- **#107** `reputation/explicit-cleartext-wireless-consent` → `reputation/wireless-token-admission`: draft stacked on #105, rebased onto `c1d4fcf`, both CI lanes green at `868e2e8`. Requires explicit opt-in for unencrypted wireless. Retarget to `main` after #105 merges and device validation passes.
+- **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, retargeted to `main` and rebased onto #105's head `c1d4fcf`; both CI lanes passed at `868e2e8` while based on #105. Requires explicit opt-in for unencrypted wireless. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; afterward the diff shrinks to #107's two commits. Do not merge before #105 and real-device validation; recheck CI after #105 merges.
 - **#82** `ci/dependabot-public-hardening-20261028` → `main`: draft adding Dependabot configuration and a bounded CodeQL workflow. Stale since Nov 26; needs a rebase onto current `main`, SHA-pinned actions to match #106, and fresh Swift CodeQL/CI verification.
 
 Nothing in the open stack is device-verified or user-confirmed. #105 and #107 are unit-tested and CI-green only.
