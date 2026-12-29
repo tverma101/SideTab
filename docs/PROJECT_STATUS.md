@@ -1,166 +1,116 @@
 # SideTab project status
 
-_Last reviewed: 2026-10-04 · repository version: 0.11.2 · `main` at `58f5050`_
+_Last reviewed: 2026-12-29 · repository version: 0.11.2 · reviewed `main`: `78db5ef` (this review also adds documentation and CI workflow updates)_
 
-This document is the short, maintained view of what is actually finished, what is still blocking a production-quality release, and which open issues are experiments rather than confirmed product bugs.
+This document is the short, maintained view of what is finished on `main`, what still blocks a production-quality release, and which pull requests remain open.
 
-The GitHub issue tracker is intentionally detailed, but several issues were created against older evaluation branches. Before closing or implementing one, verify the report against the current `main` branch and preserve any hardware acceptance criteria that still matter.
+The GitHub issue tracker has **no open issues** as of 2026-12-29. Issue numbers below are historical references only; verify any old report against current `main` and keep its hardware acceptance criteria before reopening or replacing it.
 
 ## Current baseline
 
-`main` is at `58f5050` (Sep 29). It contains the 0.11.2 S Pen/session-hardening
-work plus the merged consolidation stack: rebrand and transport hardening (#75),
-session-lifecycle timeout fixes (#72), tablet input source (#73), frame-timing
-signposts (#74), settings runtime isolation (#76), and power-source-aware
-Android refresh with idle teardown (#77).
+The reviewed code baseline is `78db5ef` (Dec 29, 2026), after the December reliability, performance, handoff, and CI work. `VERSION` is still 0.11.2.
 
 Current user-facing baseline:
 
-- macOS 13+ host and Android API 26+ client;
+- macOS 13+ host and Android API 26+ (Android 8.0+) client;
 - fixed 1400×876 logical / 2800×1752 physical HiDPI display profile;
-- 30, 60, 90, and 120 Hz refresh choices;
-- 60 Hz normal startup default;
-- USB via ADB reverse forwarding;
-- wireless local-network mode with pairing;
+- 30, 60, 90, and 120 Hz refresh choices, with 60 Hz as the normal default;
+- USB via ADB reverse forwarding (video `54321`, control `54322`), with manual bridge repair, half-open session retirement after USB unplug, and relaunch-safe USB resume;
+- wireless local-network mode with QR pairing and the bounded 60 FPS profile;
+- Startup modes **Last used**, **USB**, and **Wireless**; **Follow the tablet to Wi-Fi** lets an already-paired tablet ask a USB-mode Mac with nothing connected to switch to Wireless (#109);
 - touch and S Pen input;
-- HEVC plus H.264 fallback;
-- paired-host secrets encrypted at rest on Android;
+- HEVC with H.264 fallback;
+- paired-host secrets encrypted at rest on Android, with Keychain/Keystore access isolated from test runs (#103);
+- menu-bar accessory Mac host (#88) with Night Shift → tablet Eye comfort mirroring (#94) and tablet-setting restore before host quit (#110);
 - release APK builds require explicit release-signing configuration.
 
-The fork currently has no GitHub Release objects. Treat `VERSION` as the source version and `main` as development until a release/tag process is established.
+The fork publishes no GitHub Release objects. Treat `VERSION` as the source version and `main` as development until a release/tag process is established.
 
-## Fixed on `main`
+## Recently completed on `main`
 
-### Reset Settings refresh default — #31
+- **Dec 2026 reliability and performance:** MacHost and Android overhauls (#92, #93, #97–#102), bounded pending video (#87), wired freeze/standby and capture-crash recovery (#85, #95), USB unplug and relaunch handling (#84, #89), wired/wireless handoff hardening (#109), Night Shift mirroring and quit restore (#94, #110), menu-bar packaging (#88), and wireless ADB install targets (#90).
+- **Oct 5 stack:** adaptive 120 FPS USB pacing (#56), AndroidKeyStore instrumentation (#70), off-main-thread pairing save (#71), USB ADB crash repair (#79), and bounded black-screen recovery (#80).
+- **Earlier fix:** Reset Settings uses the same 60 Hz refresh default as a fresh install (#31/#58; closed).
+- **Docs, tests, and CI:** Keychain/Keystore test isolation (#103), website/docs cleanup and removal of the published pairing screenshot (#104), SHA-pinned existing actions (#106), CI once per pull-request commit (#108), and AGENTS.md live-repair workflow (#111).
 
-`DisplaySettings` now has one canonical default: `defaultRefreshRate = 60`, used both by fresh initialization and by `resetToDefaults()`. A regression test asserts reset returns to that same constant. This landed in `5d83719` (Sep 25) and is an ancestor of current `main`.
-
-Issue #31 is still open in the tracker and is now a close/narrow candidate. Its original acceptance criteria (one source of truth for the refresh default) are satisfied on `main`; the remaining runtime-receipt expectation in that issue is not separately tracked as a release gate here.
+Full merge and closure history is in [`repository-consolidation.md`](repository-consolidation.md).
 
 ## Production blockers
 
+No GitHub issue currently tracks these; they remain release gates.
+
 ### 1. Session protocol and wireless security
 
-Primary issues: #8, #12, #13, #34
+Historical references: #8, #12, #13, #34.
 
-The current tree has meaningful hardening already: paired-host credentials are encrypted at rest and wireless control traffic authenticates with the pairing token. The remaining architectural target is still a versioned session protocol with authenticated session binding and encrypted wireless transport.
+The current tree has meaningful hardening: paired-host credentials are encrypted at rest on Android, and wireless control traffic authenticates with the pairing token. Draft #105 adds generation fencing around token resets; draft #107 requires explicit opt-in to the unencrypted wireless transport and keeps revocation visible while USB is selected. Neither replaces TLS or Protocol V2.
 
-**Release gate:** one logical session across video/control, bounded framing/parsing, stale-session rejection, authenticated channel replacement, and encrypted/pinned wireless transport without regressing USB.
+**Release gate:** one logical session across video and control, bounded framing/parsing, stale-session rejection, authenticated channel replacement, and encrypted/pinned wireless transport without regressing USB. Both #105 and #107 stay drafts until real Mac + tablet validation.
 
 ### 2. Lock, sleep, wake, and reconnect lifecycle
 
-Primary issues: #39, #40, #41, #42
+Historical references: #39, #40, #41, #42.
 
-The product should behave safely when the Mac locks or sleeps and should recover predictably when either device wakes. A locked Mac must not continue exposing fresh desktop pixels to an unattended tablet.
+A locked Mac must not keep exposing fresh desktop pixels to an unattended tablet, and wake/reconnect must be predictable. #110 restores tablet Eye comfort state before the host quits; it does not complete the lock/sleep/wake state machine.
 
 **Release gate:** deterministic state-machine tests plus real Mac/tablet lock, sleep, wake, reconnect, and explicit-disconnect torture runs.
 
 ### 3. Android runtime and ownership cleanup
 
-Primary issues: #23, #24, #44, #45, #46, #47, #48, #49, #50, #51
+Historical references: #23, #24, #44–#51.
 
-Some fixes described by these issues have already landed on `main`, including pairing-secret storage hardening, release-signing discipline, scanner lifecycle changes, brightness/session fences, and session behavior improvements. The umbrella issues remain useful because they cover broader ownership and torture-test requirements.
+Many fixes landed in #92, #93, #97, #102, and #103, and those historical issues are closed. A current-main ownership audit and real-device lifecycle torture runs are still needed before claiming this area complete.
 
-**Release gate:** current-main audit first, then close or narrow stale sub-issues rather than re-implementing fixes from old snapshots. Remaining runtime ownership should have one authoritative session model and generation-safe cleanup.
+**Release gate:** one authoritative session model with generation-safe cleanup, verified on the target tablet.
 
 ### 4. Trustworthy performance evidence
 
-Primary issues: #15, #16, #27, #28
+Historical references: #15, #16, #27, #28.
 
-Existing internal timestamps are useful for component debugging, but they are not all equivalent to capture-to-visible or glass-to-glass latency. Public performance claims should remain conservative until instrumentation measures the path being claimed.
+Internal timestamps and the statistics overlay measure components, not glass-to-glass latency. #97–#102 reduced known wakeups and hot-path work, but public claims stay conservative until the measured path is defined.
 
-**Release gate:** define timestamp boundaries, capture percentile distributions, track queue/decode/presentation freshness, and pair telemetry with visible real-device behavior.
+**Release gate:** defined timestamp boundaries, percentile distributions, queue/decode/presentation freshness, and paired real-device observations.
+
+### 5. Real-device validation of current `main` and drafts
+
+Hosted CI proves builds, lint, and synthetic tests only. The redesigned tablet connection screen and USB/Wi-Fi handoff (#109), token-reset fencing (#105), and unencrypted-wireless consent gate (#107) still need a real Mac + Android tablet pass for pairing, reconnect, token reset, and USB-mode requests.
 
 ## Performance and power investigations
 
-These matter, but should not be confused with correctness blockers unless measurements prove a user-visible regression.
+These matter but are not correctness blockers unless measurements show a user-visible regression. Issue references are historical; the tracker currently has no open issues.
 
-| Area | Tracking | Question |
+| Area | Historical references | Status / question |
 | --- | --- | --- |
-| 120 Hz / WindowServer cost | #3, #29, #30 | Is the cost from the virtual display mode, global input hooks, capture, or another component? |
-| Idle CPU / bandwidth | #5, #19 | How close can static content get to idle without hurting wake responsiveness? |
-| VideoToolbox latency | #14 | Which encoder properties materially improve real latency on supported macOS versions? |
-| Android decoder policy | #17 | Are decoder selection/configuration decisions capability-driven on real target devices? |
-| Transport evolution | #7, #21 | Does wireless tail latency actually justify moving beyond the current TCP design? |
-| Capture alternatives | #6, #20 | Do alternative capture paths beat ScreenCaptureKit after quality, power, and compatibility are measured? |
-| ADB lifecycle | #10, #78 | Can USB forwarding/recovery be made deterministic across disconnects and daemon restarts? #78/#79 add a manual repair path; the device-bound session manager in #10 is still open. |
-| Touch hot path | #9 | Is there measurable input-path work left after current coalescing and logging fixes? |
+| 120 Hz / WindowServer cost | #3, #29, #30 | Attribution still open; hidden-Settings detach (#99) and static-screen wakeup cuts (#98) reduce known overhead. |
+| Idle CPU / bandwidth | #5, #19 | Static-screen wakeups, hidden-UI timers, and server I/O were cut (#98–#100); no new percentile evidence yet. |
+| VideoToolbox latency | #14 | Encoder setup and callback fences were optimized (#100, #101); real latency measurement remains open. |
+| Android decoder policy | #17 | Decoder/network overhaul landed (#93, #97); capability-driven selection on target devices still needs evidence. |
+| Transport evolution | #7, #21 | TCP remains; TLS/Protocol V2 is a security blocker, not only an optimization. |
+| Capture alternatives | #6, #20 | ScreenCaptureKit remains; capture crash recovery landed (#95). |
+| ADB lifecycle | #10, #78, #79 | Manual repair (#79), half-open USB-unplug retirement (#89), and relaunch-safe resume (#84) landed; a device-bound session manager is still absent. |
+| Touch hot path | #9 | Coalescing and logging fixes landed; no new input-latency measurements. |
+| Adaptive high refresh | #56 | Adaptive 120 FPS USB pacing merged Oct 5; hardware cadence evidence stays a merge gate for any follow-up. |
 
-## Live pull request map
+## Open pull request map
 
-Verified against GitHub on 2026-10-04. "Green CI" below means the existing
-workflow runs passed; it is not hardware proof.
+Verified against GitHub on 2026-12-29. "Green CI" below means the Android and macOS workflows passed at that head; it is not hardware proof.
 
 | PR | Head → base | State | CI | Notes |
 | --- | --- | --- | --- | --- |
-| #79 USB ADB crash recovery | `fix/usb-crash-recovery` → `main` | ready, mergeable | green (Oct 2) | Adds an honest `serverUnreachable` ADB state, a manual Repair USB Bridge action, and Android-side USB failure copy. Does **not** cover a tablet that stays `offline` in ADB after the repair. |
-| #70 AndroidKeyStore instrumentation | `test/android-keystore-instrumentation` → `main` | ready, mergeable | green (Sep 9, stale) | Adds a device-test source set and an `assembleDebugAndroidTest` CI step. Hosted CI compiles these tests; it does not run Keystore behavior on hardware. |
-| #71 Pairing save off UI thread | `fix/pairing-save-off-main` → `main` | ready, **conflicts with `main`** | green (Sep 9, stale) | Reproduced locally with `git merge-tree origin/main <head>`: real content conflict in `WirelessTabController.kt`. Needs a rebase onto `main` before it can be considered adoptable. |
-| #56 Adaptive 120 FPS USB pacing | `adaptive-usb-fps` → `feat/android-power-policy` | ready, **base is obsolete** | green (Sep 29) | Its base head (`5cd523a`) already merged into `main` as #77, so the base branch is spent. `main` is not an ancestor of the head, so this still needs a fresh base. |
-| #38, #43, #52, #53 | all → `eval/runtime-snapshot-2026-08-23` | drafts | none | Parallel-evolution drafts against a dead evaluation base, not patches against `main`. #52's outcomes largely landed via #64/#65/#68/#69. |
+| #105 Fence wireless authentication across token resets | `reputation/wireless-token-admission` → `main` | draft, mergeable; rebased onto `78db5ef` | green (Dec 29, `c1d4fcf`) | Generation-fenced wireless admission and token-reset handling, including USB-mode Wi-Fi request replies from #109. Keep draft; merge gate is real Mac + tablet pairing/reconnect/reset/USB validation. Active streams stay connected until stopped; not TLS. |
+| #107 Require informed consent before unencrypted wireless pairing | `reputation/explicit-cleartext-wireless-consent` → `reputation/wireless-token-admission` | draft, mergeable; stacked on #105 and rebased onto `c1d4fcf` | green (Dec 29, `868e2e8`) | Explicit opt-in for unencrypted wireless, legacy auto-start blocked until approved, revocation works while USB is selected. Keep draft until #105 merges and device validation passes; then retarget to `main` and recheck. |
+| #82 Controlled updates and bounded CodeQL scans | `ci/dependabot-public-hardening-20261028` → `main` | draft, mergeable; stale since Nov 26 | not re-run on current `main` | Adds Dependabot config and a CodeQL workflow. Uses tag refs (`actions/checkout@v4`, etc.) instead of immutable SHAs required by #106; Swift CodeQL and full CI are unverified at a current head. Rebase, pin actions, and recheck before adoption. |
 
-Closed without merge on 2026-09-09: #2, #32, #33, #36, #37, #54. They should
-not appear in the active-PR map again.
+Closed without merge: #81 and #86 (Dec 29; superseded by landed work, branches retained), #52 (Oct 5), and #2, #32, #33, #36, #37, #54 (Sep 9). The evaluation-base drafts #38, #43, and #53 were closed on Dec 29.
 
-### Proof requirement for #56
+## Recommended next steps
 
-The adaptive 120 FPS branch is the largest remaining performance change, and
-its own PR description is right to keep it unmerged until real-device tracing
-exists. Hosted CI can validate controller logic, cadence math, GOP policy, and
-API compatibility. It cannot show that the target Mac/tablet pair actually
-sustains 120 Hz without unacceptable decode, transport, WindowServer, power,
-or freshness cost. Keep that hardware requirement attached whenever #56 moves
-to a fresh base.
-
-### Proof requirement for #79
-
-#79 has real-device screenshots committed alongside the change, which is
-stronger than CI alone, but it is still unreviewed and unmerged. Until it
-lands and is exercised on the reported failure, the current multi-day tablet
-black-screen report stays **unverified** as a fixed problem. PR #79 fixes the
-"ADB is wedged and nothing in the app can repair it" path; it explicitly does
-not claim to fix a tablet that remains ADB-`offline`, and it does not deliver
-automatic reconnect.
-
-## Reliability branch validation
-
-`codex/reliability-black-screen` is stacked on #79 and remains unmerged. It
-adds finite Android decoder and USB resume budgets, independent socket write
-deadlines, host session/capture generation fences, encoder replacement safety,
-and rotation for long-running host logs. A live stream without a physical
-ADB serial is labelled “Stream active” rather than claiming USB detection.
-
-| Evidence state | Verified on 2026-10-04 |
-| --- | --- |
-| implemented | Integrated changes on the reliability branch; not released on `main`. |
-| tested locally | 276 Swift tests and 159 Android unit tests pass; Android lint has zero errors and 12 existing warnings. Universal arm64/x86_64 host and debug APK build successfully. |
-| installed | Current universal host and APK installed on the target Mac and Samsung SM-X800; previous artifacts preserved for rollback. |
-| live-verified | Physical USB became ready after a targeted tablet-side ADB restart. Host Stop/Start caused three bounded client retries followed by real HEVC output and a visible desktop without another Connect tap. A longer host replacement exhausted four retries and returned to the connection/error UI; manual Connect restored video. |
-| CI-green | Check the reliability PR's exact commit; local validation is not hosted CI. |
-| user-confirmed | Pending. The approximately three-day recurrence and sleep/wake torture matrix still need validation. |
-
-The initial physical USB transport stayed `offline` despite host-side and USB
-gadget repairs. Restarting that tablet's ADB daemon in USB mode restored it.
-This is a diagnostic recovery result, not evidence that the original cause of
-the multi-day daemon failure has been eliminated. The app does not restart
-ADB daemons automatically or change tablet debugging permissions.
-
-## Recommended cleanup order
-
-1. Review and land #79, then re-check the reported black screen on the target
-   hardware before calling it fixed.
-2. Rebase #71 onto `main` (or close it if the off-UI-thread save is no longer
-   wanted) and land #70 so the pairing instrumentation is compiled in CI.
-3. Move #56 to a fresh base off `main` when the adaptive work is actually
-   revisited, and keep its hardware matrix as the merge gate.
-4. Close the remaining eval-base drafts (#38, #43, #52, #53) or record an
-   explicit porting decision for each, as already done for the rest.
-5. Close or narrow #31 now that the refresh default is fixed on `main`.
-6. Work the repository-tooling items tracked in #67; #54 is already closed.
-7. Finish Protocol V2/security and lifecycle correctness before treating
-   wireless as production-ready.
-8. Publish a real release/tag only after version metadata, changelog, signed
-   artifacts, and release notes all refer to the same commit.
+1. Validate #105 on a real Mac + Android tablet: pairing, reconnect, token reset during a request, USB-mode Wi-Fi request, and startup reset race. Keep it draft until that passes.
+2. After #105 merges, retarget #107 to `main`, recheck CI, and validate the consent gate and revoke-while-USB flow on real hardware. Keep it draft until then.
+3. Decide #82: rebase it, replace tag refs with SHA-pinned actions to match #106, confirm Dependabot scope, and recheck Swift CodeQL and both CI lanes; or split it into smaller PRs.
+4. Implement and test Protocol V2/TLS and the lock/sleep/wake lifecycle before treating wireless as production-ready.
+5. Audit Android runtime ownership against current `main` and measure end-to-end latency before publishing performance claims.
+6. Publish a real release/tag only after version metadata, changelog, signed artifacts, and release notes refer to the same commit.
 
 ## Version and release policy
 
@@ -195,3 +145,13 @@ performance claim, and user-facing documentation that matches shipped behavior.
 Hosted CI can prove many code contracts, but it cannot prove real
 CGVirtualDisplay, VideoToolbox, MediaCodec, panel-refresh, USB, or sleep/wake
 behavior on the target hardware.
+
+## CI lanes
+
+`.github/workflows/build-android.yml` and `.github/workflows/build-mac.yml` run
+once per pull-request commit (and on `main`, tags, and manual dispatch). Changes
+that touch only Markdown, `docs/`, or `website/` skip both workflows. The
+Android lane runs unit tests, lint, the debug APK, and instrumentation APK
+compilation in one Gradle invocation; the macOS lane runs the menu-bar packaging
+and version checks, `swift test`, release arm64/x86_64 builds, and universal
+`lipo` assembly.

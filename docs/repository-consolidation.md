@@ -1,6 +1,6 @@
 # Repository consolidation
 
-Updated 2026-09-29. Re-verified against GitHub 2026-10-04 (`main` = `58f5050`).
+Updated 2026-12-29. Re-verified against GitHub 2026-12-29 (reviewed `main` = `78db5ef`; this review also adds documentation and CI workflow updates).
 
 ## Canonical repository
 
@@ -23,31 +23,24 @@ The user-facing product name is SideTab. The following existing identifiers rema
 
 The legacy website domain `sidescreen.dev` also remains in use.
 
-## Local work integration (2026-09-29, re-verified 2026-10-04)
+## Local work integration (2026-09-29, re-verified 2026-12-29)
 
-Every branch and stash that existed only locally was either landed on the SideTab stack or given an explicit decision below. **Nothing was deleted.** Each branch is still on `origin` and both stashes are intact, so any of the no-fit items can be revisited.
+Every branch and stash that existed only locally was either landed on the SideTab stack or given an explicit decision below. **Nothing was deleted.** Local-only checkpoints were grouped under `archive/*` branches on the local clone (`archive/sidetab-worktree-20261229` for the December worktree cleanup, plus older `archive/*` branches), while original `origin` branches and both stashes remain available.
 
-That stack is now fully merged. `main` is at `58f5050` and includes #75
-`codex/rename-sidestab`, #72 `fix/session-lifecycle`, #73 `feat/input-source`,
-#74 `perf/frame-signposts`, #76 `perf/settings-runtime-isolation`, and #77
-`feat/android-power-policy`.
+The September stack is fully merged: `main` included #75 `codex/rename-sidestab`, #72 `fix/session-lifecycle`, #73 `feat/input-source`, #74 `perf/frame-signposts`, #76 `perf/settings-runtime-isolation`, and #77 `feat/android-power-policy`. Every PR that was open in the 2026-10-04 snapshot has since been merged or closed:
 
-What is still open on top of `main`:
+- **Oct 5:** #56, #70, #71, #79, and #80 merged; #52 closed unmerged.
+- **Oct–Dec:** #83–#85, #87–#91, #92–#103, #104, #106, #108–#111 merged.
+- **Dec 29 closures:** #81 and #86 closed as superseded (their branches are retained on `origin`), and the retired evaluation-base drafts #38, #43, and #53 closed unmerged. #81's AirPlay companion remains on `origin` as `codex/airplay-receiver-integration`; the separate AirPlay receiver review clone was moved to scratch storage outside this repository (`~/Projects/.agent-scratch/SideTab/airplay-companion-20261229`).
+- **Retained unmerged on `origin`:** `fix/streaming-power-transport` (4 unmerged commits) and `feat/worktree-synthesis-improvements`.
 
-- #79 `fix/usb-crash-recovery` → `main` (ready, green CI). This is the current
-  reliability fix for a wedged ADB server with no in-app recovery path.
-- #70 `test/android-keystore-instrumentation` → `main` (ready, green CI on Sep 9).
-- #71 `fix/pairing-save-off-main` → `main` (ready but **conflicting** with `main`;
-  reproduced with `git merge-tree origin/main <head>` in `WirelessTabController.kt`).
-- #56 `adaptive-usb-fps` still declares `feat/android-power-policy` as its base,
-  but that base merged into `main` as #77, so the base is spent and the branch
-  needs a fresh base off `main` before it can be revisited.
-- #38, #43, #52, #53 remain drafts against `eval/runtime-snapshot-2026-08-23`.
+Open on top of `main` as of 2026-12-29:
 
-Nothing in the current open stack is merged, device-verified, or user-confirmed
-for the reported multi-day tablet black screen. The reliability branch in
-progress adds Android decoder/socket recovery policy and host event gating; it
-is unmerged and unverified.
+- **#105** `reputation/wireless-token-admission` → `main`: draft, rebased onto `78db5ef`, both CI lanes green at `c1d4fcf`. Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Awaiting real Mac + tablet validation.
+- **#107** `reputation/explicit-cleartext-wireless-consent` → `reputation/wireless-token-admission`: draft stacked on #105, rebased onto `c1d4fcf`, both CI lanes green at `868e2e8`. Requires explicit opt-in for unencrypted wireless. Retarget to `main` after #105 merges and device validation passes.
+- **#82** `ci/dependabot-public-hardening-20261028` → `main`: draft adding Dependabot configuration and a bounded CodeQL workflow. Stale since Nov 26; needs a rebase onto current `main`, SHA-pinned actions to match #106, and fresh Swift CodeQL/CI verification.
+
+Nothing in the open stack is device-verified or user-confirmed. #105 and #107 are unit-tested and CI-green only.
 
 ### Landed
 
@@ -55,19 +48,22 @@ is unmerged and unverified.
 |---|---|---|
 | `wired-cpu` branch (5 commits) | #76 | Runtime and metrics state split out of `DisplaySettings`, so ticks no longer relayout the settings form. |
 | `codex/power-policy-wip-20260928` | #77 | Power-source-aware refresh and screen-off idle teardown. The WIP's decoder operating-rate change was not taken; see #77. |
-| PR #56 `adaptive-usb-fps` | #56, was retargeted onto #77, which has since merged | Its base branch is now redundant. If the adaptive work is revived it must be re-based on `main`; integration decisions are recorded at the top of `docs/adaptive-usb-fps.md`. |
+| PR #56 `adaptive-usb-fps` | Merged Oct 5 as #56 | After being retargeted onto #77, which had already merged. Hardware cadence evidence remains the gate for follow-up work. |
 | `stash@{0}` (crash fixes, 2026-08-15) | #75 | `showError` guard ported. Its slider-snap half was already covered by `PreferencesManager.snapToStep`. |
+| `fix/usb-crash-recovery` | #79 | Manual USB bridge repair and honest ADB states. |
+| `test/android-keystore-instrumentation` | #70 | AndroidKeyStore instrumentation source set compiled in CI. |
+| `fix/pairing-save-off-main` | #71 | Android pairing save moved off the UI thread. |
 
 ### Not ported, with reasons
 
-The August line forks from `4467484` (2026-08-21). `eval/runtime-snapshot-2026-08-23` is its base: 52 commits, which include all of `fix/adaptive-refresh-governor`. It is **a parallel evolution of the codebase, not a patch set.** Measured against the stack top, `MainActivity` differs by about 2,400 changed lines and `StreamClient` by about 1,800. It adds whole subsystems the stack does not have, several of which compete with designs the stack has since landed.
+The August line forks from `4467484` (2026-08-21). `eval/runtime-snapshot-2026-08-23` is its base: 52 commits, which include all of `fix/adaptive-refresh-governor`. It is **a parallel evolution of the codebase, not a patch set.** Measured against the stack top, `MainActivity` differs by about 2,400 changed lines and `StreamClient` by about 1,800. It adds whole subsystems the stack does not have, several of which compete with designs the stack has since landed. The remaining evaluation-base drafts (#38, #43, #53) were closed unmerged on 2026-12-29.
 
 | Branch | Decision | Reason |
 |---|---|---|
-| `exp/wireless-60fps-freshness` (draft #38) | Superseded | `WirelessFreshnessPolicy` is on both sides of the stack in an evolved form; see `docs/wireless-60fps.md`. |
-| `fix/android-foundation-hardening` (draft #52) | Superseded | `main` re-landed the same outcomes with a different implementation: Keystore AES-GCM pairing tokens with forget-pair fencing in `PairedHostStorage` (#64), backup and data-extraction exclusions, the off-main QR analyzer (#68), no debug-key release signing, fail-closed legacy migration (#69), and Android lint in CI (#65). #70 carries the instrumented test and is clean on `main`; #71 carries the off-UI-thread save but currently conflicts with `main` and needs a rebase. |
-| `fix/android-session-ownership-races` (draft #53) | Needs a decision | It is written against eval's `SessionController` and `BrightnessOwnershipController`, which the stack does not have; the stack fences callbacks with `activeConnectionGeneration` instead. Whether brightness writes still race session teardown on the stack is **not yet verified**. |
-| `design/appliance-lifecycle` = `codex/pr43-rejected-implementation` ⊃ `codex/complete-pr-43` (draft #43) | Not ported | The branch is named as a rejected implementation, and it depends on eval's `SessionController`. #72 covers the host-side session timeout; suspend/wake "appliance" behaviour is not implemented on the stack. |
-| `codex/android-bridge-hardening` | Split; tooling re-homed | This is #52 and #53 (see above) plus a Mac/Android connection-mode admission handshake that would change the wire protocol. The repository-tooling half (a PR gate workflow, CodeQL, weekly stress/sanitizer jobs, Dependabot, repo-contract tests) was already re-homed into issue #67 when the old all-in-one PR #54 was closed unmerged on 2026-09-09. The protocol handshake remains undecided. |
-| `eval/runtime-snapshot-2026-08-23` (includes `fix/adaptive-refresh-governor`) | Needs a decision | The code halves to port deliberately are the Android `SessionController` / `PresentationController` / `FramePacer` / `FrameTrace` grouping, `BrightnessOwnershipController`, `ScreenRecordingPermission` TCC diagnostics, and the QualityLab and contention/smoothness lab scripts. The transport-overlap items (adaptive capture cadence vs #56 and the dirty-rect gate, `ClockSync` vs `ClockOffsetEstimator`) are already covered by evolved versions on `main` and should not be re-ported. The evaluation receipts remain as historical evidence only. |
+| `exp/wireless-60fps-freshness` (draft #38) | Superseded; closed 2026-12-29 | `WirelessFreshnessPolicy` is on both sides of the stack in an evolved form; see `docs/wireless-60fps.md`. |
+| `fix/android-foundation-hardening` (draft #52) | Superseded; closed Oct 5 | `main` re-landed the same outcomes with a different implementation: Keystore AES-GCM pairing tokens with forget-pair fencing in `PairedHostStorage` (#64), backup and data-extraction exclusions, the off-main QR analyzer (#68), no debug-key release signing, fail-closed legacy migration (#69), and Android lint in CI (#65). The instrumented test landed via #70 and the off-UI-thread save via #71. |
+| `fix/android-session-ownership-races` (draft #53) | Closed 2026-12-29 | It was written against eval's `SessionController` and `BrightnessOwnershipController`, which the stack does not have; December work overhauled Android ownership and lifecycle (#93, #97, #102) instead. A current-main ownership audit is still listed in `docs/PROJECT_STATUS.md`. |
+| `design/appliance-lifecycle` = `codex/pr43-rejected-implementation` ⊃ `codex/complete-pr-43` (draft #43) | Not ported; closed 2026-12-29 | The branch is named as a rejected implementation, and it depends on eval's `SessionController`. #72 covers the host-side session timeout; #110 handles Eye comfort restore on quit; suspend/wake "appliance" behaviour is still not implemented. |
+| `codex/android-bridge-hardening` | Split; tooling re-homed | This is #52 and #53 (see above) plus a Mac/Android connection-mode admission handshake that would change the wire protocol. The repository-tooling half (a PR gate workflow, CodeQL, weekly stress/sanitizer jobs, Dependabot, repo-contract tests) was re-homed into issue #67 (now closed); the remaining Dependabot and CodeQL proposal is draft #82. The protocol handshake remains undecided. |
+| `eval/runtime-snapshot-2026-08-23` (includes `fix/adaptive-refresh-governor`) | Historical; not merged | The code halves worth deliberate porting were the Android `SessionController` / `PresentationController` / `FramePacer` / `FrameTrace` grouping, `BrightnessOwnershipController`, `ScreenRecordingPermission` TCC diagnostics, and the QualityLab and contention/smoothness lab scripts. The transport-overlap items (adaptive capture cadence vs #56 and the dirty-rect gate, `ClockSync` vs `ClockOffsetEstimator`) are already covered by evolved versions on `main`. The evaluation receipts remain as historical evidence only. |
 | `stash@{1}` (control channel WIP on `feat/sgsr1-vsr`) | Superseded, except UDP | The TCP control channel landed as `ControlPortResolver` / `ControlChannel`. The UDP variant, an experiment against TCP-over-ADB-tunnel stalls, never landed anywhere and is kept only in the stash. |
