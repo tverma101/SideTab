@@ -25,19 +25,19 @@ The legacy website domain `sidescreen.dev` also remains in use.
 
 ## Local work integration (2026-09-29, re-verified 2026-12-29)
 
-Every branch and stash that existed only locally was either landed on the SideTab stack or given an explicit decision below. **Nothing was deleted.** Local-only checkpoints were grouped under `archive/*` branches on the local clone (`archive/sidetab-worktree-20261229` for the December worktree cleanup, plus older `archive/*` branches), while original `origin` branches and both stashes remain available.
+Every branch that existed only locally was either landed on the SideTab stack or given an explicit decision below. Local-only checkpoints were grouped under `archive/*` branches on the local clone (`archive/sidetab-worktree-20261229` for the December worktree cleanup, plus older `archive/*` branches), and original `origin` branches remain available. The two historical stash entries referenced below are no longer present in the current local clone; their decisions are kept here for reference.
 
 The September stack is fully merged: `main` included #75 `codex/rename-sidestab`, #72 `fix/session-lifecycle`, #73 `feat/input-source`, #74 `perf/frame-signposts`, #76 `perf/settings-runtime-isolation`, and #77 `feat/android-power-policy`. Every PR that was open in the 2026-10-04 snapshot has since been merged or closed:
 
 - **Oct 5:** #56, #70, #71, #79, and #80 merged; #52 closed unmerged.
 - **Oct–Dec:** #83–#85, #87–#91, #92–#103, #104, #106, #108–#111 merged.
 - **Dec 29 closures:** #81 and #86 closed as superseded (their branches are retained on `origin`), and the retired evaluation-base drafts #38, #43, and #53 closed unmerged. #81's AirPlay companion remains on `origin` as `codex/airplay-receiver-integration`; the separate AirPlay receiver review clone was moved to scratch storage outside this repository (`~/Projects/.agent-scratch/SideTab/airplay-companion-20261229`).
-- **Retained unmerged on `origin`:** `fix/streaming-power-transport` (4 unmerged commits) and `feat/worktree-synthesis-improvements`.
+- **Retained unmerged:** `origin/feat/worktree-synthesis-improvements` (1 commit not in `main`) and the local branch `fix/streaming-power-transport` (4 local commits not in `main`). The separate `origin/fix/streaming-power-transport` branch was already merged into `main` as #89.
 
 Open on top of `main` as of 2026-12-29:
 
 - **#105** `reputation/wireless-token-admission` → `main`: draft, rebased onto `78db5ef`, both CI lanes green at `c1d4fcf`. Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Awaiting real Mac + tablet validation.
-- **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, retargeted to `main` and rebased onto #105's head `c1d4fcf`; both CI lanes passed at `868e2e8` while based on #105. Requires explicit opt-in for unencrypted wireless. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; afterward the diff shrinks to #107's two commits. Do not merge before #105 and real-device validation; recheck CI after #105 merges.
+- **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, retargeted to `main` and rebased onto #105's head `c1d4fcf`; both CI lanes green at `e04424b` with base `main`. Requires explicit opt-in for unencrypted wireless; tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent, and startup publication remains blocked. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; afterward the diff shrinks to #107's two commits. Do not merge before #105 and real-device validation; recheck CI after #105 merges.
 - **#82** `ci/dependabot-public-hardening-20261028` → `main`: draft adding Dependabot configuration and a bounded CodeQL workflow. Stale since Nov 26; needs a rebase onto current `main`, SHA-pinned actions to match #106, and fresh Swift CodeQL/CI verification.
 
 Nothing in the open stack is device-verified or user-confirmed. #105 and #107 are unit-tested and CI-green only.
@@ -53,6 +53,7 @@ Nothing in the open stack is device-verified or user-confirmed. #105 and #107 ar
 | `fix/usb-crash-recovery` | #79 | Manual USB bridge repair and honest ADB states. |
 | `test/android-keystore-instrumentation` | #70 | AndroidKeyStore instrumentation source set compiled in CI. |
 | `fix/pairing-save-off-main` | #71 | Android pairing save moved off the UI thread. |
+| `fix/streaming-power-transport` (remote branch) | #89 | Retired half-open wired sessions after a confirmed USB unplug. The local branch of the same name has 4 different commits not in `main` and stays separate. |
 
 ### Not ported, with reasons
 
@@ -66,4 +67,4 @@ The August line forks from `4467484` (2026-08-21). `eval/runtime-snapshot-2026-0
 | `design/appliance-lifecycle` = `codex/pr43-rejected-implementation` ⊃ `codex/complete-pr-43` (draft #43) | Not ported; closed 2026-12-29 | The branch is named as a rejected implementation, and it depends on eval's `SessionController`. #72 covers the host-side session timeout; #110 handles Eye comfort restore on quit; suspend/wake "appliance" behaviour is still not implemented. |
 | `codex/android-bridge-hardening` | Split; tooling re-homed | This is #52 and #53 (see above) plus a Mac/Android connection-mode admission handshake that would change the wire protocol. The repository-tooling half (a PR gate workflow, CodeQL, weekly stress/sanitizer jobs, Dependabot, repo-contract tests) was re-homed into issue #67 (now closed); the remaining Dependabot and CodeQL proposal is draft #82. The protocol handshake remains undecided. |
 | `eval/runtime-snapshot-2026-08-23` (includes `fix/adaptive-refresh-governor`) | Historical; not merged | The code halves worth deliberate porting were the Android `SessionController` / `PresentationController` / `FramePacer` / `FrameTrace` grouping, `BrightnessOwnershipController`, `ScreenRecordingPermission` TCC diagnostics, and the QualityLab and contention/smoothness lab scripts. The transport-overlap items (adaptive capture cadence vs #56 and the dirty-rect gate, `ClockSync` vs `ClockOffsetEstimator`) are already covered by evolved versions on `main`. The evaluation receipts remain as historical evidence only. |
-| `stash@{1}` (control channel WIP on `feat/sgsr1-vsr`) | Superseded, except UDP | The TCP control channel landed as `ControlPortResolver` / `ControlChannel`. The UDP variant, an experiment against TCP-over-ADB-tunnel stalls, never landed anywhere and is kept only in the stash. |
+| `stash@{1}` (control channel WIP on `feat/sgsr1-vsr`) | Superseded; stash no longer present | The TCP control channel landed as `ControlPortResolver` / `ControlChannel`. The UDP variant, an experiment against TCP-over-ADB-tunnel stalls, never landed anywhere; its historical decision is recorded here. |
