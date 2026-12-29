@@ -1,12 +1,21 @@
 name: macOS build and tests
 
 # Branches are tested through their pull request, whatever its base. Testing the
-# push as well ran every job twice for the same commit.
+# push as well ran every job twice for the same commit. Documentation-only
+# changes skip this workflow; tag pushes are not affected by path filters.
 on:
   push:
     branches: [main]
     tags: ["**"]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'website/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'website/**'
   workflow_dispatch:
 
 permissions:
