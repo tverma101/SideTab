@@ -57,7 +57,7 @@ final class USBModeWirelessRequestTests: XCTestCase {
             XCTAssertEqual(name, "Tab8")
             reply(true)
         }
-        server.onWirelessClientPaired = { _ in XCTFail("USB mode must not admit a wireless session") }
+        server.onWirelessClientPaired = { _, _ in XCTFail("USB mode must not admit a wireless session") }
         server.start()
         defer { server.stop() }
         let reply = try await exchange(request(token: token), with: server)
