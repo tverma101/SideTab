@@ -919,6 +919,9 @@ final class NightShiftTabletFilterTests: XCTestCase {
 
         """
         let store = makeStore()
+        // Seed an unrelated prior snapshot so `restoreSnapshots(except: "R52")`
+        // enters its probe loop and pauses at `call == 2` for the scope race.
+        store.save(previousOriginal, for: "R51")
         store.save(previousOriginal, for: "R52")
         let mappedSerial = OSAllocatedUnfairLock<String>(initialState: "R52")
         let probeLock = NSLock()
@@ -964,6 +967,142 @@ final class NightShiftTabletFilterTests: XCTestCase {
         XCTAssertNil(previous.panelLevel)
         XCTAssertNil(store.snapshot(for: "R52"))
         XCTAssertNotNil(store.snapshot(for: "R53"))
+    }
+
+    func testUSBScopeCollapsesMultipleTransportsOfSamePhysicalTabletPreferringUSB() {
+        let original = EyeComfortSettings(filter: 1, level: 5, scheduled: 1, type: 2)
+        let tablet = FakeSamsungTablet(original, serial: "R52X30G5TNB")
+        // Intentionally list TCP before USB to prove readyTransports prefers USB.
+        let devices = """
+        List of devices attached
+        192.168.1.130:5555 device model:SM_X800 transport_id:2
+        R52X30G5TNB device usb:0-2 model:SM_X800 transport_id:1
+        adb-R52X30G5TNB-l6KwPO._adb-tls-connect._tcp device model:SM_X800 transport_id:3
+
+        """
+        var writeSerials: [String] = []
+        let store = makeStore()
+        let filter = NightShiftTabletFilter(
+            listDevices: { devices },
+            reverseList: reverseMappingForTests,
+            shell: { serial, script in
+                if script != EyeComfortPlan.probeScript {
+                    writeSerials.append(serial)
+                }
+                return tablet.run(script)
+            },
+            snapshots: store,
+            pause: { _ in tablet.settle() }
+        )
+        filter.setClientScope(.usb(videoPort: 54321, controlPort: 54322))
+        filter.show(NightShiftTarget(enabled: true, level: 9))
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+
+        XCTAssertEqual(tablet.panelLevel, 9)
+        XCTAssertFalse(filter.needsReconciliation)
+        XCTAssertEqual(writeSerials, ["R52X30G5TNB"])
+
+        filter.release()
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+        XCTAssertEqual(tablet.settings, original)
+        XCTAssertFalse(filter.hasPendingRestores)
+    }
+
+    func testUSBScopeFailsClosedWhenAnyMultiTransportCandidateCannotBeProbed() {
+        let tablet = FakeSamsungTablet(EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2), serial: "R52")
+        let devices = """
+        List of devices attached
+        R52 device usb:0-2 model:SM_X800
+        192.168.1.130:5555 device model:SM_X800
+
+        """
+        let filter = NightShiftTabletFilter(
+            listDevices: { devices },
+            reverseList: reverseMappingForTests,
+            shell: { serial, script in
+                if serial == "192.168.1.130:5555" { return nil }
+                return tablet.run(script)
+            },
+            snapshots: makeStore(),
+            pause: { _ in }
+        )
+        filter.setClientScope(.usb(videoPort: 54321, controlPort: 54322))
+        filter.show(NightShiftTarget(enabled: true, level: 9))
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+        XCTAssertEqual(tablet.writeCount, 0)
+        XCTAssertTrue(filter.needsReconciliation)
+    }
+
+    func testRestoreSnapshotsStopsProbingOnceAllPendingSnapshotsAreRestored() {
+        let original = EyeComfortSettings(filter: 1, level: 4, scheduled: 1, type: 2)
+        let tablet = FakeSamsungTablet(original, serial: "R52")
+        let devices = """
+        List of devices attached
+        192.168.1.130:5555 device model:SM_X800
+        R52 device usb:0-2 model:SM_X800
+        adb-R52._adb-tls-connect._tcp device model:SM_X800
+
+        """
+        var probedSerials: [String] = []
+        let store = makeStore()
+        store.save(original, for: "R52")
+        tablet.settings = EyeComfortSettings(filter: 1, level: 9, scheduled: 1, type: 0)
+        let filter = NightShiftTabletFilter(
+            listDevices: { devices },
+            reverseList: reverseMappingForTests,
+            shell: { serial, script in
+                if script == EyeComfortPlan.probeScript {
+                    probedSerials.append(serial)
+                }
+                if serial != "R52" {
+                    XCTFail("restore should not probe secondary transport \(serial) after R52 is restored")
+                    return nil
+                }
+                return tablet.run(script)
+            },
+            snapshots: store,
+            pause: { _ in tablet.settle() }
+        )
+
+        filter.release()
+        XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+        XCTAssertEqual(tablet.settings, original)
+        XCTAssertFalse(filter.hasPendingRestores)
+        XCTAssertTrue(probedSerials.allSatisfy { $0 == "R52" })
+    }
+
+    func testMirrorDoesNotWriteToDisconnectedTabletDuringGraceWindow() {
+        MainActor.assumeIsolated {
+            let original = EyeComfortSettings(filter: 0, level: 2, scheduled: 0, type: 2)
+            let tablet = FakeSamsungTablet(original, serial: "R52")
+            let store = makeStore()
+            let filter = makeFilter(tablet, store)
+            var reading = NightShiftReading(active: true, automaticScheduleEnabled: true, strength: 0.9, kelvin: 3_000)
+            let monitor = NightShiftMonitor(pollS: 60, probe: { reading })
+            let mirror = NightShiftMirror(
+                monitor: monitor,
+                filter: filter,
+                isEnabled: { true },
+                releaseGrace: 0.25
+            )
+
+            connectUSB(mirror, generation: 1)
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.panelLevel, 9)
+            let writesWhileConnected = tablet.writeCount
+
+            mirror.clientDisconnected(sessionGeneration: 1)
+            reading = NightShiftReading(active: true, automaticScheduleEnabled: true, strength: 0.4, kelvin: 4_500)
+            monitor.tick()
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.writeCount, writesWhileConnected, "disconnected grace window must not push new Night Shift writes")
+            XCTAssertEqual(tablet.panelLevel, 9)
+
+            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+            XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
+            XCTAssertEqual(tablet.settings, original)
+            XCTAssertNil(store.snapshot(for: "R52"))
+        }
     }
 
     @MainActor

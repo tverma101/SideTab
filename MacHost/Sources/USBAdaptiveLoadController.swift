@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Motion-side adaptive FPS controller for high-refresh USB sessions.
 ///
@@ -93,8 +94,7 @@ final class USBAdaptiveLoadController {
         var transportGraceUntilNs: UInt64 = 0
     }
 
-    private let lock = NSLock()
-    private var state = State()
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
     private static let downshiftCooldownNs: UInt64 = 250_000_000
     private static let postRampPenaltyWindowNs: UInt64 = 2_000_000_000
@@ -115,32 +115,32 @@ final class USBAdaptiveLoadController {
     @discardableResult
     func reset(generation: UInt64, maxFPS rawMaxFPS: Int) -> Int {
         let maxFPS = Self.clampFPS(rawMaxFPS)
-        lock.lock()
-        state = State(
-            generation: generation,
-            active: maxFPS > 60,
-            maxFPS: maxFPS,
-            targetFPS: maxFPS,
-            levels: Self.levels(maxFPS: maxFPS)
-        )
-        lock.unlock()
+        stateLock.withLock { state in
+            state = State(
+                generation: generation,
+                active: maxFPS > 60,
+                maxFPS: maxFPS,
+                targetFPS: maxFPS,
+                levels: Self.levels(maxFPS: maxFPS)
+            )
+        }
         return maxFPS
     }
 
     func retire(generation: UInt64) {
-        lock.lock()
-        if state.generation == generation {
-            state = State()
+        stateLock.withLock { state in
+            if state.generation == generation {
+                state = State()
+            }
         }
-        lock.unlock()
     }
 
     /// Retire whichever USB generation is active. Used when the single video
     /// transport switches to Wi-Fi.
     func retireCurrent() {
-        lock.lock()
-        state = State()
-        lock.unlock()
+        stateLock.withLock { state in
+            state = State()
+        }
     }
 
     /// Current motion target, with a possible cautious ramp-up when the path has
@@ -150,29 +150,39 @@ final class USBAdaptiveLoadController {
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> Int {
         let requestedMax = Self.clampFPS(rawMaxFPS)
-        lock.lock()
-        defer { lock.unlock() }
+        let (targetFPS, ceilingChange): (Int, (generation: UInt64, active: Bool)?) = stateLock.withLock { state in
+            guard state.generation != 0 else { return (requestedMax, nil) }
 
-        guard state.generation != 0 else { return requestedMax }
+            var changed: (UInt64, Bool)?
+            // Settings can change while the USB connection stays alive. Starting a
+            // fresh ladder at the newly requested ceiling is safer than carrying a
+            // 60/90 decision that was learned for a different source cadence.
+            if state.maxFPS != requestedMax {
+                let generation = state.generation
+                let active = requestedMax > 60
+                state = State(
+                    generation: generation,
+                    active: active,
+                    maxFPS: requestedMax,
+                    targetFPS: requestedMax,
+                    levels: Self.levels(maxFPS: requestedMax)
+                )
+                changed = (generation, active)
+                debugLog("USB adaptive FPS: source ceiling changed -> \(requestedMax), controller reset")
+            }
 
-        // Settings can change while the USB connection stays alive. Starting a
-        // fresh ladder at the newly requested ceiling is safer than carrying a
-        // 60/90 decision that was learned for a different source cadence.
-        if state.maxFPS != requestedMax {
-            let generation = state.generation
-            state = State(
-                generation: generation,
-                active: requestedMax > 60,
-                maxFPS: requestedMax,
-                targetFPS: requestedMax,
-                levels: Self.levels(maxFPS: requestedMax)
-            )
-            debugLog("USB adaptive FPS: source ceiling changed -> \(requestedMax), controller reset")
+            guard state.active else { return (requestedMax, changed) }
+            Self.maybeRampUp(&state, nowNs: nowNs)
+            return (state.targetFPS, changed)
         }
 
-        guard state.active else { return requestedMax }
-        maybeRampUp(nowNs: nowNs)
-        return state.targetFPS
+        if let ceilingChange {
+            WirelessTransportPressure.setUSBAdaptiveActive(
+                generation: ceilingChange.generation,
+                active: ceilingChange.active
+            )
+        }
+        return targetFPS
     }
 
     func observeSendsInFlight(
@@ -222,40 +232,36 @@ final class USBAdaptiveLoadController {
         ageNs: UInt64,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        var shouldDownshift = false
+        let shouldDownshift = stateLock.withLock { state -> Bool in
+            guard state.active, state.generation == generation else {
+                return false
+            }
 
-        lock.lock()
-        guard state.active, state.generation == generation else {
-            lock.unlock()
-            return
-        }
+            // Recovery IDRs are intentionally large; do not learn host overload from
+            // their encode age. Also clear the streak so pre-IDR evidence cannot join
+            // with a later unrelated sample after the grace window.
+            if nowNs < state.transportGraceUntilNs {
+                state.encodeAgeStrikes = 0
+                return false
+            }
 
-        // Recovery IDRs are intentionally large; do not learn host overload from
-        // their encode age. Also clear the streak so pre-IDR evidence cannot join
-        // with a later unrelated sample after the grace window.
-        if nowNs < state.transportGraceUntilNs {
-            state.encodeAgeStrikes = 0
-            lock.unlock()
-            return
-        }
+            let intervalNs = Self.intervalNs(fps: state.targetFPS)
+            let thresholdNs = max(Self.minimumEncodeAgePressureNs, intervalNs &* 3)
+            guard ageNs > thresholdNs else {
+                state.encodeAgeStrikes = 0
+                return false
+            }
 
-        let intervalNs = Self.intervalNs(fps: state.targetFPS)
-        let thresholdNs = max(Self.minimumEncodeAgePressureNs, intervalNs &* 3)
-        guard ageNs > thresholdNs else {
-            state.encodeAgeStrikes = 0
-            lock.unlock()
-            return
+            state.encodeAgeStrikes = min(
+                Self.encodeAgeStrikesForDownshift,
+                state.encodeAgeStrikes + 1
+            )
+            if state.encodeAgeStrikes >= Self.encodeAgeStrikesForDownshift {
+                state.encodeAgeStrikes = 0
+                return true
+            }
+            return false
         }
-
-        state.encodeAgeStrikes = min(
-            Self.encodeAgeStrikesForDownshift,
-            state.encodeAgeStrikes + 1
-        )
-        if state.encodeAgeStrikes >= Self.encodeAgeStrikesForDownshift {
-            state.encodeAgeStrikes = 0
-            shouldDownshift = true
-        }
-        lock.unlock()
 
         if shouldDownshift {
             recordPressure(
@@ -275,43 +281,39 @@ final class USBAdaptiveLoadController {
     func observeRecoveryPulse(
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        var generation: UInt64 = 0
-        var shouldDownshift = false
+        let downshiftGeneration = stateLock.withLock { state -> UInt64? in
+            guard state.active, state.generation != 0 else {
+                return nil
+            }
 
-        lock.lock()
-        guard state.active, state.generation != 0 else {
-            lock.unlock()
-            return
+            // A forced IDR is much larger than a routine P-frame. Ignore transport
+            // or encode-age pressure caused by that intentional burst for a bounded
+            // interval. A repeated recovery burst still downshifts below.
+            let graceDeadline = nowNs &+ Self.keyframeTransportGraceNs
+            if graceDeadline > state.transportGraceUntilNs {
+                state.transportGraceUntilNs = graceDeadline
+            }
+            state.encodeAgeStrikes = 0
+
+            if state.lastRecoveryPulseNs == 0 ||
+                Self.elapsed(from: state.lastRecoveryPulseNs, to: nowNs) > Self.recoveryBurstWindowNs {
+                state.recoveryPulseCount = 1
+            } else {
+                state.recoveryPulseCount = min(
+                    Self.recoveryPulsesForDownshift,
+                    state.recoveryPulseCount + 1
+                )
+            }
+            state.lastRecoveryPulseNs = nowNs
+
+            if state.recoveryPulseCount >= Self.recoveryPulsesForDownshift {
+                state.recoveryPulseCount = 0
+                return state.generation
+            }
+            return nil
         }
 
-        // A forced IDR is much larger than a routine P-frame. Ignore transport
-        // or encode-age pressure caused by that intentional burst for a bounded
-        // interval. A repeated recovery burst still downshifts below.
-        let graceDeadline = nowNs &+ Self.keyframeTransportGraceNs
-        if graceDeadline > state.transportGraceUntilNs {
-            state.transportGraceUntilNs = graceDeadline
-        }
-        state.encodeAgeStrikes = 0
-
-        if state.lastRecoveryPulseNs == 0 ||
-            Self.elapsed(from: state.lastRecoveryPulseNs, to: nowNs) > Self.recoveryBurstWindowNs {
-            state.recoveryPulseCount = 1
-        } else {
-            state.recoveryPulseCount = min(
-                Self.recoveryPulsesForDownshift,
-                state.recoveryPulseCount + 1
-            )
-        }
-        state.lastRecoveryPulseNs = nowNs
-
-        if state.recoveryPulseCount >= Self.recoveryPulsesForDownshift {
-            generation = state.generation
-            state.recoveryPulseCount = 0
-            shouldDownshift = true
-        }
-        lock.unlock()
-
-        if shouldDownshift {
+        if let generation = downshiftGeneration {
             recordPressure(
                 generation: generation,
                 kind: .recoveryBurst,
@@ -331,29 +333,28 @@ final class USBAdaptiveLoadController {
         sendsInFlightAfter: Int,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        lock.lock()
-        guard state.active, state.generation == generation else {
-            lock.unlock()
-            return
-        }
-
-        let intervalNs = Self.intervalNs(fps: state.targetFPS)
-        let slowThresholdNs = max(20_000_000, intervalNs &* 2)
-        let healthyThresholdNs = intervalNs + intervalNs / 2
-        let isSlow = durationNs > slowThresholdNs
-        let isHealthy = !isSlow && sendsInFlightAfter == 0 && durationNs <= healthyThresholdNs
-
-        if isHealthy {
-            state.healthyCompletions = min(state.healthyCompletions + 1, 10_000)
-            // Network health only decays network-derived mild pressure. It must
-            // not erase a VideoToolbox encode-age streak.
-            if state.mildPressureStrikes > 0 {
-                state.mildPressureStrikes -= 1
+        let isSlow = stateLock.withLock { state -> Bool in
+            guard state.active, state.generation == generation else {
+                return false
             }
-            lock.unlock()
-            return
+
+            let intervalNs = Self.intervalNs(fps: state.targetFPS)
+            let slowThresholdNs = max(20_000_000, intervalNs &* 2)
+            let healthyThresholdNs = intervalNs + intervalNs / 2
+            let isSlow = durationNs > slowThresholdNs
+            let isHealthy = !isSlow && sendsInFlightAfter == 0 && durationNs <= healthyThresholdNs
+
+            if isHealthy {
+                state.healthyCompletions = min(state.healthyCompletions + 1, 10_000)
+                // Network health only decays network-derived mild pressure. It must
+                // not erase a VideoToolbox encode-age streak.
+                if state.mildPressureStrikes > 0 {
+                    state.mildPressureStrikes -= 1
+                }
+                return false
+            }
+            return isSlow
         }
-        lock.unlock()
 
         if isSlow {
             recordPressure(
@@ -366,22 +367,22 @@ final class USBAdaptiveLoadController {
     }
 
     func snapshotForTest() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return Snapshot(
-            generation: state.generation,
-            active: state.active,
-            maxFPS: state.maxFPS,
-            targetFPS: state.targetFPS,
-            mildPressureStrikes: state.mildPressureStrikes,
-            encodeAgeStrikes: state.encodeAgeStrikes,
-            healthyCompletions: state.healthyCompletions,
-            rampPenalty: state.rampPenalty,
-            lastPressureNs: state.lastPressureNs,
-            recoveryPulseCount: state.recoveryPulseCount,
-            transportGraceUntilNs: state.transportGraceUntilNs,
-            fpsLevels: state.levels
-        )
+        stateLock.withLock { state in
+            Snapshot(
+                generation: state.generation,
+                active: state.active,
+                maxFPS: state.maxFPS,
+                targetFPS: state.targetFPS,
+                mildPressureStrikes: state.mildPressureStrikes,
+                encodeAgeStrikes: state.encodeAgeStrikes,
+                healthyCompletions: state.healthyCompletions,
+                rampPenalty: state.rampPenalty,
+                lastPressureNs: state.lastPressureNs,
+                recoveryPulseCount: state.recoveryPulseCount,
+                transportGraceUntilNs: state.transportGraceUntilNs,
+                fpsLevels: state.levels
+            )
+        }
     }
 
     private func recordPressure(
@@ -390,58 +391,58 @@ final class USBAdaptiveLoadController {
         severity: Severity,
         nowNs: UInt64
     ) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard state.active, state.generation == generation else { return }
+        stateLock.withLock { state in
+            guard state.active, state.generation == generation else { return }
 
-        // A large forced IDR can transiently look like network or encode
-        // congestion. Do not let that expected burst alter the motion tier.
-        // Decoder-recovery bursts are a separate signal and bypass this guard.
-        if kind != .recoveryBurst && nowNs < state.transportGraceUntilNs {
-            return
-        }
+            // A large forced IDR can transiently look like network or encode
+            // congestion. Do not let that expected burst alter the motion tier.
+            // Decoder-recovery bursts are a separate signal and bypass this guard.
+            if kind != .recoveryBurst && nowNs < state.transportGraceUntilNs {
+                return
+            }
 
-        // At the lowest tier a downshift is impossible. Letting pressure
-        // samples reset the healthy-completion/ramp clock here pinned the
-        // controller at 60 FPS forever: every sample wiped the evidence the
-        // upward probe needs, and no step-down was ever logged. The
-        // adjustment cooldown and healthy-completion requirement still gate
-        // the upward probe, and a failed probe at the next tier re-applies
-        // pressure with a ramp penalty.
-        guard let tier = state.levels.firstIndex(of: state.targetFPS), tier > 0 else {
-            return
-        }
+            // At the lowest tier a downshift is impossible. Letting pressure
+            // samples reset the healthy-completion/ramp clock here pinned the
+            // controller at 60 FPS forever: every sample wiped the evidence the
+            // upward probe needs, and no step-down was ever logged. The
+            // adjustment cooldown and healthy-completion requirement still gate
+            // the upward probe, and a failed probe at the next tier re-applies
+            // pressure with a ramp penalty.
+            guard let tier = state.levels.firstIndex(of: state.targetFPS), tier > 0 else {
+                return
+            }
 
-        state.lastPressureNs = nowNs
-        state.healthyCompletions = 0
+            state.lastPressureNs = nowNs
+            state.healthyCompletions = 0
 
-        if state.lastRampUpNs > 0,
-           Self.elapsed(from: state.lastRampUpNs, to: nowNs) < Self.postRampPenaltyWindowNs {
-            state.rampPenalty = min(Self.maxRampPenalty, state.rampPenalty + 1)
-            state.lastRampUpNs = 0 // one penalty per failed ramp attempt
-        }
+            if state.lastRampUpNs > 0,
+               Self.elapsed(from: state.lastRampUpNs, to: nowNs) < Self.postRampPenaltyWindowNs {
+                state.rampPenalty = min(Self.maxRampPenalty, state.rampPenalty + 1)
+                state.lastRampUpNs = 0 // one penalty per failed ramp attempt
+            }
 
-        switch severity {
-        case .severe:
-            state.mildPressureStrikes = 0
-            state.encodeAgeStrikes = 0
-            stepDownIfAllowed(kind: kind, nowNs: nowNs)
-        case .mild:
-            state.mildPressureStrikes = min(
-                Self.mildStrikesForDownshift,
-                state.mildPressureStrikes + 1
-            )
-            if state.mildPressureStrikes >= Self.mildStrikesForDownshift {
-                if stepDownIfAllowed(kind: kind, nowNs: nowNs) {
-                    state.mildPressureStrikes = 0
-                    state.encodeAgeStrikes = 0
+            switch severity {
+            case .severe:
+                state.mildPressureStrikes = 0
+                state.encodeAgeStrikes = 0
+                Self.stepDownIfAllowed(&state, kind: kind, nowNs: nowNs)
+            case .mild:
+                state.mildPressureStrikes = min(
+                    Self.mildStrikesForDownshift,
+                    state.mildPressureStrikes + 1
+                )
+                if state.mildPressureStrikes >= Self.mildStrikesForDownshift {
+                    if Self.stepDownIfAllowed(&state, kind: kind, nowNs: nowNs) {
+                        state.mildPressureStrikes = 0
+                        state.encodeAgeStrikes = 0
+                    }
                 }
             }
         }
     }
 
     @discardableResult
-    private func stepDownIfAllowed(kind: PressureKind, nowNs: UInt64) -> Bool {
+    private static func stepDownIfAllowed(_ state: inout State, kind: PressureKind, nowNs: UInt64) -> Bool {
         let levels = state.levels
         guard let index = levels.firstIndex(of: state.targetFPS), index > 0 else {
             return false
@@ -462,7 +463,7 @@ final class USBAdaptiveLoadController {
         return true
     }
 
-    private func maybeRampUp(nowNs: UInt64) {
+    private static func maybeRampUp(_ state: inout State, nowNs: UInt64) {
         let levels = state.levels
         guard let index = levels.firstIndex(of: state.targetFPS), index + 1 < levels.count else {
             // A long stable run at the ceiling forgives one prior failed probe.

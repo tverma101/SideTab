@@ -8,13 +8,15 @@ enum EncoderGOPPolicy {
         frameRate: Int,
         adaptiveUSBEnabled: Bool
     ) -> Int {
-        // TCP preserves the reference chain; a long fallback interval avoids
-        // large IDR bursts during motion while recovery paths still force an IDR.
-        if isWireless { return 30 }
-        // Large periodic USB keyframes can briefly stall the tablet decoder.
-        if frameRate == 60 { return 3 }
-        if adaptiveUSBEnabled && frameRate > 60 { return 5 }
-        return 1
+        // Both USB and wireless stream over lossless, ordered TCP, so reference
+        // chains are never lost on the wire and explicit recovery paths
+        // (connect, decoder reset, starvation, oversized frame) always force an
+        // IDR immediately. Short periodic USB GOPs (1-5 s) emitted huge IDRs at
+        // high USB bitrates that repeatedly exhausted tablet MediaCodec input
+        // slots and caused 100-600 ms stall cascades. Use the same 30 s safety
+        // fallback across both transports; SideScreen_exp_gop still overrides.
+        _ = (isWireless, frameRate, adaptiveUSBEnabled)
+        return 30
     }
 
     /// Floor for `kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration`.

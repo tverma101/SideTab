@@ -41,12 +41,16 @@ enum EncodedColorProfile {
 
     /// Writes the VUI. `hdr` means the frames really are 10-bit PQ/BT.2020, in
     /// which case it overrides the SDR primaries (the HDR path is by
-    /// definition BT.2020). Returns true when anything was written.
+    /// definition BT.2020). For H.264 SDR BT.709 we also write explicit BT.709
+    /// VUI tags because VideoToolbox omits colorimetry on AVC otherwise and
+    /// Android AVC decoders can fall back to BT.601. Returns true when
+    /// anything was written.
     @discardableResult
     static func apply(
         to session: VTCompressionSession,
         hdr: Bool,
-        sdrPrimaries: Primaries = capturePrimaries
+        sdrPrimaries: Primaries = capturePrimaries,
+        codec: StreamCodec = .hevc
     ) -> Bool {
         let primaries: CFString
         let transfer: CFString
@@ -58,7 +62,10 @@ enum EncodedColorProfile {
         } else {
             switch sdrPrimaries {
             case .bt709:
-                return false
+                guard codec == .h264 else { return false }
+                primaries = kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+                transfer = kCMFormatDescriptionTransferFunction_ITU_R_709_2
+                matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
             case .p3D65:
                 // P3-D65 primaries carried on the 709 transfer/matrix: the
                 // receiver still applies the 709 YCbCr matrix it already has.
@@ -76,6 +83,96 @@ enum EncodedColorProfile {
         let matrixStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: matrix)
         debugLog("VUI: primaries=\(primaries) transfer=\(transfer) matrix=\(matrix) (status \(primaryStatus)/\(transferStatus)/\(matrixStatus))")
         return true
+    }
+}
+
+/// Encoded Annex-B video payload with optional leading headroom reserved for
+/// the StreamingServer wire header (14-byte metadata or 5-byte legacy). When
+/// `payloadOffset >= headerLength`, `StreamingServer` writes the wire header
+/// directly in place and submits one contiguous `Data` with zero extra copies,
+/// zero header allocation, and one `NWConnection.send` call.
+struct EncodedFrameBuffer {
+    static let wireHeaderHeadroom = 14
+
+    var storage: Data
+    let payloadOffset: Int
+
+    init(storage: Data, payloadOffset: Int = 0) {
+        self.storage = storage
+        self.payloadOffset = payloadOffset
+    }
+
+    var payloadByteCount: Int {
+        max(0, storage.count - payloadOffset)
+    }
+
+    /// Raw Annex-B payload bytes without leading wire headroom.
+    var payload: Data {
+        guard payloadOffset > 0 else { return storage }
+        guard payloadOffset < storage.count else { return Data() }
+        let start = storage.index(storage.startIndex, offsetBy: payloadOffset)
+        return storage.subdata(in: start..<storage.endIndex)
+    }
+
+    func hasHeadroom(forMetadata usesMetadata: Bool) -> Bool {
+        let headerLength = usesMetadata ? 14 : 5
+        return payloadOffset >= headerLength && storage.count >= payloadOffset
+    }
+
+    /// Writes the wire header directly into reserved leading headroom when
+    /// available and returns the wire-ready `Data` (zero copy when `storage`
+    /// is uniquely referenced). Callers with `payloadOffset == 0` should check
+    /// `hasHeadroom(forMetadata:)` if they prefer a scatter/batch send over
+    /// concatenating into a new buffer.
+    mutating func makeWirePacketInPlace(
+        size: UInt32,
+        timestamp: UInt64,
+        isKeyframe: Bool,
+        usesMetadata: Bool
+    ) -> Data? {
+        let headerLength = usesMetadata ? 14 : 5
+        guard payloadOffset >= headerLength, storage.count >= payloadOffset else { return nil }
+        let headerStart = payloadOffset - headerLength
+        storage.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: UInt8.self).advanced(by: headerStart)
+            var bigSize = Int32(bitPattern: size).bigEndian
+            if usesMetadata {
+                dst[0] = WireMessage.videoFrameWithMetadata
+                memcpy(dst.advanced(by: 1), &bigSize, 4)
+                dst[5] = isKeyframe ? 1 : 0
+                var bigTs = timestamp.bigEndian
+                memcpy(dst.advanced(by: 6), &bigTs, 8)
+            } else {
+                dst[0] = WireMessage.legacyVideoFrame
+                memcpy(dst.advanced(by: 1), &bigSize, 4)
+            }
+        }
+        guard headerStart == 0 else {
+            let start = storage.index(storage.startIndex, offsetBy: headerStart)
+            return storage[start..<storage.endIndex]
+        }
+        return storage
+    }
+}
+
+/// Single-producer, single-consumer move-once handoff box so an async queue
+/// closure drops its own retain on `EncodedFrameBuffer.storage` before
+/// `makeWirePacketInPlace` mutates the reserved leading header bytes. Capturing
+/// `EncodedFrameBuffer` directly in an escaping closure keeps the `Data`
+/// buffer's refcount >= 2 for the duration of the closure call, triggering
+/// copy-on-write on every frame.
+final class EncodedFrameHandoff: @unchecked Sendable {
+    private var frame: EncodedFrameBuffer?
+
+    init(_ frame: EncodedFrameBuffer) {
+        self.frame = frame
+    }
+
+    func take() -> EncodedFrameBuffer? {
+        let taken = frame
+        frame = nil
+        return taken
     }
 }
 
@@ -108,8 +205,9 @@ class VideoEncoder {
         var suspended = false
         var config: SessionConfig
         /// The VT output callback is documented to run on another thread, so the
-        /// sink is read under the same lock that publishes it.
+        /// sinks are read under the same lock that publishes them.
         var onEncodedFrame: ((Data, UInt64, Bool, UInt64) -> Void)?
+        var onEncodedPacket: ((EncodedFrameBuffer, UInt64, Bool, UInt64) -> Void)?
     }
 
     /// The session handle is swapped by the settings thread while the encode
@@ -152,9 +250,19 @@ class VideoEncoder {
     let codec: StreamCodec
     private let maxBitrateMbps: Int?
     private let wireless: Bool
+    /// True only when this encoder serves a >60 Hz USB stream where
+    /// `USBAdaptiveLoadController` can actually be active. Immutable per
+    /// encoder instance so `encodingOutputCallback` skips the adaptive-USB
+    /// encode-age lock completely on 60 Hz USB and wireless sessions.
+    fileprivate let mayUseUSBAdaptiveLoad: Bool
     /// Cached once per encoder instance to avoid synchronized UserDefaults reads
     /// on the 60–120 Hz hot path.
     private let hdrEnabled: Bool
+    /// Pre-bridged CFDictionary for forced keyframes so the encode path does
+    /// not bridge a fresh Swift dictionary on every IDR request.
+    private static let forceKeyframeProperties: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any
+    ] as CFDictionary
 
     private let stateLock = OSAllocatedUnfairLock(
         initialState: EncoderState(config: SessionConfig(bitrateMbps: 20, quality: "medium", gamingBoost: false, frameRate: 60))
@@ -260,6 +368,16 @@ class VideoEncoder {
         set { stateLock.withLock { $0.onEncodedFrame = newValue } }
     }
 
+    /// Zero-copy wire-headroom sink used by `ScreenCapture -> StreamingServer`.
+    var onEncodedPacket: ((EncodedFrameBuffer, UInt64, Bool, UInt64) -> Void)? {
+        get { stateLock.withLock { $0.onEncodedPacket } }
+        set { stateLock.withLock { $0.onEncodedPacket = newValue } }
+    }
+
+    fileprivate var prefersPacketHeadroom: Bool {
+        stateLock.withLock { $0.onEncodedPacket != nil }
+    }
+
     init(width: Int, height: Int, codec: StreamCodec = .hevc, bitrateMbps: Int = 20, quality: String = "ultralow", gamingBoost: Bool = false, frameRate: Int = 60, maxBitrateMbps: Int? = nil, wireless: Bool = false) {
         self.width = width
         self.height = height
@@ -278,6 +396,7 @@ class VideoEncoder {
         stateLock.withLock { $0.config = initialConfig }
         self.maxBitrateMbps = maxBitrateMbps.map { max(Self.bitrateFloorMbps, $0) }
         self.wireless = wireless
+        self.mayUseUSBAdaptiveLoad = !wireless && safeFrameRate > 60
         // Only HEVC sessions can carry the 10-bit PQ path; an AVC session
         // never receives pooled 10-bit buffers, so skip the per-frame lease
         // lookup there.
@@ -559,9 +678,47 @@ class VideoEncoder {
         isKeyframe: Bool,
         transportGeneration: UInt64
     ) -> Bool {
+        deliverEncodedPacketIfCurrent(
+            epoch: sessionEpoch,
+            packet: EncodedFrameBuffer(storage: data, payloadOffset: 0),
+            timestamp: timestamp,
+            isKeyframe: isKeyframe,
+            transportGeneration: transportGeneration
+        )
+    }
+
+    @discardableResult
+    fileprivate func deliverEncodedPacketIfCurrent(
+        epoch sessionEpoch: UInt64,
+        packet: EncodedFrameBuffer,
+        timestamp: UInt64,
+        isKeyframe: Bool,
+        transportGeneration: UInt64
+    ) -> Bool {
         guard isCurrentSessionEpoch(sessionEpoch) else { return false }
-        noteEncodedOutput()
-        onEncodedFrame?(data, timestamp, isKeyframe, transportGeneration)
+        let sinks = stateLock.withLock { state -> (
+            packetSink: ((EncodedFrameBuffer, UInt64, Bool, UInt64) -> Void)?,
+            frameSink: ((Data, UInt64, Bool, UInt64) -> Void)?
+        ) in
+            if wireless {
+                state.encodedOutputs &+= 1
+            }
+            return (state.onEncodedPacket, state.onEncodedFrame)
+        }
+        if let packetSink = sinks.packetSink {
+            // Only extract payload slice if a legacy listener is also attached;
+            // in production only `onEncodedPacket` is set, keeping `packet.storage`
+            // uniquely referenced for zero-copy in-place wire header writes.
+            if let frameSink = sinks.frameSink {
+                let rawPayload = packet.payload
+                packetSink(packet, timestamp, isKeyframe, transportGeneration)
+                frameSink(rawPayload, timestamp, isKeyframe, transportGeneration)
+            } else {
+                packetSink(packet, timestamp, isKeyframe, transportGeneration)
+            }
+        } else if let frameSink = sinks.frameSink {
+            frameSink(packet.payload, timestamp, isKeyframe, transportGeneration)
+        }
         return true
     }
 
@@ -649,9 +806,7 @@ class VideoEncoder {
         }
 
         let duration = CMTime(value: 1, timescale: CMTimeScale(clamping: max(1, snapshot.frameRate)))
-        let frameProperties: CFDictionary? = shouldForceKeyframe
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-            : nil
+        let frameProperties: CFDictionary? = shouldForceKeyframe ? Self.forceKeyframeProperties : nil
         let frameIsTenBit = Self.isTenBitBuffer(pixelBuffer)
 
         // The lock spans the submission so a concurrent swap cannot invalidate
@@ -1016,7 +1171,7 @@ class VideoEncoder {
         // Android explicitly requests one when its decoder is reset or loses
         // input, so the periodic safety GOP only needs to bound how long a
         // stream can go without a scheduled sync frame. The frame-count
-        // limit comes from EncoderGOPPolicy (30s wireless, 1-5s USB by rate);
+        // limit comes from EncoderGOPPolicy (30s safety floor);
         // the duration limit is floored well above that period so sparse
         // frames — a 1-FPS clean-screen keepalive, low-rate adaptive USB —
         // are spaced by frame count, never turned into periodic IDR bursts
@@ -1045,9 +1200,9 @@ class VideoEncoder {
         // 10-bit buffers, PQ-encoded, BT.2020. NOTE: HLG transfer breaks the HW
         // encoder (-12902 at encode); PQ is the working combination.
         if params.hdrSignalled {
-            EncodedColorProfile.apply(to: session, hdr: true, sdrPrimaries: params.sdrPrimaries)
+            EncodedColorProfile.apply(to: session, hdr: true, sdrPrimaries: params.sdrPrimaries, codec: codec)
         } else {
-            EncodedColorProfile.apply(to: session, hdr: false, sdrPrimaries: params.sdrPrimaries)
+            EncodedColorProfile.apply(to: session, hdr: false, sdrPrimaries: params.sdrPrimaries, codec: codec)
         }
 
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -1121,8 +1276,7 @@ private func submittedFrameSerial(from refcon: UnsafeMutableRawPointer) -> UInt6
 /// capture-to-arrival age wrong. Clamp to the last value emitted.
 private let lastEmittedFrameTimestamp = OSAllocatedUnfairLock(initialState: UInt64(0))
 
-private func frameTimestampNanoseconds(_ sampleBuffer: CMSampleBuffer) -> UInt64 {
-    let now = DispatchTime.now().uptimeNanoseconds
+private func frameTimestampNanoseconds(_ sampleBuffer: CMSampleBuffer, nowNs now: UInt64) -> UInt64 {
     let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
     guard pts.isNumeric else { return monotonicFrameTimestamp(now) }
 
@@ -1190,9 +1344,9 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     let annexSignpost = FramePipelineSignpost.vtOutputCallback.beginInterval("annexb", id: annexID)
     defer { FramePipelineSignpost.vtOutputCallback.endInterval("annexb", annexSignpost) }
 
-    let timestamp = frameTimestampNanoseconds(sampleBuffer)
     let encodeCompletedNs = DispatchTime.now().uptimeNanoseconds
-    if encodeCompletedNs >= timestamp {
+    let timestamp = frameTimestampNanoseconds(sampleBuffer, nowNs: encodeCompletedNs)
+    if encoder.mayUseUSBAdaptiveLoad, encodeCompletedNs >= timestamp {
         USBAdaptiveLoadController.shared.observeEncodedFrameAge(
             generation: submitted.transportGeneration,
             ageNs: encodeCompletedNs - timestamp,
@@ -1225,9 +1379,15 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // isSyncSample(sampleBuffer:) for the exact semantics).
     let isKeyframe = VideoEncoder.isSyncSample(sampleBuffer: sampleBuffer)
 
-    // Pre-allocate estimated size to reduce reallocations
-    let estimatedSize = totalLength + (isKeyframe ? 256 : 0) + 32
+    // Pre-allocate estimated size including optional wire-header headroom so
+    // StreamingServer can write the 5/14-byte header in place and issue one
+    // contiguous NWConnection.send without a second allocation or batching.
+    let headroom = encoder.prefersPacketHeadroom ? EncodedFrameBuffer.wireHeaderHeadroom : 0
+    let estimatedSize = headroom + totalLength + (isKeyframe ? 256 : 0) + 32
     var frameData = Data(capacity: estimatedSize)
+    if headroom > 0 {
+        frameData.count = headroom
+    }
 
     if isKeyframe {
         appendParameterSets(for: sampleBuffer, codec: encoder.codec, into: &frameData)
@@ -1252,9 +1412,9 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         ) else { return }
     }
 
-    encoder.deliverEncodedFrameIfCurrent(
+    encoder.deliverEncodedPacketIfCurrent(
         epoch: submitted.sessionEpoch,
-        data: frameData,
+        packet: EncodedFrameBuffer(storage: frameData, payloadOffset: headroom),
         timestamp: timestamp,
         isKeyframe: isKeyframe,
         transportGeneration: submitted.transportGeneration

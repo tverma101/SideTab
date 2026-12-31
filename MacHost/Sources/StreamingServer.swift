@@ -406,7 +406,7 @@ class StreamingServer {
     /// `metadata(definition:)` lookup is cached. Both vars are
     /// frameQueue-owned and cleared on every transport reset/retire.
     private var frameTCPMetadata: NWProtocolTCP.Metadata?
-    private var frameTCPMetadataConnection: NWConnection?
+    private weak var frameTCPMetadataConnection: NWConnection?
     /// Monotonic token for `resetFrameTransport`'s async hop: a reset block
     /// applies only while it is still the newest reset, so a superseded
     /// reset queued behind a newer install cannot resurrect stale state.
@@ -2124,6 +2124,16 @@ class StreamingServer {
     }
 
     private func processInputBuffer(connection: NWConnection) {
+        // Coalesce startup publication across a single read buffer: modern
+        // clients send [hostIdle, decoderLimits, stylus, metadata] in one TCP
+        // write, so draining all buffered capabilities before publishing avoids
+        // a duplicate displayConfig and transient `metadata=off`.
+        var needsProtocolStartup = false
+        defer {
+            if needsProtocolStartup {
+                finishProtocolStartup(on: connection)
+            }
+        }
         while inputAvailableBytes > 0 {
             let msgType = inputByte(at: 0)
             switch msgType {
@@ -2199,7 +2209,7 @@ class StreamingServer {
                 if firstAdvert {
                     debugLog("Client supports video frame metadata")
                 }
-                finishProtocolStartup(on: connection)
+                needsProtocolStartup = true
 
             case WireMessage.clientAvcOnly:
                 // Payload-free opt-in (same convention as type 8): the client
@@ -2213,7 +2223,7 @@ class StreamingServer {
                 if firstAdvert {
                     debugLog("Client is AVC-only — will negotiate H.264")
                 }
-                finishProtocolStartup(on: connection)
+                needsProtocolStartup = true
 
             case WireMessage.clientSupportsHostIdle:
                 consumeInputBytes(1)
@@ -2236,7 +2246,7 @@ class StreamingServer {
                     sessionState.withLock { $0.clientDecodeLimits = (limits.width, limits.height) }
                     debugLog("Client decoder limit: \(limits.width)x\(limits.height)")
                 }
-                finishProtocolStartup(on: connection)
+                needsProtocolStartup = true
 
             case WireMessage.clientSupportsStylus:
                 // Payload-free opt-in. Always acknowledge once per video
@@ -2257,7 +2267,7 @@ class StreamingServer {
                     )
                     debugLog("Client supports S Pen stylus events")
                 }
-                finishProtocolStartup(on: connection)
+                needsProtocolStartup = true
 
             default:
                 debugLog("Unknown client input type: \(msgType)")
@@ -2386,15 +2396,29 @@ class StreamingServer {
     }
 
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool, transportGeneration: UInt64) {
-        let byteCount = data.count
+        sendPacket(
+            EncodedFrameBuffer(storage: data, payloadOffset: 0),
+            timestamp: timestamp,
+            isKeyframe: isKeyframe,
+            transportGeneration: transportGeneration
+        )
+    }
+
+    /// Zero-copy fast path for `VideoEncoder` frames with reserved leading
+    /// wire-header headroom. Falls back seamlessly to a two-part batched send
+    /// when a caller supplies raw payload bytes without headroom.
+    func sendPacket(_ frame: EncodedFrameBuffer, timestamp: UInt64, isKeyframe: Bool, transportGeneration: UInt64) {
+        let byteCount = frame.payloadByteCount
         let wireSize = Self.wireFrameSize(byteCount)
         // Keep rejection ordered after accepted frames on the same queue. The
         // zero-byte marker uses a send slot but never captures the payload.
         switch frameSendBudget.reserve(bytes: wireSize == nil ? 0 : byteCount, transportGeneration: transportGeneration) {
         case .accepted(let generation):
             if let wireSize {
+                let handoff = EncodedFrameHandoff(frame)
                 frameQueue.async { [weak self] in
-                    self?.sendEncodedFrame(data, size: wireSize, generation: generation, timestamp: timestamp, isKeyframe: isKeyframe)
+                    guard var ownedFrame = handoff.take() else { return }
+                    self?.sendEncodedPacket(&ownedFrame, size: wireSize, generation: generation, timestamp: timestamp, isKeyframe: isKeyframe)
                 }
             } else {
                 frameQueue.async { [weak self] in
@@ -2459,14 +2483,14 @@ class StreamingServer {
     }
     static let maxFrameBytes = 5 * 1024 * 1024
 
-    private func sendEncodedFrame(
-        _ data: Data,
+    private func sendEncodedPacket(
+        _ frame: inout EncodedFrameBuffer,
         size: UInt32,
         generation: UInt64,
         timestamp: UInt64,
         isKeyframe: Bool
     ) {
-        let byteCount = data.count
+        let byteCount = frame.payloadByteCount
         var submitted = false
         defer {
             if !submitted {
@@ -2492,30 +2516,27 @@ class StreamingServer {
         }
 
         let pressureGeneration = framePressureGeneration
-        let header = makeFrameHeader(
-            size: size,
-            timestamp: timestamp,
-            isKeyframe: isKeyframe,
-            usesMetadata: frameUsesMetadata
-        )
-        // Captured here and carried into the completion closure below, so
-        // the USB send duration is measured for this exact send — no shared
-        // FIFO of start times to pair against (completions are unordered).
+        // Captured once and reused across send-buffer observation, beginSend,
+        // completion duration measurement, and stats/age accounting (saves two
+        // redundant clock reads per frame; NWConnection.send is async).
         let sendStartedNs = DispatchTime.now().uptimeNanoseconds
         if pressureGeneration != 0 {
-            // Metadata object is cached per connection once non-nil (cleared
-            // on transport reset/retire); a transient nil lookup is not cached
-            // so later frames retry. `availableSendBuffer` itself is read live.
-            if frameTCPMetadataConnection !== connection {
-                frameTCPMetadata = connection.metadata(definition: NWProtocolTCP.definition) as? NWProtocolTCP.Metadata
-                frameTCPMetadataConnection = frameTCPMetadata != nil ? connection : nil
-            }
-            if let tcpMetadata = frameTCPMetadata {
-                WirelessTransportPressure.observeSendBuffer(
-                    generation: pressureGeneration,
-                    availableBytes: tcpMetadata.availableSendBuffer,
-                    frameBytes: byteCount
-                )
+            if WirelessTransportPressure.needsSendBufferSampling(generation: pressureGeneration) {
+                // Metadata object is cached per connection once non-nil
+                // (cleared on transport reset/retire); a transient nil lookup
+                // is not cached so later frames retry.
+                if frameTCPMetadataConnection !== connection {
+                    frameTCPMetadata = connection.metadata(definition: NWProtocolTCP.definition) as? NWProtocolTCP.Metadata
+                    frameTCPMetadataConnection = frameTCPMetadata != nil ? connection : nil
+                }
+                if let tcpMetadata = frameTCPMetadata {
+                    WirelessTransportPressure.observeSendBuffer(
+                        generation: pressureGeneration,
+                        availableBytes: tcpMetadata.availableSendBuffer,
+                        frameBytes: byteCount,
+                        nowNs: sendStartedNs
+                    )
+                }
             }
             WirelessTransportPressure.beginSend(
                 generation: pressureGeneration,
@@ -2524,66 +2545,84 @@ class StreamingServer {
             )
         }
 
-        // Avoid copying the entire encoded frame merely to prepend a 5/14-byte
-        // protocol header. Network.framework keeps content in one logical
-        // defaultMessage context: the header is incomplete and the existing
-        // encoder Data completes it. batch() lets the stack coalesce both send
-        // submissions while preserving the exact TCP byte stream.
         // Category carries the stage; the frame's byte count is already reported
         // by updateStats, so it is not repeated as a per-frame interval name.
         let sendSignpost = FramePipelineSignpost.socketSend.beginInterval("send")
         defer { FramePipelineSignpost.socketSend.endInterval("send", sendSignpost) }
         submitted = true
-        connection.batch {
-            // No header-only completion: both sends share one batch context,
-            // so a header failure also fails the payload completion below,
-            // which owns the error handling. A separate header closure only
-            // duplicated that path per frame.
-            connection.send(
-                content: header,
-                contentContext: .defaultMessage,
-                isComplete: false,
-                completion: .contentProcessed { _ in }
-            )
-            connection.send(
-                content: data,
-                contentContext: .defaultMessage,
-                isComplete: true,
-                completion: .contentProcessed { [weak self, weak connection] error in
-                    guard let self else { return }
-                    self.frameSendBudget.complete(generation: generation, bytes: byteCount)
 
-                    // Pressure completion is generation-fenced independently,
-                    // so an old callback can never reduce the replacement count.
-                    if pressureGeneration != 0 {
-                        WirelessTransportPressure.completeSend(
-                            generation: pressureGeneration,
-                            bytes: byteCount,
-                            sendStartedNs: sendStartedNs
-                        )
-                    }
+        let completion: NWConnection.SendCompletion = .contentProcessed { [weak self, weak connection] error in
+            guard let self else { return }
+            self.frameSendBudget.complete(generation: generation, bytes: byteCount)
 
-                    guard let error, let connection else { return }
-                    self.frameQueue.async {
-                        guard self.frameSendGeneration == generation,
-                              self.frameSendConnection === connection else {
-                            return
-                        }
+            // Pressure completion is generation-fenced independently,
+            // so an old callback can never reduce the replacement count.
+            if pressureGeneration != 0 {
+                WirelessTransportPressure.completeSend(
+                    generation: pressureGeneration,
+                    bytes: byteCount,
+                    sendStartedNs: sendStartedNs
+                )
+            }
 
-                        self.droppedFrames += 1
-                        self.frameTransportReady = false
-                        self.frameSendBudget.reset()
-                        debugLog("Video payload send failed: \(error) — cancelling current connection")
-                        connection.cancel()
-                    }
+            guard let error, let connection else { return }
+            self.frameQueue.async {
+                guard self.frameSendGeneration == generation,
+                      self.frameSendConnection === connection else {
+                    return
                 }
-            )
+
+                self.droppedFrames += 1
+                self.frameTransportReady = false
+                self.frameSendBudget.reset()
+                debugLog("Video payload send failed: \(error) — cancelling current connection")
+                connection.cancel()
+            }
         }
 
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let sendAge = nowNs >= timestamp ? nowNs - timestamp : 0
-        // Reuses the clock read above instead of sampling again per frame.
-        updateStats(bytes: byteCount, frameAgeNs: sendAge, now: DispatchTime(uptimeNanoseconds: nowNs))
+        if let singlePacket = frame.makeWirePacketInPlace(
+            size: size,
+            timestamp: timestamp,
+            isKeyframe: isKeyframe,
+            usesMetadata: frameUsesMetadata
+        ) {
+            // Fast path: header written directly into VideoEncoder's reserved
+            // headroom — one contiguous NWConnection.send, one completion, zero
+            // header allocation, zero payload copy, no batch wrapper overhead.
+            connection.send(
+                content: singlePacket,
+                contentContext: .defaultMessage,
+                isComplete: true,
+                completion: completion
+            )
+        } else {
+            // Fallback for direct sendFrame(Data) callers without headroom:
+            // keep a two-part batched send so the payload is still never copied.
+            let header = makeFrameHeader(
+                size: size,
+                timestamp: timestamp,
+                isKeyframe: isKeyframe,
+                usesMetadata: frameUsesMetadata
+            )
+            let payload = frame.payload
+            connection.batch {
+                connection.send(
+                    content: header,
+                    contentContext: .defaultMessage,
+                    isComplete: false,
+                    completion: .contentProcessed { _ in }
+                )
+                connection.send(
+                    content: payload,
+                    contentContext: .defaultMessage,
+                    isComplete: true,
+                    completion: completion
+                )
+            }
+        }
+
+        let sendAge = sendStartedNs >= timestamp ? sendStartedNs - timestamp : 0
+        updateStats(bytes: byteCount, frameAgeNs: sendAge, now: DispatchTime(uptimeNanoseconds: sendStartedNs))
     }
 
     private func makeFrameHeader(

@@ -214,6 +214,14 @@ class MainActivity : AppCompatActivity() {
     private var overlayDx = 0f
     private var overlayDy = 0f
 
+    // Volatile mirror of statusBar visibility so 1 Hz stats and RTT callbacks
+    // skip runOnUiThread completely during fullscreen streaming when the HUD is
+    // hidden, while retaining the latest values to populate immediately on show.
+    @Volatile private var statsOverlayVisible = false
+    @Volatile private var latestStatsFps = Double.NaN
+    @Volatile private var latestStatsMbps = Double.NaN
+    @Volatile private var latestLatencyMs = Double.NaN
+
     // Input prediction for low-latency gaming
     private val inputPredictor = InputPredictor()
     // S Pen contact is a drawing stroke, not a touch gesture. Keep its
@@ -1210,8 +1218,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateOverlayVisibility(show: Boolean) {
-        if (streamClient != null && show && !hostVideoIdle) {
+        val visible = streamClient != null && show && !hostVideoIdle
+        statsOverlayVisible = visible
+        if (visible) {
             binding.streamStatusBarBinding.statusBar.visibility = View.VISIBLE
+            val fps = latestStatsFps
+            val mbps = latestStatsMbps
+            if (!fps.isNaN() && !mbps.isNaN()) {
+                binding.streamStatusBarBinding.fpsText.text = getString(R.string.metric_fps_value, fps)
+                binding.streamStatusBarBinding.bitrateText.text = getString(R.string.metric_bitrate_mbps, mbps)
+            }
+            val rttMs = latestLatencyMs
+            if (!rttMs.isNaN()) {
+                binding.streamStatusBarBinding.latencyText.text = getString(R.string.metric_latency_ms, rttMs)
+            }
             // Restore position when showing
             val x = prefs.overlayX
             val y = prefs.overlayY
@@ -2392,9 +2412,17 @@ class MainActivity : AppCompatActivity() {
         binding.textureView.visibility = if (!hostVideoIdle && shouldUseTextureView()) View.VISIBLE else View.GONE
     }
 
+    private fun resetSessionMetrics() {
+        statsOverlayVisible = false
+        latestStatsFps = Double.NaN
+        latestStatsMbps = Double.NaN
+        latestLatencyMs = Double.NaN
+    }
+
     private fun clearDroppedStreamUi() {
         isConnected = false
         hostVideoIdle = false
+        resetSessionMetrics()
         brightnessController.restore()
         binding.hostStandbyMessage.visibility = View.GONE
         macServerKnownAvailable = false
@@ -2438,11 +2466,14 @@ class MainActivity : AppCompatActivity() {
 
         client.onLatencyMeasured = { rttMs ->
             if (isCurrentConnection(client, generation)) {
-                runOnUiThread {
-                    if (isCurrentConnection(client, generation) &&
-                        binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
-                    ) {
-                        binding.streamStatusBarBinding.latencyText.text = getString(R.string.metric_latency_ms, rttMs)
+                latestLatencyMs = rttMs
+                if (statsOverlayVisible) {
+                    runOnUiThread {
+                        if (isCurrentConnection(client, generation) &&
+                            binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
+                        ) {
+                            binding.streamStatusBarBinding.latencyText.text = getString(R.string.metric_latency_ms, rttMs)
+                        }
                     }
                 }
             }
@@ -2529,8 +2560,14 @@ class MainActivity : AppCompatActivity() {
                         wirelessController.onStreamDisconnected()
                     } else {
                         startChecklistUpdates()
-                        handleUsbSessionDropped(generation, dropBelongsToCurrentSession)
-                        log("Connection lost — resuming the USB session if the Mac bridge recovers")
+                        val resuming = handleUsbSessionDropped(generation, dropBelongsToCurrentSession)
+                        log(
+                            if (resuming) {
+                                "Connection lost — resuming the USB session if the Mac bridge recovers"
+                            } else {
+                                "Connection lost"
+                            },
+                        )
                     }
                 }
             }
@@ -2572,12 +2609,16 @@ class MainActivity : AppCompatActivity() {
 
         client.onStats = { fps, mbps ->
             if (isCurrentConnection(client, generation)) {
-                runOnUiThread {
-                    if (isCurrentConnection(client, generation) &&
-                        binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
-                    ) {
-                        binding.streamStatusBarBinding.fpsText.text = getString(R.string.metric_fps_value, fps)
-                        binding.streamStatusBarBinding.bitrateText.text = getString(R.string.metric_bitrate_mbps, mbps)
+                latestStatsFps = fps
+                latestStatsMbps = mbps
+                if (statsOverlayVisible) {
+                    runOnUiThread {
+                        if (isCurrentConnection(client, generation) &&
+                            binding.streamStatusBarBinding.statusBar.visibility == View.VISIBLE
+                        ) {
+                            binding.streamStatusBarBinding.fpsText.text = getString(R.string.metric_fps_value, fps)
+                            binding.streamStatusBarBinding.bitrateText.text = getString(R.string.metric_bitrate_mbps, mbps)
+                        }
                     }
                 }
             }
@@ -2611,8 +2652,8 @@ class MainActivity : AppCompatActivity() {
     private fun handleUsbSessionDropped(
         droppedGeneration: Long,
         dropBelongsToCurrentSession: Boolean,
-    ) {
-        if (lastUsbSession?.everConnected != true) return
+    ): Boolean {
+        if (lastUsbSession?.everConnected != true) return false
         val now = SystemClock.elapsedRealtime()
         val eligible =
             // [dropBelongsToCurrentSession] is computed before streamClient is
@@ -2628,11 +2669,11 @@ class MainActivity : AppCompatActivity() {
             // Only a genuinely eligible drop that ran out of budget earns a
             // prompt; a user Disconnect, background, or screen-off stays silent.
             if (eligible && usbReconnectPolicy.spent(now)) finishUsbResume()
-            return
+            return false
         }
 
         usbReconnectJob?.cancel()
-        scheduleUsbResumeAttempt(droppedGeneration, dropBelongsToCurrentSession)
+        return scheduleUsbResumeAttempt(droppedGeneration, dropBelongsToCurrentSession)
     }
 
     private fun finishUsbResume() {
@@ -2652,8 +2693,8 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleUsbResumeAttempt(
         expectedGeneration: Long,
         dropBelongsToCurrentSession: Boolean,
-    ) {
-        val session = lastUsbSession?.takeIf { it.everConnected } ?: return
+    ): Boolean {
+        val session = lastUsbSession?.takeIf { it.everConnected } ?: return false
         usbReconnectJob =
             lifecycleScope.launch {
                 val graceMs = usbReconnectPolicy.nextDelayMs()
@@ -2684,6 +2725,7 @@ class MainActivity : AppCompatActivity() {
                 setUsbLinkTone(LinkTone.WORKING)
                 connectUsb(session)
             }
+        return true
     }
 
     /**
@@ -2710,6 +2752,7 @@ class MainActivity : AppCompatActivity() {
         streamClient = null
         releaseVideoPipeline()
         isConnected = false
+        resetSessionMetrics()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2773,6 +2816,7 @@ class MainActivity : AppCompatActivity() {
         streamClient = null
         releaseVideoPipeline()
         isConnected = false
+        resetSessionMetrics()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2835,6 +2879,7 @@ class MainActivity : AppCompatActivity() {
         streamClient = null
         releaseVideoPipeline()
         isConnected = false
+        resetSessionMetrics()
         displayWidth = 0
         displayHeight = 0
         displayFlipHorizontal = false
@@ -2853,10 +2898,27 @@ class MainActivity : AppCompatActivity() {
             )
         streamClient = client
         hideUsbProblem()
+        val preserveEverConnected =
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = lastUsbSession?.everConnected == true,
+                previousHost = lastUsbSession?.host,
+                previousPort = lastUsbSession?.port,
+                host = host,
+                port = port,
+            )
         // Remember the wired endpoint while the user is asking for it, so a drop
         // of a session that actually reached "connected" can be resumed without
-        // requiring the connection card to be visible again.
-        lastUsbSession = UsbSession(host, port, controlHost, controlPort)
+        // requiring the connection card to be visible again. Retrying the same
+        // previously connected endpoint preserves auto-resume eligibility if the
+        // Mac bridge is still mid-repair.
+        lastUsbSession =
+            UsbSession(
+                host,
+                port,
+                controlHost,
+                controlPort,
+                everConnected = preserveEverConnected,
+            )
         setupStreamClientCallbacks(client, generation, host)
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2909,6 +2971,7 @@ class MainActivity : AppCompatActivity() {
         releaseVideoPipeline()
         isConnected = false
         hostVideoIdle = false
+        resetSessionMetrics()
         brightnessController.restore()
         if (::binding.isInitialized) binding.hostStandbyMessage.visibility = View.GONE
         cancelAutoDisconnect()

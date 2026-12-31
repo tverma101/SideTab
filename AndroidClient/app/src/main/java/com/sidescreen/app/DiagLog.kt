@@ -1,6 +1,7 @@
 package com.sidescreen.app
 
 import android.content.Context
+import android.os.Process
 import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
@@ -11,8 +12,9 @@ import java.util.concurrent.Executors
 
 /**
  * Shared diagnostic file logger for debugging on devices that suppress logcat.
- * File I/O is asynchronous and batched so a reconnect/decoder-log burst does
- * not translate into one open/seek/write/close cycle per message.
+ * File I/O is asynchronous, batched, and keeps a persistent append writer open
+ * on [logExecutor] so normal logging does not pay an open/stat/close syscall
+ * sequence per batch.
  */
 object DiagLog {
     private const val TAG = "DiagLog"
@@ -28,10 +30,22 @@ object DiagLog {
     private val pendingLines = ArrayDeque<String>()
     private var drainScheduled = false
 
+    // Accessed exclusively on logExecutor.
+    private var openFile: File? = null
+    private var openWriter: BufferedWriter? = null
+    private var openFileBytes = 0L
+
     private val logExecutor =
         Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "DiagLogWriter").apply {
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                    runnable.run()
+                },
+                "DiagLogWriter",
+            ).apply {
                 isDaemon = true
+                priority = Thread.MIN_PRIORITY
             }
         }
 
@@ -83,21 +97,53 @@ object DiagLog {
                     }
                 }
 
-            val file = logFile ?: continue
+            val file = logFile
+            if (file == null) {
+                closeWriter()
+                continue
+            }
             try {
-                rotateIfNeeded(file)
-                BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8)).use { writer ->
-                    for (line in batch) writer.write(line)
-                    writer.flush()
+                val writer = ensureWriter(file)
+                for (line in batch) {
+                    writer.write(line)
+                    openFileBytes += line.length.toLong()
+                }
+                writer.flush()
+                if (openFileBytes > MAX_LOG_SIZE) {
+                    closeWriter()
+                    rotateFile(file)
                 }
             } catch (_: Exception) {
                 // Diagnostics are best-effort and must never affect streaming.
+                closeWriter()
             }
         }
     }
 
-    private fun rotateIfNeeded(file: File) {
-        if (!file.exists() || file.length() <= MAX_LOG_SIZE) return
+    private fun ensureWriter(file: File): BufferedWriter {
+        val existing = openWriter
+        if (existing != null && openFile == file && file.exists()) {
+            return existing
+        }
+        closeWriter()
+        if (file.exists() && file.length() > MAX_LOG_SIZE) {
+            rotateFile(file)
+        }
+        val writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
+        openFile = file
+        openWriter = writer
+        openFileBytes = if (file.exists()) file.length() else 0L
+        return writer
+    }
+
+    private fun closeWriter() {
+        runCatching { openWriter?.close() }
+        openWriter = null
+        openFile = null
+        openFileBytes = 0L
+    }
+
+    private fun rotateFile(file: File) {
         val backup = File(file.parentFile, "diag.log.old")
         backup.delete()
         file.renameTo(backup)

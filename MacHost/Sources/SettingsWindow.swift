@@ -1461,6 +1461,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// the process runs, even though the window is almost always hidden.
     private var hostingView: NSHostingView<SettingsView>?
     private var pendingDetachWorkItem: DispatchWorkItem?
+    private var appUnhideObserver: NSObjectProtocol?
 
     /// True between the lazy attach in `present()` and the detach on
     /// close/order-out. The controller (and its deferred window) stays alive
@@ -1501,6 +1502,20 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         super.init(window: window)
         window.delegate = self
+        appUnhideObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didUnhideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isHostingViewAttached, self.window?.isVisible == true else { return }
+            self.onWindowPresented?()
+        }
+    }
+
+    deinit {
+        if let appUnhideObserver {
+            NotificationCenter.default.removeObserver(appUnhideObserver)
+        }
     }
 
     /// Build and attach the hosting view on first use; re-attach after a
@@ -1546,6 +1561,11 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         pendingDetachWorkItem = work
         DispatchQueue.main.async(execute: work)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard isHostingViewAttached else { return }
+        onWindowPresented?()
     }
 
     /// Show the settings window on the active Space and, when it is not

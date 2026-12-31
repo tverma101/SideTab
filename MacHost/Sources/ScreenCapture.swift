@@ -1148,30 +1148,6 @@ class ScreenCapture {
 
     // MARK: - Static-screen sampling step-down
 
-    /// Feeds one complete frame into the sampling coordinator (under
-    /// `stateLock`) and kicks the single-flight sync when desired != applied
-    /// and any failure backoff has elapsed. `dirtyRectSkip` folds the clean
-    /// frame's skip counter into the same critical section.
-    private func observeStaticSampling(
-        frameHasChanges: Bool?,
-        keyframeOwed: Bool,
-        generation: UInt64,
-        dirtyRectSkip: Bool = false
-    ) {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let shouldSync = stateLock.withLock { state -> Bool in
-            if dirtyRectSkip { state.dirtyRectSkips &+= 1 }
-            return state.samplingCoordinator.observe(
-                frameHasChanges: frameHasChanges,
-                keyframeOwed: keyframeOwed,
-                nowNs: nowNs
-            )
-        }
-        if shouldSync {
-            syncStaticSampling(generation: generation)
-        }
-    }
-
     /// Restores full-rate sampling for a forced keyframe. No-op unless the
     /// stream is currently stepped down.
     private func restoreStaticSamplingForKeyframe() {
@@ -1273,18 +1249,41 @@ class ScreenCapture {
             // Fast path: frame status is read before any lock or signpost.
             // `.started` is a warmup frame with no final pixels, and
             // `.idle` / `.blank` mean no new IOSurface arrived. None of them
-            // may count as liveness or reach the encoder, and on a static
-            // screen they are the overwhelming majority of callbacks — the
-            // callback returns having taken no lock at all (wireless keeps
-            // its cadence counters with one coalesced bump).
+            // may count as liveness or reach the encoder; however, feeding
+            // `.idle` callbacks into `StaticScreenSamplingPolicy` lets SCStream
+            // step down from 120/240 Hz sampling to 15 FPS when macOS signals a
+            // static display via `.idle` instead of clean `.complete` frames.
             let attachments = CaptureDirtyRectGate.attachments(for: sampleBuffer)
             let frameStatus = Self.frameStatus(attachments)
             if frameStatus != .complete {
-                if sessionFlags.wireless, self.currentStreamOutput === output {
-                    self.stateLock.withLock { state in
-                        state.captureCallbacks &+= 1
-                        if frameStatus == .idle { state.idleCallbacks &+= 1 }
-                        state.nonCompleteCallbacks &+= 1
+                let isIdle = frameStatus == .idle
+                if isIdle || sessionFlags.wireless {
+                    let idleSnapshot = self.sessionLock.withLock { state -> (current: Bool, encoder: VideoEncoder?) in
+                        let current = state.streamOutput === output
+                            && state.isStreaming
+                            && !state.idlePaused
+                            && state.generation == generation
+                        return (current, state.encoder)
+                    }
+                    if idleSnapshot.current {
+                        let keyframeOwed = isIdle ? (idleSnapshot.encoder?.hasPendingKeyframe == true) : false
+                        let nowNs = isIdle ? DispatchTime.now().uptimeNanoseconds : 0
+                        let shouldSyncSampling = self.stateLock.withLock { state -> Bool in
+                            if sessionFlags.wireless {
+                                state.captureCallbacks &+= 1
+                                if isIdle { state.idleCallbacks &+= 1 }
+                                state.nonCompleteCallbacks &+= 1
+                            }
+                            guard isIdle, !sessionFlags.mutatesCapturedPixels else { return false }
+                            return state.samplingCoordinator.observe(
+                                frameHasChanges: false,
+                                keyframeOwed: keyframeOwed,
+                                nowNs: nowNs
+                            )
+                        }
+                        if shouldSyncSampling {
+                            self.syncStaticSampling(generation: generation)
+                        }
                     }
                 }
                 return
@@ -1305,15 +1304,36 @@ class ScreenCapture {
             let pipelineSignpost = FramePipelineSignpost.captureCallback.beginInterval("frame")
             defer { FramePipelineSignpost.captureCallback.endInterval("frame", pipelineSignpost) }
 
+            // Compute lock-free frame metadata up front so liveness, cadence,
+            // dirty-rect accounting, and static-screen sampling all share a
+            // single `stateLock` acquisition and a single clock read per frame.
+            let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+            let hasImageBuffer = imageBuffer != nil
+            let frameHasChanges = hasImageBuffer
+                ? CaptureDirtyRectGate.frameHasChanges(attachments)
+                : nil
+            let keyframeOwed = hasImageBuffer && sessionSnapshot.encoder?.hasPendingKeyframe == true
+            let dirtyRectSkip = hasImageBuffer
+                && !keyframeOwed
+                && CaptureDirtyRectGate.shouldSkip(
+                    frameHasChanges: frameHasChanges,
+                    mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
+                )
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+
             // One coalesced critical section replaces the separate
-            // acceptingFrames / cadence / liveness acquisitions: accept
-            // check, wireless cadence counters, last-frame time and
-            // first-frame detection all read and update the same snapshot.
-            let snapshot: (accepting: Bool, isFirst: Bool, cadence: CaptureCadenceSnapshot?)
-            snapshot = self.stateLock.withLock { state -> (Bool, Bool, CaptureCadenceSnapshot?) in
-                guard state.acceptingFrames else { return (false, false, nil) }
+            // acceptingFrames / cadence / liveness / static-sampling
+            // acquisitions.
+            let snapshot: (
+                accepting: Bool,
+                isFirst: Bool,
+                cadence: CaptureCadenceSnapshot?,
+                shouldSyncSampling: Bool
+            )
+            snapshot = self.stateLock.withLock { state -> (Bool, Bool, CaptureCadenceSnapshot?, Bool) in
+                guard state.acceptingFrames else { return (false, false, nil, false) }
                 state.captureCallbacks &+= 1
-                state.lastFrameTime = DispatchTime.now()
+                state.lastFrameTime = DispatchTime(uptimeNanoseconds: nowNs)
                 let isFirstFrame = !state.hasReceivedFirstFrame
                 state.hasReceivedFirstFrame = true
                 let cadence: CaptureCadenceSnapshot?
@@ -1331,7 +1351,27 @@ class ScreenCapture {
                 } else {
                     cadence = nil
                 }
-                return (true, isFirstFrame, cadence)
+                guard hasImageBuffer else {
+                    if sessionFlags.wireless {
+                        state.missingImageBufferCallbacks &+= 1
+                    }
+                    return (true, isFirstFrame, cadence, false)
+                }
+                if dirtyRectSkip {
+                    state.dirtyRectSkips &+= 1
+                    let shouldSync = state.samplingCoordinator.observe(
+                        frameHasChanges: false,
+                        keyframeOwed: false,
+                        nowNs: nowNs
+                    )
+                    return (true, isFirstFrame, cadence, shouldSync)
+                }
+                let shouldSync = state.samplingCoordinator.observe(
+                    frameHasChanges: frameHasChanges,
+                    keyframeOwed: keyframeOwed,
+                    nowNs: nowNs
+                )
+                return (true, isFirstFrame, cadence, shouldSync)
             }
             guard snapshot.accepting else { return }
             let isFirst = snapshot.isFirst
@@ -1339,7 +1379,7 @@ class ScreenCapture {
 
             if isFirst {
                 debugLog("First frame received from SCStream (\(label))")
-                let bufferSize = CMSampleBufferGetImageBuffer(sampleBuffer).map {
+                let bufferSize = imageBuffer.map {
                     "\(CVPixelBufferGetWidth($0))x\(CVPixelBufferGetHeight($0))"
                 } ?? "none"
                 let contentRect = attachments?.object(forKey: SCStreamFrameInfo.contentRect.rawValue) ?? "missing"
@@ -1367,46 +1407,11 @@ class ScreenCapture {
                 )
             }
 
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                if sessionFlags.wireless {
-                    self.stateLock.withLock { $0.missingImageBufferCallbacks &+= 1 }
-                }
-                return
+            if snapshot.shouldSyncSampling {
+                self.syncStaticSampling(generation: generation)
             }
 
-            // ScreenCaptureKit already tells us whether anything in the frame
-            // changed. An explicitly empty dirty-rect array lets either
-            // transport avoid VideoToolbox, network work, Android decode, and
-            // presentation. Missing/unrecognized metadata encodes normally.
-            // Synthetic pattern/dither experiments mutate pixels after capture,
-            // so they deliberately bypass this gate.
-            let frameHasChanges = CaptureDirtyRectGate.frameHasChanges(attachments)
-            // An owed IDR has to reach encode() even when ScreenCaptureKit
-            // reports a clean frame. requestKeyframe only sets a flag that
-            // encode() consumes; returning here drops the post-restart sync
-            // frame and the client stays black.
-            let keyframeOwed = sessionSnapshot.encoder?.hasPendingKeyframe == true
-            if !keyframeOwed,
-               CaptureDirtyRectGate.shouldSkip(
-                frameHasChanges: frameHasChanges,
-                mutatesCapturedPixels: sessionFlags.mutatesCapturedPixels
-            ) {
-                // Clean frame: feeds the static-screen step-down timer. The
-                // sync itself is single-flight and off the callback's path.
-                self.observeStaticSampling(
-                    frameHasChanges: false,
-                    keyframeOwed: false,
-                    generation: generation,
-                    dirtyRectSkip: true
-                )
-                return
-            }
-
-            // First changed frame after an idle spell restores full-rate
-            // sampling immediately (the very first dirty frame, before any
-            // pacing decision), so motion latency stays within one idle
-            // sampling interval.
-            self.observeStaticSampling(frameHasChanges: frameHasChanges, keyframeOwed: keyframeOwed, generation: generation)
+            guard let imageBuffer, !dirtyRectSkip else { return }
 
             // USB above 60 Hz: capture keeps sampling at the configured rate,
             // but the encode cadence follows USBAdaptiveLoadController's
@@ -1532,9 +1537,14 @@ class ScreenCapture {
                 FramePipelineSignpost.encodeQueueHop.endInterval("hop", hopSignpost)
                 // Stamp before validating capture so a concurrently retired frame cannot adopt the next transport.
                 let transportGeneration = WirelessTransportPressure.currentGeneration
-                if self.isCurrentGeneration(generation),
-                   self.stateLock.withLock({ $0.acceptingFrames }),
-                   let encoder = self.encoder {
+                // Coalesce generation check, encoder lookup, and acceptingFrames
+                // under the established `sessionLock -> stateLock` hierarchy.
+                let activeEncoder: VideoEncoder? = self.sessionLock.withLock { session in
+                    guard session.isStreaming, !session.idlePaused, session.generation == generation,
+                          let encoder = session.encoder else { return nil }
+                    return self.stateLock.withLock { $0.acceptingFrames } ? encoder : nil
+                }
+                if let encoder = activeEncoder {
                     encoder.encode(
                         pixelBuffer: frameToEncode.buffer,
                         presentationTimeStamp: pts,
@@ -1624,8 +1634,8 @@ class ScreenCapture {
         currentFrameRate = effFrameRate
 
         encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: effFrameRate, maxBitrateMbps: currentBitrateCapMbps, wireless: pipelineFlags.wireless)
-        encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe, transportGeneration in
-            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe, transportGeneration: transportGeneration)
+        encoder?.onEncodedPacket = { [weak server] packet, timestamp, isKeyframe, transportGeneration in
+            server?.sendPacket(packet, timestamp: timestamp, isKeyframe: isKeyframe, transportGeneration: transportGeneration)
         }
         if connectionMode == .usb {
             server?.onOversizedFrame = { [weak self] transportGeneration in
@@ -2408,8 +2418,8 @@ class ScreenCapture {
         HDRConverter.ensurePool(width: width, height: height)
         let server = currentServer
         let newEncoder = VideoEncoder(width: width, height: height, codec: activeCodec, bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost, frameRate: currentFrameRate, maxBitrateMbps: currentBitrateCapMbps, wireless: pipelineFlags.wireless)
-        newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe, transportGeneration in
-            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe, transportGeneration: transportGeneration)
+        newEncoder.onEncodedPacket = { [weak server] packet, timestamp, isKeyframe, transportGeneration in
+            server?.sendPacket(packet, timestamp: timestamp, isKeyframe: isKeyframe, transportGeneration: transportGeneration)
         }
         newEncoder.requestKeyframe()
         encoder = newEncoder
@@ -2530,6 +2540,7 @@ class ScreenCapture {
             guard self.isStoppedGeneration(stoppedGeneration) else { return }
             self.clearStream(forGeneration: stoppedGeneration)
 
+            self.encoder?.onEncodedPacket = nil
             self.encoder?.onEncodedFrame = nil
             self.encoder = nil
             self.encodeQueue = nil

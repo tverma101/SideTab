@@ -90,8 +90,9 @@ class WirelessReconnectPolicyTest {
     @Test
     fun quietVideoGapRequiresStrictlyMoreThanFreshnessWindow() {
         val previous = 10_000_000_000L
-        assertFalse(StreamClient.isLongVideoGap(previous, previous + 6_000_000_000L))
-        assertTrue(StreamClient.isLongVideoGap(previous, previous + 6_000_000_001L))
+        assertEquals(35_000_000_000L, StreamClient.KEYFRAME_STALE_INTERVAL_NS)
+        assertFalse(StreamClient.isLongVideoGap(previous, previous + StreamClient.KEYFRAME_STALE_INTERVAL_NS))
+        assertTrue(StreamClient.isLongVideoGap(previous, previous + StreamClient.KEYFRAME_STALE_INTERVAL_NS + 1L))
     }
 
     @Test
