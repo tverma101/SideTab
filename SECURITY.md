@@ -43,11 +43,21 @@ Until that work lands:
 
 Pairing QR codes contain the reusable wireless token. Never share them in screenshots,
 recordings, issues, or public documentation. If a QR has been published or shared
-unintentionally, choose **Stop Streaming** on the Mac, reset the token on the
-Mac, wait for the replacement QR, then choose **Start Streaming** and re-pair
-only trusted tablets. Resetting
-a running server does not disconnect already-admitted sockets or guarantee
-that in-flight authentication is rejected; generation fencing is still pending.
+unintentionally:
+
+1. Choose **Stop Streaming** on the Mac before clicking **Reset Token (forget all)**.
+2. Wait for a replacement QR code. If the code does not change or a reset error
+   occurs, leave streaming stopped. A changed QR alone does not prove the new
+   token persisted in Keychain.
+3. Re-pair only trusted tablets. For verification on a trusted network,
+   choose **Start Streaming** and test the replacement pairing. If pairing
+   fails or the previous credential still works, immediately stop streaming.
+   Do not leave wireless running until rotation and replacement access have
+   been verified.
+
+Resetting a running server does not disconnect already-admitted sockets or
+guarantee that in-flight authentication is rejected; generation fencing is
+still pending.
 Removing the screenshot does not invalidate the token or remove prior copies
 from Git history, caches, or downloads.
 

@@ -1,20 +1,35 @@
 #!/usr/bin/env python3
 """ss_forwarder.py — relay tunnel-side ports to the SideScreen server loopback.
 
-Video:  10.77.0.1:54326 -> 127.0.0.1:54321  (stream + in-band ping/pong)
-Control: 10.77.0.1:54327 -> 127.0.0.1:54322  (out-of-band ping/pong channel)
+Video:   bind-address:54326 -> 127.0.0.1:54321  (stream + in-band ping/pong)
+Control: bind-address:54327 -> 127.0.0.1:54322  (out-of-band ping/pong channel)
 
-User-space, no root (lo0 pin already in place). One-cable path for the
-SideScreen tablet app. TCP_NODELAY on every socket: small control packets
+Historical experiment, not the current SideTab connection path. Explicitly
+choose an IPv4 address on the trusted local test interface; the relay does
+not provide encryption or authentication. TCP_NODELAY on every socket: small control packets
 (pongs) must never wait behind video segments.
 """
+import argparse
+import ipaddress
 import socket
 import threading
 
-RELAYS = [
-    (("10.77.0.1", 54326), ("127.0.0.1", 54321)),  # video
-    (("10.77.0.1", 54327), ("127.0.0.1", 54322)),  # control
-]
+
+def bind_address(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as error:
+        raise argparse.ArgumentTypeError("expected a local IPv4 address") from error
+    if address.is_unspecified or address.is_multicast or address.is_reserved or not address.is_private:
+        raise argparse.ArgumentTypeError("choose a specific private or loopback IPv4 interface address")
+    return str(address)
+
+
+def relay_endpoints(address):
+    return [
+        ((address, 54326), ("127.0.0.1", 54321)),  # video
+        ((address, 54327), ("127.0.0.1", 54322)),  # control
+    ]
 
 
 def pipe(src, dst):
@@ -61,7 +76,16 @@ def serve(listen, target):
         threading.Thread(target=handle, args=(c, target), daemon=True).start()
 
 
-for listen, target in RELAYS:
-    threading.Thread(target=serve, args=(listen, target), daemon=True).start()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bind-address", required=True, type=bind_address,
+                        help="IPv4 address of the trusted local test interface")
+    args = parser.parse_args()
 
-threading.Event().wait()
+    for listen, target in relay_endpoints(args.bind_address):
+        threading.Thread(target=serve, args=(listen, target), daemon=True).start()
+    threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()

@@ -21,7 +21,7 @@ The user-facing product name is SideTab. The following existing identifiers rema
 - Bonjour service type: `_sidescreen._tcp`
 - existing preference keys, executable name, and `SideScreen.app` install path
 
-The legacy website domain `sidescreen.dev` also remains in use.
+The legacy Side Screen website domain is `sidescreen.dev`; a current deployment of this fork's website at that domain is not verified.
 
 ## Local work integration (2026-09-29, re-verified 2026-12-29)
 

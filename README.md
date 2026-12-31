@@ -55,7 +55,7 @@ For the current implementation, release gates, and open PR map, see [project sta
 
 ### USB-C or Wireless
 
-Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. To revoke access, use **Stop Streaming** from the Mac menu before resetting the token, then **Start Streaming** again after the reset completes and re-pair trusted tablets. Resetting a running server does not guarantee that active or in-flight connections are rejected. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
+Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. To revoke access, follow the [token-reset precautions](SECURITY.md#wireless): stop streaming before resetting, and keep wireless off if the reset or replacement pairing cannot be verified. Resetting a running server does not guarantee that active or in-flight connections are rejected. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
 
 ### Virtual Display
 
@@ -247,7 +247,7 @@ reconnects. Only bytes from the tablet refresh the deadline.
 2. Open **SideTab** on tablet → switch to the **Wireless** tab → tap **Scan QR Code** → grant camera permission → aim at the QR on the Mac
 3. The tablet remembers the Mac. On subsequent launches, open the Wireless tab and tap **Reconnect** — no rescan is needed unless the token or Mac address changed.
 
-Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates the wireless stream but does not currently provide end-to-end encryption, so use a trusted network. If you need to revoke access, choose **Stop Streaming** on the Mac, click **Reset Token (forget all)**, wait for the replacement QR to appear, then choose **Start Streaming** and re-pair each trusted tablet.
+Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates the wireless stream but does not currently provide end-to-end encryption, so use a trusted network. If you need to revoke access, first choose **Stop Streaming** on the Mac and follow the [token-reset precautions](SECURITY.md#wireless).
 
 Wireless defaults to the native Android `SurfaceView` presentation path. VSR/CfL enhancement remains opt-in, so disabling it keeps the tablet on the lowest-overhead hardware decode path.
 
@@ -350,7 +350,7 @@ The client rebuilds a failed decoder up to five times without output, then retur
 <details>
 <summary><strong>Wireless: "Re-pair required" after restart / reinstall</strong></summary>
 
-The Mac's auth token is stored in Keychain and normally survives app reinstallations. If pairing has failed after a restart or reinstall, try **Reconnect** first. If the token changed, choose **Stop Streaming**, reset the token if needed and wait for the replacement QR, then choose **Start Streaming** and scan the QR on the Android client.
+The Mac's auth token is stored in Keychain and normally survives app reinstallations. If pairing has failed after a restart or reinstall, try **Reconnect** first. If the token changed, follow the [token-reset precautions](SECURITY.md#wireless), including re-pairing with the replacement QR on the Android client.
 </details>
 
 <details>
