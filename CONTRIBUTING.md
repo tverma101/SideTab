@@ -2,7 +2,7 @@
 
 Thanks for helping improve SideTab. This repository contains a macOS host, an Android client, protocol code, hardware-dependent display/codec paths, and a number of active experiments. The most useful contributions are small enough to review and explicit about what was actually tested.
 
-Before starting substantial work, read [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) and check the existing issues and pull requests. Several older draft PRs target evaluation branches and may overlap code that is already on `main`.
+Before starting substantial work, read [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) and check the existing issues and pull requests. Open drafts may overlap code or documentation that is already on `main`.
 
 ## Development requirements
 

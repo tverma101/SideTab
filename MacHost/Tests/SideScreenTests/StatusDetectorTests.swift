@@ -14,7 +14,7 @@ final class StatusDetectorTests: XCTestCase {
         let output = """
         List of devices attached
         TABLET0001\tdevice usb:0-2 product:tablet_wifi model:Tablet_X1 device:tablet_wifi transport_id:3
-        192.168.1.130:45809\tdevice product:tablet_wifi model:Tablet_X1 device:tablet_wifi transport_id:1
+        192.0.2.30:45809\tdevice product:tablet_wifi model:Tablet_X1 device:tablet_wifi transport_id:1
         unauthorized-device\tunauthorized usb:0-3
         offline-device\toffline usb:0-4
         """
@@ -49,7 +49,7 @@ final class StatusDetectorTests: XCTestCase {
         List of devices attached
         unauthorized-device unauthorized usb:0-3
         TABLET0001 device usb:0-2 model:Tablet_X1
-        192.168.1.130:45809 device model:Tablet_X1
+        192.0.2.30:45809 device model:Tablet_X1
         """
 
         XCTAssertEqual(

@@ -971,13 +971,13 @@ final class NightShiftTabletFilterTests: XCTestCase {
 
     func testUSBScopeCollapsesMultipleTransportsOfSamePhysicalTabletPreferringUSB() {
         let original = EyeComfortSettings(filter: 1, level: 5, scheduled: 1, type: 2)
-        let tablet = FakeSamsungTablet(original, serial: "R52X30G5TNB")
+        let tablet = FakeSamsungTablet(original, serial: "TESTTAB0001")
         // Intentionally list TCP before USB to prove readyTransports prefers USB.
         let devices = """
         List of devices attached
-        192.168.1.130:5555 device model:SM_X800 transport_id:2
-        R52X30G5TNB device usb:0-2 model:SM_X800 transport_id:1
-        adb-R52X30G5TNB-l6KwPO._adb-tls-connect._tcp device model:SM_X800 transport_id:3
+        192.0.2.30:5555 device model:SM_X800 transport_id:2
+        TESTTAB0001 device usb:0-2 model:SM_X800 transport_id:1
+        adb-TESTTAB0001-Fixture123._adb-tls-connect._tcp device model:SM_X800 transport_id:3
 
         """
         var writeSerials: [String] = []
@@ -1000,7 +1000,7 @@ final class NightShiftTabletFilterTests: XCTestCase {
 
         XCTAssertEqual(tablet.panelLevel, 9)
         XCTAssertFalse(filter.needsReconciliation)
-        XCTAssertEqual(writeSerials, ["R52X30G5TNB"])
+        XCTAssertEqual(writeSerials, ["TESTTAB0001"])
 
         filter.release()
         XCTAssertTrue(filter.waitUntilIdle(timeout: 2))
@@ -1013,14 +1013,14 @@ final class NightShiftTabletFilterTests: XCTestCase {
         let devices = """
         List of devices attached
         R52 device usb:0-2 model:SM_X800
-        192.168.1.130:5555 device model:SM_X800
+        192.0.2.30:5555 device model:SM_X800
 
         """
         let filter = NightShiftTabletFilter(
             listDevices: { devices },
             reverseList: reverseMappingForTests,
             shell: { serial, script in
-                if serial == "192.168.1.130:5555" { return nil }
+                if serial == "192.0.2.30:5555" { return nil }
                 return tablet.run(script)
             },
             snapshots: makeStore(),
@@ -1038,7 +1038,7 @@ final class NightShiftTabletFilterTests: XCTestCase {
         let tablet = FakeSamsungTablet(original, serial: "R52")
         let devices = """
         List of devices attached
-        192.168.1.130:5555 device model:SM_X800
+        192.0.2.30:5555 device model:SM_X800
         R52 device usb:0-2 model:SM_X800
         adb-R52._adb-tls-connect._tcp device model:SM_X800
 

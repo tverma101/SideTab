@@ -1,14 +1,14 @@
 # SideTab project status
 
-_Last reviewed: 2026-12-29 · repository version: 0.11.2 · reviewed `main`: `78db5ef` (this review also adds documentation and CI workflow updates)_
+_Last reviewed: 2026-12-31 · repository version: 0.11.2 · reviewed `main`: `2765cea`_
 
 This document is the short, maintained view of what is finished on `main`, what still blocks a production-quality release, and which pull requests remain open.
 
-The GitHub issue tracker has **no open issues** as of 2026-12-29. Issue numbers below are historical references only; verify any old report against current `main` and keep its hardware acceptance criteria before reopening or replacing it.
+The GitHub issue tracker has **no open issues** as of 2026-12-31. Issue numbers below are historical references only; verify any old report against current `main` and keep its hardware acceptance criteria before reopening or replacing it.
 
 ## Current baseline
 
-The reviewed code baseline is `78db5ef` (Dec 29, 2026), after the December reliability, performance, handoff, and CI work. `VERSION` is still 0.11.2.
+The reviewed code baseline is `2765cea` (Dec 30, 2026), after #112 completed the MacHost/AndroidClient performance overhaul and USB/Night Shift recovery work. `VERSION` is still 0.11.2.
 
 Current user-facing baseline:
 
@@ -28,7 +28,7 @@ The fork publishes no GitHub Release objects. Treat `VERSION` as the source vers
 
 ## Recently completed on `main`
 
-- **Dec 2026 reliability and performance:** MacHost and Android overhauls (#92, #93, #97–#102), bounded pending video (#87), wired freeze/standby and capture-crash recovery (#85, #95), USB unplug and relaunch handling (#84, #89), wired/wireless handoff hardening (#109), Night Shift mirroring and quit restore (#94, #110), menu-bar packaging (#88), and wireless ADB install targets (#90).
+- **Dec 2026 reliability and performance:** MacHost and Android overhauls (#92, #93, #97–#102), bounded pending video (#87), wired freeze/standby and capture-crash recovery (#85, #95), USB unplug and relaunch handling (#84, #89), wired/wireless handoff hardening (#109), MacHost/Android hot-path performance and USB/Night Shift recovery (#112), Night Shift mirroring and quit restore (#94, #110), menu-bar packaging (#88), and wireless ADB install targets (#90).
 - **Oct 5 stack:** adaptive 120 FPS USB pacing (#56), AndroidKeyStore instrumentation (#70), off-main-thread pairing save (#71), USB ADB crash repair (#79), and bounded black-screen recovery (#80).
 - **Earlier fix:** Reset Settings uses the same 60 Hz refresh default as a fresh install (#31/#58; closed).
 - **Docs, tests, and CI:** Keychain/Keystore test isolation (#103), website/docs cleanup and removal of the published pairing screenshot (#104), SHA-pinned existing actions (#106), CI once per pull-request commit (#108), and AGENTS.md live-repair workflow (#111).
@@ -93,21 +93,21 @@ These matter but are not correctness blockers unless measurements show a user-vi
 
 ## Open pull request map
 
-Verified against GitHub on 2026-12-29. "Green CI" below means the Android and macOS workflows passed at that head; it is not hardware proof.
+Verified against GitHub on 2026-12-31. "Green CI" below means the Android and macOS workflows passed at that head; it is not hardware proof. On 2026-12-31 the open PRs were rechecked against `main` `2765cea`: #107 (which includes #105) was merged into `main` in a temporary worktree and passed 562 Swift tests with 0 failures, but the hardware gates and draft state remain.
 
 | PR | Head → base | State | CI | Notes |
 | --- | --- | --- | --- | --- |
-| #105 Fence wireless authentication across token resets | `reputation/wireless-token-admission` → `main` | draft, mergeable; rebased onto `78db5ef` | green (Dec 29, `c1d4fcf`) | Generation-fenced wireless admission and token-reset handling, including USB-mode Wi-Fi request replies from #109. Keep draft; merge gate is real Mac + tablet pairing/reconnect/reset/USB validation. Active streams stay connected until stopped; not TLS. |
-| #107 Require informed consent before unencrypted wireless pairing | `reputation/explicit-cleartext-wireless-consent` → `main` | draft, mergeable; retargeted to `main`, stacked on #105 (`c1d4fcf`) | green (Dec 29, `e04424b`, run against `main`) | Explicit opt-in for unencrypted wireless, legacy auto-start blocked until approved, revocation works while USB is selected, and tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent. Its diff includes #105's commits until #105 merges, then shrinks to this PR's commits. Keep draft; do not merge before #105 and device validation; recheck CI after #105 merges. |
-| #82 Controlled updates and bounded CodeQL scans | `ci/dependabot-public-hardening-20261028` → `main` | draft, mergeable; stale since Nov 26 | not re-run on current `main` | Adds Dependabot config and a CodeQL workflow. Uses tag refs (`actions/checkout@v4`, etc.) instead of immutable SHAs required by #106; Swift CodeQL and full CI are unverified at a current head. Rebase, pin actions, and recheck before adoption. |
+| #105 Fence wireless authentication across token resets | `reputation/wireless-token-admission` → `main` | draft, mergeable; based on `78db5ef`, now 5 commits behind `main` (`2765cea` changed the same host files) | green only on Dec 29 head `c1d4fcf`; not re-run on `2765cea` | Generation-fenced wireless admission and token-reset handling, including USB-mode Wi-Fi request replies from #109. Rebase onto `2765cea`, re-run CI, then validate pairing/reconnect/reset/USB on a real Mac + tablet. Active streams stay connected until stopped; not TLS. |
+| #107 Require informed consent before unencrypted wireless pairing | `reputation/explicit-cleartext-wireless-consent` → `main` | draft, mergeable; stacked on #105, based on `78db5ef` | green only on Dec 29 head `e04424b`; merges cleanly into `2765cea` and passes 562 Swift tests locally (Dec 31), but no hosted CI on `2765cea` | Explicit opt-in for unencrypted wireless, legacy auto-start blocked until approved, revocation works while USB is selected, and tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent. Its diff includes #105's commits until #105 merges. Rebase with #105, re-run CI, then validate the consent gate, tablet-triggered Wi-Fi request, and revoke-while-USB flow on real hardware; do not merge before #105. |
+| #82 Controlled updates and bounded CodeQL scans | `ci/dependabot-public-hardening-20261028` → `main` | draft, mergeable; 57 commits behind `main`, stale since Nov 26 | not run on current `main` | Adds Dependabot config and a CodeQL workflow. Its `build-mac.yml` change to `macos-15` already landed independently; CodeQL uses tag refs (`actions/checkout@v4`, etc.) instead of immutable SHAs required by #106; Swift CodeQL and full CI are unverified at a current head; enabling Dependabot needs explicit maintainer confirmation. Rebase, pin actions, split/confirm scope, and recheck before adoption. |
 
 Closed without merge: #81 and #86 (Dec 29; superseded by landed work, branches retained), #52 (Oct 5), and #2, #32, #33, #36, #37, #54 (Sep 9). The evaluation-base drafts #38, #43, and #53 were closed on Dec 29.
 
 ## Recommended next steps
 
-1. Validate #105 on a real Mac + Android tablet: pairing, reconnect, token reset during a request, USB-mode Wi-Fi request, and startup reset race. Keep it draft until that passes.
-2. Keep #107 draft until #105 merges. After #105 merges, recheck CI (its diff shrinks to #107's commits) and validate the consent gate, tablet-triggered Wi-Fi request, and revoke-while-USB flow on real hardware.
-3. Decide #82: rebase it, replace tag refs with SHA-pinned actions to match #106, confirm Dependabot scope, and recheck Swift CodeQL and both CI lanes; or split it into smaller PRs.
+1. Rebase #105 onto `2765cea`, re-run hosted CI, and validate it on a real Mac + Android tablet: pairing, reconnect, token reset during a request, USB-mode Wi-Fi request, and startup reset race. Keep it draft until that passes.
+2. Keep #107 draft until #105 merges. Rebase with #105, re-run CI on the new base (its diff shrinks to #107's commits), and validate the consent gate, tablet-triggered Wi-Fi request, and revoke-while-USB flow on real hardware.
+3. Decide #82: rebase it, replace tag refs with SHA-pinned actions to match #106, confirm Dependabot scope, and recheck Swift CodeQL and both CI lanes; or split/close it.
 4. Implement and test Protocol V2/TLS and the lock/sleep/wake lifecycle before treating wireless as production-ready.
 5. Audit Android runtime ownership against current `main` and measure end-to-end latency before publishing performance claims.
 6. Publish a real release/tag only after version metadata, changelog, signed artifacts, and release notes refer to the same commit.
