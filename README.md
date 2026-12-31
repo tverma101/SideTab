@@ -55,7 +55,7 @@ For the current implementation, release gates, and open PR map, see [project sta
 
 ### USB-C or Wireless
 
-Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. To revoke access, follow the [token-reset precautions](SECURITY.md#wireless): stop streaming before resetting, and keep wireless off if the reset or replacement pairing cannot be verified. Resetting a running server does not guarantee that active or in-flight connections are rejected. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
+Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. To revoke access, follow the [token-reset precautions](SECURITY.md#wireless): stop streaming before resetting, and keep wireless off if the reset or replacement pairing cannot be verified. Resetting a running server does not disconnect already-admitted streams, but it rejects old credentials and incomplete in-flight authentication attempts. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
 
 ### Virtual Display
 
@@ -243,7 +243,7 @@ reconnects. Only bytes from the tablet refresh the deadline.
 
 ### Wireless mode (no cable)
 
-1. Launch **SideTab** on Mac → toggle to the **Wireless** tab → a QR code appears
+1. Launch **SideTab** on Mac → select **Wireless** → read the unencrypted-transport warning and choose **Allow unencrypted wireless** only on a trusted network → click Start and use the pairing QR
 2. Open **SideTab** on tablet → switch to the **Wireless** tab → tap **Scan QR Code** → grant camera permission → aim at the QR on the Mac
 3. The tablet remembers the Mac. On subsequent launches, open the Wireless tab and tap **Reconnect** — no rescan is needed unless the token or Mac address changed.
 
@@ -257,7 +257,7 @@ The Mac menu-bar menu includes a compact **Tablet Brightness** slider. It contro
 
 ### Headless mode (no Mac interaction)
 
-In Settings → Startup, turn on **Launch at Login** and **Auto-start streaming on launch**, then pick the **Startup mode** (Last used, USB or Wireless). On your next login the server starts automatically — just open SideTab on the tablet and tap Connect (USB) or Reconnect (Wireless).
+In Settings → Startup, turn on **Launch at Login** and **Auto-start streaming on launch**, then pick the **Startup mode** (Last used, USB or Wireless). On your next login the server starts automatically if the required permissions are available. Wireless also requires explicit approval of unencrypted transport; previously saved wireless startup preferences alone do not allow it. Open SideTab on the Mac to approve, or select USB. The approval is remembered, and **Disable unencrypted wireless** stops wireless streaming and blocks future wireless starts until approved again. Reset Settings also clears approval.
 
 First-time setup still needs a screen to grant Screen Recording permission. Automatic startup applies after the configured user's login; it does not make the FileVault login screen or a sleeping Mac remotely accessible. For wireless headless use, give the Mac a static IP or DHCP reservation, and consider enabling macOS Screen Sharing as a fallback way in.
 

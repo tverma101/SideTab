@@ -36,6 +36,9 @@ SideTab does not request, read, derive, store, or transmit device location.
 - The source contains no first-party analytics, advertising, user account, or
   cloud telemetry service.
 
+The Mac stores an explicit opt-in to unencrypted wireless locally. Disabling it
+stops wireless streaming and blocks wireless listeners and pairing.
+
 ## GitHub Actions
 
 The repository build workflows check out source, install the required build

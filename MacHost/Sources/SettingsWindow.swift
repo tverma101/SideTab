@@ -195,6 +195,40 @@ struct SettingsView: View {
                     .fill(Color.primary.opacity(0.06))
                     .frame(height: 1)
 
+                // Keep the disclosure visible above the form; selecting a mode or
+                // enabling startup never counts as informed consent.
+                if settings.showsWirelessConsentDisclosure {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Wireless is unencrypted", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.orange)
+                        Text("Screen content, touch/input and the reusable pairing token travel unencrypted. Use only a trusted local network; anyone able to monitor it may intercept them. USB avoids this LAN exposure.")
+                            .font(.system(size: 11))
+                            .fixedSize(horizontal: false, vertical: true)
+                        if settings.allowsUnencryptedWireless {
+                            Button("Disable unencrypted wireless") {
+                                settings.setUnencryptedWirelessConsent(false)
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Text("Wireless streaming, pairing and automatic startup are blocked until you allow this. This choice is remembered until you disable it or reset settings.")
+                                .font(.system(size: 11))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Allow unencrypted wireless") {
+                                settings.setUnencryptedWirelessConsent(true)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.orange.opacity(0.12))
+                    .cornerRadius(8)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                }
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         // Display Configuration
@@ -402,7 +436,7 @@ struct SettingsView: View {
                         NetworkSettingsSection(settings: settings, runtime: runtime)
 
                         // Wireless-mode-only: QR + Paired Devices.
-                        if settings.connectionMode == .wireless {
+                        if settings.connectionMode == .wireless && settings.allowsUnencryptedWireless {
                             WirelessSection(settings: settings,
                                             runtime: runtime,
                                             pairedDeviceStore: (NSApp.delegate as? AppDelegate)?.pairedDeviceStore ?? PairedDeviceStore())
@@ -939,7 +973,8 @@ private struct SettingsFooter: View {
                 .buttonStyle(.borderedProminent)
                 .tint(runtime.isRunning ? .red : .accentColor)
                 .controlSize(.large)
-                .disabled(!runtime.hasScreenRecordingPermission)
+                .disabled(!runtime.isRunning && (!runtime.hasScreenRecordingPermission ||
+                    !settings.permitsConnection(mode: settings.connectionMode)))
 
                 if runtime.isRunning {
                     HStack(spacing: 6) {
@@ -1230,6 +1265,30 @@ class DisplaySettings: ObservableObject {
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
+    // A separate, versioned opt-in: old wireless-mode/startup preferences
+    // must not be mistaken for acceptance of the cleartext transport risk.
+    @Published private(set) var allowsUnencryptedWireless: Bool {
+        didSet { save("unencryptedWirelessConsentV1", allowsUnencryptedWireless) }
+    }
+
+    // Revocation must remain visible even when both active and startup
+    // modes are USB; requiring a switch to wireless could expose the LAN.
+    var showsWirelessConsentDisclosure: Bool {
+        allowsUnencryptedWireless || connectionMode == .wireless ||
+            (autoStartStreamingOnLaunch && startupMode == .wireless)
+    }
+
+    func permitsConnection(mode: ConnectionMode) -> Bool {
+        mode == .usb || allowsUnencryptedWireless
+    }
+
+    @MainActor
+    func setUnencryptedWirelessConsent(_ allowed: Bool) {
+        guard allowsUnencryptedWireless != allowed else { return }
+        allowsUnencryptedWireless = allowed
+        if !allowed { onWirelessConsentRevoked?() }
+    }
+
     @Published var autoStartStreamingOnLaunch: Bool {
         didSet { save("autoStartStreamingOnLaunch", autoStartStreamingOnLaunch) }
     }
@@ -1259,6 +1318,7 @@ class DisplaySettings: ObservableObject {
     var onToggleServer: (() -> Void)?
     var onRequestScreenRecordingPermission: (() -> Void)?
     var onRepairUSBBridge: (() -> Void)?
+    var onWirelessConsentRevoked: (@MainActor () -> Void)?
 
     static let fixedResolution = "1400x876"
 
@@ -1289,6 +1349,7 @@ class DisplaySettings: ObservableObject {
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
+        self.allowsUnencryptedWireless = defaults.object(forKey: keyPrefix + "unencryptedWirelessConsentV1") as? Bool ?? false
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
         self.startupMode = defaults.string(forKey: keyPrefix + "startupMode")
             .flatMap(StartupMode.init(rawValue:)) ?? .lastUsed
@@ -1398,14 +1459,16 @@ class DisplaySettings: ObservableObject {
         onRequestScreenRecordingPermission?()
     }
 
+    @MainActor
     func resetToDefaults() {
+        setUnencryptedWirelessConsent(false)
         // `connectionMode` belongs here: the alert promises every setting goes
         // back to its default, and leaving one key out means the stored value
         // and the value in memory disagree after a reset.
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical",
                     "touchEnabled", "connectionMode", "autoStartStreamingOnLaunch", "startupMode",
-                    "followTabletToWireless"]
+                    "followTabletToWireless", "unencryptedWirelessConsentV1"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1759,7 +1822,14 @@ struct WirelessSection: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .foregroundColor(.red)
+                .disabled(model.isResettingToken)
                 .padding(.top, 6)
+                if let resetError = model.resetTokenError {
+                    Text(resetError)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             },
             trailing: {
                 Button(action: {
@@ -1788,8 +1858,8 @@ struct WirelessSection: View {
             Button("Reset", role: .destructive) { model.resetToken(settings: settings, store: pairedDeviceStore) }
         } message: {
             Text(runtime.isRunning
-                 ? "This forgets every paired device and mints a new pairing token. The server keeps running and advertises the new token. Paired tablets need to scan the new QR before they can reconnect."
-                 : "This will disconnect all paired devices. They will need to scan the new QR to connect again.")
+                 ? "This forgets every paired device and creates a new pairing token. Existing streams stay connected, but old credentials cannot authenticate new wireless connections. Stop active streams first if you need to revoke access."
+                 : "This forgets every paired device and creates a new token. Tablets need to scan the new QR to connect again.")
         }
     }
 
@@ -1822,6 +1892,11 @@ final class WirelessSectionModel: ObservableObject {
     /// Why there is no QR, when there is none.
     @Published var qrBlockedReason: String?
     @Published var pairedDevices: [PairedDevice] = []
+    @Published private(set) var isResettingToken = false
+    @Published private(set) var resetTokenError: String?
+    /// Serialize persistence and main-queue adoption even if the settings view
+    /// is recreated during a reset.
+    private static let tokenResetQueue = DispatchQueue(label: "wirelessTokenReset", qos: .userInitiated)
     /// Used to force the relative-time labels to recompute every tick even when
     /// the underlying lastConnected timestamp hasn't changed (e.g. while a
     /// device is disconnected and we still want "5 minutes ago" to count up).
@@ -1899,6 +1974,13 @@ final class WirelessSectionModel: ObservableObject {
     /// a tick that resolves the same hosts/token skips the CoreImage render
     /// entirely instead of rasterizing an identical QR every five seconds.
     func refreshQR(settings: DisplaySettings) {
+        guard settings.allowsUnencryptedWireless, settings.connectionMode == .wireless else {
+            qrRequest += 1
+            renderedPayload = nil
+            qrImage = nil
+            return
+        }
+        guard !isResettingToken else { return }
         let port = settings.port
         let name = macName ?? "Mac"
         // The running listener owns the token: StreamingServer snapshots it
@@ -1907,7 +1989,9 @@ final class WirelessSectionModel: ObservableObject {
         // its snapshot also means a failed Keychain read cannot silently
         // switch the QR mid-session — `loadOrCreate` mints a replacement on any
         // read failure, and the mint is a ~9 ms synchronous securityd IPC.
-        let liveToken = (NSApp.delegate as? AppDelegate)?.streamingServer?.expectedAuthToken
+        // The delegate retains the latest successful reset even before a
+        // listener is published or after it stops.
+        let liveToken = (NSApp.delegate as? AppDelegate)?.pairingTokenForQR
         let cachedToken = self.cachedToken
         let loadToken = self.loadToken
         qrRequest += 1
@@ -1939,7 +2023,15 @@ final class WirelessSectionModel: ObservableObject {
                 ? nil
                 : payload.flatMap { QRRenderer.renderCGImage(url: $0, size: WirelessSection.qrSize) }
             DispatchQueue.main.async {
-                guard let self, self.qrRequest == request else { return }
+                guard let self, self.qrRequest == request,
+                      settings.allowsUnencryptedWireless, settings.connectionMode == .wireless else { return }
+                // A different settings model or a startup publication may
+                // have superseded this worker's token while it rendered.
+                if let current = (NSApp.delegate as? AppDelegate)?.pairingTokenForQR,
+                   current != token {
+                    self.refreshQR(settings: settings)
+                    return
+                }
                 if let liveToken {
                     self.cachedToken = liveToken
                 } else if self.cachedToken == nil {
@@ -1977,15 +2069,36 @@ final class WirelessSectionModel: ObservableObject {
     /// Mints a new token off the main thread, forgets every paired device, and
     /// pushes the minted token directly into any running listener.
     func resetToken(settings: DisplaySettings, store: PairedDeviceStore) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // SecItemDelete + SecItemAdd is one synchronous securityd round trip
-            // that measured ~9 ms on the main thread — 56% of a 60 Hz frame.
+        guard settings.allowsUnencryptedWireless, settings.connectionMode == .wireless,
+              !isResettingToken else { return }
+        isResettingToken = true
+        resetTokenError = nil
+        qrRequest += 1  // fence an old render already in flight
+        renderedPayload = nil
+        qrImage = nil
+        qrBlockedReason = "Resetting pairing token…"
+        Self.tokenResetQueue.async { [weak self] in
+            // Keychain access is synchronous; keep it off the main thread.
             let freshToken = WirelessAuth.reset()
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.cachedToken = freshToken
+                guard let freshToken else {
+                    // Do not clear device history or promise revocation when
+                    // the replacement could not be stored.
+                    guard let self else { return }
+                    self.isResettingToken = false
+                    self.resetTokenError = "Could not reset the pairing token. Stop active streams if revoking access and try again."
+                    self.qrBlockedReason = nil
+                    self.refreshQR(settings: settings)
+                    return
+                }
+                // Persisting the reset is a commitment, even if the
+                // originating view disappeared while Keychain was busy.
                 store.clear()
                 (NSApp.delegate as? AppDelegate)?.adoptPairingToken(freshToken)
+                guard let self else { return }
+                self.cachedToken = freshToken
+                self.isResettingToken = false
+                self.qrBlockedReason = nil
                 self.refreshQR(settings: settings)
                 self.refreshPaired(store: store)
             }

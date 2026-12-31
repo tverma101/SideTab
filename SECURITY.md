@@ -55,9 +55,9 @@ unintentionally:
    Do not leave wireless running until rotation and replacement access have
    been verified.
 
-Resetting a running server does not disconnect already-admitted sockets or
-guarantee that in-flight authentication is rejected; generation fencing is
-still pending.
+Resetting a running server does not disconnect already-admitted sockets.
+Generation fencing rejects old credentials and incomplete in-flight
+authentication attempts after a reset.
 Removing the screenshot does not invalidate the token or remove prior copies
 from Git history, caches, or downloads.
 
@@ -75,3 +75,7 @@ Diagnostic logs and bug reports should be reviewed before publication. Remove se
 Reports about stale experimental branches are still useful when the same behavior exists on current `main`, but old branch behavior alone may already be superseded. Please reproduce on current `main` when practical.
 
 Performance limitations, ordinary crashes without a security boundary impact, and feature requests belong in the normal issue tracker rather than the vulnerability channel.
+
+## Unencrypted wireless consent
+
+The Mac requires explicit approval of unencrypted transport before starting wireless listeners or showing the pairing QR, including when older settings requested wireless auto-start. You can revoke this approval in Settings to stop and block wireless sessions. This is an opt-in risk mitigation, not encryption.
