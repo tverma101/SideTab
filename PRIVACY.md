@@ -33,10 +33,11 @@ SideTab does not request, read, derive, store, or transmit device location.
   Wireless video, control/input data, and the reusable pairing token are
   transmitted over unencrypted TCP today; use wireless mode only on a trusted
   local network.
-- The Mac stores an explicit opt-in to unencrypted wireless locally. Disabling
-  it stops wireless streaming and blocks wireless listeners and pairing.
 - The source contains no first-party analytics, advertising, user account, or
   cloud telemetry service.
+
+The Mac stores an explicit opt-in to unencrypted wireless locally. Disabling it
+stops wireless streaming and blocks wireless listeners and pairing.
 
 ## GitHub Actions
 
