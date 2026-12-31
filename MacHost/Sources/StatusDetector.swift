@@ -224,7 +224,7 @@ enum StatusDetector {
     }
 
     /// Parse `adb devices -l` and keep only ready transports with a `usb:`
-    /// descriptor. Wi-Fi ADB serials such as `192.168.1.130:45809` are
+    /// descriptor. Wi-Fi ADB serials such as `192.0.2.30:45809` are
     /// intentionally excluded even though their state is also `device`.
     static func usbSerials(from output: String) -> [String] {
         usbRows(from: output)

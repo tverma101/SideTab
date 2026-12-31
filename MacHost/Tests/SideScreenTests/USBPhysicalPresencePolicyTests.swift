@@ -58,9 +58,9 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
     func testMultiTransportSamePhysicalTabletResolvesToUniqueUSBSerial() {
         let output = """
             List of devices attached
-            R52X30G5TNB device usb:0-2 model:SM_X800 transport_id:1
-            192.168.1.130:5555 device model:SM_X800 transport_id:2
-            adb-R52X30G5TNB-l6KwPO._adb-tls-connect._tcp device model:SM_X800 transport_id:3
+            TESTTAB0001 device usb:0-2 model:SM_X800 transport_id:1
+            192.0.2.30:5555 device model:SM_X800 transport_id:2
+            adb-TESTTAB0001-Fixture123._adb-tls-connect._tcp device model:SM_X800 transport_id:3
             """
         let mapped = "UsbFfs tcp:54321 tcp:54321"
         let allMapped: (String) -> String? = { _ in mapped }
@@ -71,9 +71,9 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
                 from: output,
                 videoPort: 54321,
                 reverseList: allMapped,
-                hardwareSerial: { _ in "R52X30G5TNB" }
+                hardwareSerial: { _ in "TESTTAB0001" }
             ),
-            "R52X30G5TNB"
+            "TESTTAB0001"
         )
 
         // Two distinct physical devices carrying the mapping must still fail closed.
@@ -82,7 +82,7 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
                 from: output,
                 videoPort: 54321,
                 reverseList: allMapped,
-                hardwareSerial: { $0 == "R52X30G5TNB" ? "R52X30G5TNB" : "OTHER999" }
+                hardwareSerial: { $0 == "TESTTAB0001" ? "TESTTAB0001" : "OTHER999" }
             )
         )
 
@@ -92,7 +92,7 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
                 from: output,
                 videoPort: 54321,
                 reverseList: allMapped,
-                hardwareSerial: { $0 == "192.168.1.130:5555" ? nil : "R52X30G5TNB" }
+                hardwareSerial: { $0 == "192.0.2.30:5555" ? nil : "TESTTAB0001" }
             )
         )
 
@@ -101,8 +101,8 @@ final class USBPhysicalPresencePolicyTests: XCTestCase {
             StatusDetector.physicalUSBClientSerial(
                 from: output,
                 videoPort: 54321,
-                reverseList: { $0 == "R52X30G5TNB" ? "" : mapped },
-                hardwareSerial: { _ in "R52X30G5TNB" }
+                reverseList: { $0 == "TESTTAB0001" ? "" : mapped },
+                hardwareSerial: { _ in "TESTTAB0001" }
             )
         )
     }

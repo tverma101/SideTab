@@ -87,15 +87,32 @@
     h1 { font-size: clamp(42px, 7vw, 78px); line-height: 1.02; letter-spacing: -.045em; margin: 24px auto 18px; max-width: 900px; }
     .lead { max-width: 760px; margin: 0 auto; color: var(--muted); font-size: clamp(18px, 2.2vw, 22px); }
     .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 30px; }
-    .hero-shot {
-      margin-top: 54px;
-      padding: 10px;
+    .pipeline {
+      margin: 54px auto 0;
+      padding: 24px;
       border: 1px solid var(--line);
       border-radius: 24px;
-      background: rgba(255,255,255,.035);
+      background: var(--surface);
       box-shadow: 0 30px 90px rgba(0,0,0,.38);
     }
-    .hero-shot img { display: block; width: 100%; border-radius: 16px; }
+    .pipeline-flow {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, .75fr) minmax(0, 1fr);
+      align-items: center;
+      gap: 12px;
+      text-align: left;
+    }
+    .pipeline-node {
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 22px;
+      background: var(--surface-2);
+    }
+    .pipeline-node strong { display: block; font-size: 19px; }
+    .pipeline-node span { display: block; font-size: 14px; color: var(--muted); }
+    .pipeline-link { text-align: center; color: var(--accent-2); font-size: 14px; }
+    .pipeline-link strong { display: block; }
+    .pipeline figcaption { margin-top: 18px; color: var(--muted); font-size: 13px; }
     section { padding: 72px 0; }
     .section-head { max-width: 720px; margin-bottom: 30px; }
     .section-head h2 { font-size: clamp(30px, 4vw, 44px); line-height: 1.1; letter-spacing: -.03em; margin: 0 0 10px; }
@@ -134,6 +151,8 @@
     .footer-links a:hover { color: var(--text); }
     @media (max-width: 820px) {
       .grid { grid-template-columns: 1fr; }
+      .pipeline-flow { grid-template-columns: 1fr; }
+      .pipeline { padding: 16px; }
       .status { grid-template-columns: 1fr; }
       .nav-links a:not(.button) { display: none; }
       .hero { padding-top: 66px; }
@@ -167,9 +186,27 @@
           <a class="button" href="#build">Build from source</a>
           <a class="button" href="https://github.com/tverma101/SideTab/blob/main/docs/PROJECT_STATUS.md">Project status</a>
         </div>
-        <div class="hero-shot">
-          <img src="./assets/hero-screenshot.webp" alt="SideTab running with a Mac and Android tablet" />
-        </div>
+        <figure class="pipeline">
+          <div class="pipeline-flow">
+            <div class="pipeline-node">
+              <strong>macOS host</strong>
+              <span>Virtual display</span>
+              <span>ScreenCaptureKit capture</span>
+              <span>VideoToolbox encode</span>
+            </div>
+            <div class="pipeline-link">
+              <strong>USB or local Wi-Fi</strong>
+              <span>Video to tablet<br />Input and control to Mac</span>
+            </div>
+            <div class="pipeline-node">
+              <strong>Android client</strong>
+              <span>MediaCodec decode</span>
+              <span>Local presentation</span>
+              <span>Touch and S Pen input</span>
+            </div>
+          </div>
+          <figcaption>Current application architecture. Wireless transport is unencrypted.</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -247,7 +284,7 @@ cd SideTab</pre>
           <article class="card">
             <h3>macOS</h3>
             <pre>./scripts/build_mac.sh
-open SideScreen.app</pre>
+./scripts/install_mac.sh --launch</pre>
           </article>
           <article class="card">
             <h3>Android</h3>

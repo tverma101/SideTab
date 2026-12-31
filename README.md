@@ -15,10 +15,6 @@
 
 </div>
 
-<p align="center">
-  <img src="resources/screenshots/hero_screenshot.jpeg" alt="SideTab running on macOS and Android" width="760" />
-</p>
-
 ## Project status
 
 SideTab is under active development. The repository version is **0.11.2**; `main` also contains unreleased fixes and performance work newer than that version.
@@ -59,23 +55,15 @@ For the current implementation, release gates, and open PR map, see [project sta
 
 ### USB-C or Wireless
 
-Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. Reset the token to prevent old credentials from reconnecting; already-admitted streams stay connected until stopped, so stop active streams when revoking access. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
+Two local connection paths. **USB-C** avoids Wi-Fi variability — the Mac app sets up adb-reverse forwarding for video on port `54321` and control on `54322`. **Wireless** uses a one-time QR pair; after that, the tablet stores the pairing credential encrypted at rest and **Reconnect** is the recovery action. The QR carries the Mac's preferred local address plus IPv4/IPv6 fallbacks, so a home WLAN that filters one address family can still use the other (5 GHz strongly recommended). Wireless sessions use a bounded 60 FPS profile: up to 40 Mbps average, a 60 Mbps one-second peak ceiling, and freshness-aware backpressure between capture, TCP, decoding, and presentation. The pairing token is generated on the Mac and shared with the tablet through the QR code. Treat it as a password: never publish an unredacted pairing QR. To revoke access, use **Stop Streaming** from the Mac menu before resetting the token, then **Start Streaming** again after the reset completes and re-pair trusted tablets. Resetting a running server does not guarantee that active or in-flight connections are rejected. See [the wireless 60 FPS path](docs/wireless-60fps.md) for the implementation contract and validation boundary.
 
 ### Virtual Display
 
 Create a true virtual display on your Mac. Drag windows to your tablet like a real monitor — not mirroring, but extending.
 
-<div align="center">
-  <img src="resources/screenshots/feature_virtual_display.png" alt="Virtual Display in macOS Display Preferences" width="600"/>
-</div>
-
 ### Latency-aware video pipeline
 
 Hardware-accelerated H.265 encoding on Mac and decoding on compatible Android devices, with an H.264 fallback. The asynchronous pipeline is designed to reduce queueing delay. The statistics overlay shows component measurements, not verified end-to-end display latency.
-
-<div align="center">
-  <img src="resources/screenshots/android_performance.png" alt="Low Latency Streaming with Stats Overlay" width="700"/>
-</div>
 
 ### Touch Support
 
@@ -95,14 +83,6 @@ Enable Gaming Boost for the bounded ultra-low-latency encoder profile. The host 
 
 Configure refresh rate (30, 60, 90 or 120 Hz; 60 Hz is the normal default), bitrate and quality presets from the Mac app. The current fork uses a fixed 1400×876 logical HiDPI profile and does not expose resolution presets. The host applies a bounded encoder ladder rather than treating the UI bitrate as an unrestricted wire rate.
 
-<div align="center">
-  <img src="resources/screenshots/mac_settings_1.png" alt="macOS Settings — Display & FPS" height="500"/>
-  &nbsp;&nbsp;
-  <img src="resources/screenshots/mac_settings_2.png" alt="macOS Settings — Streaming & Status" height="500"/>
-  &nbsp;&nbsp;
-  <img src="resources/screenshots/android_settings.png" alt="Android — Connection Screen" height="500"/>
-</div>
-
 ### Power-aware Android playback
 
 While SideTab is streaming in the foreground over USB, the Android client requests the panel's 120 Hz mode when the tablet is externally powered — even with Android Battery Saver on — and 60 Hz on battery to reduce display, decoder and thermal load. Wireless streams keep a seamless-only 60 Hz request. When the app is backgrounded, the screen is off, or the session ends, SideTab clears its frame-rate and screen-on requests; an unattended session disconnects after the configured grace period (`adb shell settings put system sidescreen_auto_disconnect_secs <N>`, default 300), capped at 30 seconds on battery. The Mac host must still be set to 120 FPS for the stream itself to carry 120 frames per second.
@@ -113,7 +93,7 @@ To pause Mac capture with a native Hot Corner, open **System Settings > Desktop 
 
 ### Headless / portable Mac
 
-Run a Mac with no display of its own — a Mac Studio or Mini on the go, or a laptop in clamshell — using the tablet as its only screen. Enable Launch at Login and Auto-start streaming, and the Mac boots straight into serving the tablet, with nothing to press on the Mac.
+After initial setup, a Mac with no display of its own can use the tablet as its working display. Enable Launch at Login and Auto-start streaming to make the host available in a logged-in macOS user session with Screen Recording permission. This does not bypass login, encryption or macOS sleep requirements.
 
 <p align="right"><a href="#readme-top">↑ Back to top</a></p>
 
@@ -126,7 +106,7 @@ Run a Mac with no display of its own — a Mac Studio or Mini on the go, or a la
 | **OS** | macOS 13 (Ventura)+ | Android 8.0 (API 26)+ |
 | **Hardware** | Apple Silicon or Intel | H.265 or H.264 hardware decoder (H.265 recommended) |
 | **USB mode** | USB-C port + `adb` (Android SDK platform-tools preferred; Homebrew is a fallback) | USB-C cable + USB Debugging enabled |
-| **Wireless mode** | Same WiFi network as the tablet (5 GHz recommended) | Camera for first pair/re-pair + Google Play Services (for ML Kit barcode) |
+| **Wireless mode** | Same WiFi network as the tablet (5 GHz recommended) | Camera for first pair/re-pair (bundled ML Kit barcode scanner) |
 
 ---
 
@@ -155,8 +135,8 @@ run `./scripts/connect_wireless_adb.sh` once after pairing, or set
 `SIDESCREEN_ADB_SERIAL=host:port` explicitly. Files under `backups/apk/` are
 recovery snapshots and should not be selected as installers.
 
-> **⚠️ ADB Required**
-> The Mac app needs `adb` to communicate with your Android device. If the app doesn't show "Running" after launch, you likely need to install ADB:
+> **ADB required for USB mode**
+> The Mac app needs `adb` to set up USB reverse forwarding. If the app doesn't show "Running" after launch, you likely need to install ADB:
 >
 > SideTab uses the Android SDK's `platform-tools/adb` when it is installed, then falls back to Homebrew. This keeps the Mac app, APK installer, and `adb reverse` tunnel on one toolchain. Set `SIDESCREEN_ADB=/absolute/path/to/adb` when an alternate SDK must be used.
 >
@@ -267,7 +247,7 @@ reconnects. Only bytes from the tablet refresh the deadline.
 2. Open **SideTab** on tablet → switch to the **Wireless** tab → tap **Scan QR Code** → grant camera permission → aim at the QR on the Mac
 3. The tablet remembers the Mac. On subsequent launches, open the Wireless tab and tap **Reconnect** — no rescan is needed unless the token or Mac address changed.
 
-Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates the wireless stream but does not currently provide end-to-end encryption, so use a trusted network. If you need to revoke access, stop active streams, click **Reset Token (forget all)** on the Mac, and re-pair each trusted tablet.
+Wireless mode requires both devices to be on the same WiFi network. **5 GHz is strongly recommended** — 2.4 GHz can introduce noticeable jitter on dynamic content. The pairing token authenticates the wireless stream but does not currently provide end-to-end encryption, so use a trusted network. If you need to revoke access, choose **Stop Streaming** on the Mac, click **Reset Token (forget all)**, wait for the replacement QR to appear, then choose **Start Streaming** and re-pair each trusted tablet.
 
 Wireless defaults to the native Android `SurfaceView` presentation path. VSR/CfL enhancement remains opt-in, so disabling it keeps the tablet on the lowest-overhead hardware decode path.
 
@@ -279,7 +259,7 @@ The Mac menu-bar menu includes a compact **Tablet Brightness** slider. It contro
 
 In Settings → Startup, turn on **Launch at Login** and **Auto-start streaming on launch**, then pick the **Startup mode** (Last used, USB or Wireless). On your next login the server starts automatically — just open SideTab on the tablet and tap Connect (USB) or Reconnect (Wireless).
 
-First-time setup still needs a screen once to grant Screen Recording permission; after that the Mac runs fully headless. For wireless headless use, give the Mac a static IP or DHCP reservation, and consider enabling macOS Screen Sharing as a fallback way in.
+First-time setup still needs a screen to grant Screen Recording permission. Automatic startup applies after the configured user's login; it does not make the FileVault login screen or a sleeping Mac remotely accessible. For wireless headless use, give the Mac a static IP or DHCP reservation, and consider enabling macOS Screen Sharing as a fallback way in.
 
 ---
 
@@ -370,7 +350,7 @@ The client rebuilds a failed decoder up to five times without output, then retur
 <details>
 <summary><strong>Wireless: "Re-pair required" after restart / reinstall</strong></summary>
 
-The Mac's auth token resets when you click **Reset Token (forget all)** or reinstall the app. Tap **Scan QR Code** on the Android client and scan the new QR shown on the Mac.
+The Mac's auth token is stored in Keychain and normally survives app reinstallations. If pairing has failed after a restart or reinstall, try **Reconnect** first. If the token changed, choose **Stop Streaming**, reset the token if needed and wait for the replacement QR, then choose **Start Streaming** and scan the QR on the Android client.
 </details>
 
 <details>
@@ -382,6 +362,12 @@ Grant Screen Recording permission: **System Preferences → Privacy & Security �
 ---
 
 ## Development
+
+The Mac host creates a virtual display, captures frames with ScreenCaptureKit
+and encodes them with VideoToolbox. The Android client receives the video,
+decodes it with MediaCodec and presents it locally. Tablet input and control
+messages travel back to the host over a separate connection. Both USB (ADB
+reverse forwarding) and wireless (unencrypted local TCP) use this architecture.
 
 Useful entry points:
 

@@ -1,7 +1,7 @@
 # SideScreen 60 FPS stability + efficiency fixes — 2026-08-16
 
-Follow-up to `2026-08-15-sharpness-investigation-paused.md`. Goal (user):
-"fix side screensharing and make it more efficient and stable at 60 FPS".
+Follow-up to `2026-08-15-sharpness-investigation-paused.md`. Goal: improve
+streaming efficiency and stability at 60 FPS.
 
 ## What was actually broken (diagnosed live, 2026-08-16 evening)
 
@@ -13,9 +13,8 @@ Follow-up to `2026-08-15-sharpness-investigation-paused.md`. Goal (user):
    server cancelled the live video connection. The probe then closed with
    unread data → RST → "Connection reset by peer" on the Mac → app
    reconnect → probe again → 2-second reset loop (122 resets observed in one
-   log). The live stream at the time rode the E3/VPN path
-   (tablet → WireGuard utun10 10.77.0.2 → 10.77.0.1:54326 `ss_forwarder.py`
-   → 127.0.0.1:54321), so the forwarder made every probe look like a
+   log). The live stream at the time rode an experimental E3/VPN path
+   (tablet → WireGuard tunnel → `ss_forwarder.py` → 127.0.0.1:54321), so the forwarder made every probe look like a
    loopback client; the storm was transport-independent.
 2. **Unbounded encoder rate control.** Production used VideoToolbox
    `Quality` mode only (0.92 at "high"). With Quality set, VT ignores both
@@ -84,9 +83,9 @@ Same as `2026-08-15-sharpness-investigation-paused.md` plus
 `SideScreen_exp_brightness=1 SideScreen_exp_idleSleep=1
 SideScreen_exp_idleSleepSecs=10` (idle pause verified working: capture
 pauses ~10 s after the last client leaves, resumes on connect).
-Sender binary deployed via supervisor restart into
-`~/vd_campaign/120hz_attack/exp_bin/SideScreenExp.app` (TCC-inherited
-context — restart only through `/tmp/sidescreen_supervisor.cmd`).
+The sender binary was deployed into a separate experimental app bundle via
+a local supervisor to preserve its TCC context. That historical deployment
+procedure is not the current installation workflow.
 
 ## Known remaining quirks (not fixed today)
 

@@ -31,10 +31,10 @@ The September stack is fully merged: `main` included #75 `codex/rename-sidestab`
 
 - **Oct 5:** #56, #70, #71, #79, and #80 merged; #52 closed unmerged.
 - **Oct–Dec:** #83–#85, #87–#91, #92–#103, #104, #106, #108–#112 merged.
-- **Dec 29 closures:** #81 and #86 closed as superseded (their branches are retained on `origin`), and the retired evaluation-base drafts #38, #43, and #53 closed unmerged. #81's AirPlay companion remains on `origin` as `codex/airplay-receiver-integration`; the separate AirPlay receiver review clone was moved to scratch storage outside this repository (`~/Projects/.agent-scratch/SideTab/airplay-companion-20261229`).
+- **Dec 29 closures:** #81 and #86 closed as superseded (their branches are retained on `origin`), and the retired evaluation-base drafts #38, #43, and #53 closed unmerged. #81's AirPlay companion remains on `origin` as `codex/airplay-receiver-integration`; the separate AirPlay receiver review clone was moved outside this repository.
 - **Retained unmerged:** `origin/feat/worktree-synthesis-improvements` (1 commit not in `main`) and the local branch `fix/streaming-power-transport` (4 local commits not in `main`). The separate `origin/fix/streaming-power-transport` branch was already merged into `main` as #89.
 
-Open on top of `main` as of 2026-12-29:
+Open on top of `main` as of 2026-12-31:
 
 - **#105** `reputation/wireless-token-admission` → `main`: draft, based on `78db5ef` and now 5 commits behind `main` after #112 changed the same host files; both CI lanes were green only at `c1d4fcf` (Dec 29). Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Needs a rebase onto `2765cea`, fresh CI, and real Mac + tablet validation.
 - **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, based on `78db5ef` and stacked on #105 (`c1d4fcf`); both CI lanes were green at `e04424b` (Dec 29). Requires explicit opt-in for unencrypted wireless; tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent, and startup publication remains blocked. The Dec 31 audit merged it into `2765cea` in a temporary worktree and ran 562 Swift tests with 0 failures, but hosted CI has not run on the new base. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; do not merge before #105, a rebase, fresh CI, and real-device validation.
