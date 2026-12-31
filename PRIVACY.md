@@ -1,6 +1,6 @@
 # Privacy
 
-Effective date: 2026-09-05
+Effective date: 2026-12-31
 
 This document describes the data boundary of the SideTab source release.
 It is a project disclosure, not legal advice or a guarantee about software,
@@ -30,6 +30,9 @@ SideTab does not request, read, derive, store, or transmit device location.
   are not intentionally uploaded to a SideTab service.
 - Pairing tokens, device names, settings, and diagnostic messages may be held
   locally or exchanged with the paired peer as required for the connection.
+  Wireless video, control/input data, and the reusable pairing token are
+  transmitted over unencrypted TCP today; use wireless mode only on a trusted
+  local network.
 - The source contains no first-party analytics, advertising, user account, or
   cloud telemetry service.
 

@@ -14,7 +14,7 @@ If GitHub Private Vulnerability Reporting is enabled for this repository, use it
 
 A useful report includes:
 
-- affected Side Screen commit/version;
+- affected SideTab commit/version;
 - macOS and Android versions;
 - USB or wireless mode;
 - attacker position or prerequisites;
@@ -24,7 +24,7 @@ A useful report includes:
 
 ## Current security boundary
 
-Side Screen is primarily a local display application. It captures desktop pixels on the Mac and sends them to an Android client, while the Android client can send input/control messages back to the Mac.
+SideTab is primarily a local display application. It captures desktop pixels on the Mac and sends them to an Android client, while the Android client can send input/control messages back to the Mac.
 
 ### USB
 
@@ -32,22 +32,25 @@ USB mode uses ADB reverse port forwarding. Treat ADB authorization as a privileg
 
 ### Wireless
 
-Wireless mode is **not yet an end-to-end encrypted transport**. Current pairing and control-channel hardening reduce some risks, but video traffic remains cleartext and the planned Protocol V2/TLS work is not complete.
+Wireless mode is **not yet an end-to-end encrypted transport**. Current pairing and control-channel hardening reduce some risks, but video, control/input traffic, and the reusable pairing token itself travel over cleartext TCP. The planned Protocol V2/TLS work is not complete.
 
 Until that work lands:
 
 - use wireless mode only on a trusted local network;
-- do not expose Side Screen ports directly to the public Internet;
+- do not expose SideTab ports directly to the public Internet;
 - do not treat the pairing token as a substitute for transport encryption;
-- assume a network attacker with suitable visibility may be able to observe unencrypted traffic.
+- assume a network attacker with suitable visibility may observe traffic and recover the reusable token for replay.
 
 Pairing QR codes contain the reusable wireless token. Never share them in screenshots,
 recordings, issues, or public documentation. If a QR has been published or shared
 unintentionally, stop active streams, reset the token on the Mac, and re-pair only
-trusted tablets. Removing the screenshot does not invalidate the token or remove
-prior copies from Git history, caches, or downloads.
+trusted tablets. A reset replaces the token for new connections but does not
+disconnect already-admitted sockets; stop active streams before revoking access.
+Removing the screenshot does not invalidate the token or remove prior copies
+from Git history, caches, or downloads.
 
-The active security/session work is tracked in issues #8, #12, #13, and #34.
+Historical security/session references are issues #8, #12, #13, and #34. See
+[`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) for current release gates.
 
 ## Secrets and release signing
 

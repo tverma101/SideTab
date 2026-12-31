@@ -1,6 +1,6 @@
 # Repository consolidation
 
-Updated 2026-12-29. Re-verified against GitHub 2026-12-29 (reviewed code baseline `78db5ef`; this review also added documentation and CI workflow updates on `main`).
+Updated 2026-12-31. Re-verified against GitHub 2026-12-31 (reviewed code baseline `2765cea`, after #112 merged on Dec 30).
 
 ## Canonical repository
 
@@ -30,17 +30,17 @@ Every branch that existed only locally was either landed on the SideTab stack or
 The September stack is fully merged: `main` included #75 `codex/rename-sidestab`, #72 `fix/session-lifecycle`, #73 `feat/input-source`, #74 `perf/frame-signposts`, #76 `perf/settings-runtime-isolation`, and #77 `feat/android-power-policy`. Every PR that was open in the 2026-10-04 snapshot has since been merged or closed:
 
 - **Oct 5:** #56, #70, #71, #79, and #80 merged; #52 closed unmerged.
-- **Oct–Dec:** #83–#85, #87–#91, #92–#103, #104, #106, #108–#111 merged.
+- **Oct–Dec:** #83–#85, #87–#91, #92–#103, #104, #106, #108–#112 merged.
 - **Dec 29 closures:** #81 and #86 closed as superseded (their branches are retained on `origin`), and the retired evaluation-base drafts #38, #43, and #53 closed unmerged. #81's AirPlay companion remains on `origin` as `codex/airplay-receiver-integration`; the separate AirPlay receiver review clone was moved to scratch storage outside this repository (`~/Projects/.agent-scratch/SideTab/airplay-companion-20261229`).
 - **Retained unmerged:** `origin/feat/worktree-synthesis-improvements` (1 commit not in `main`) and the local branch `fix/streaming-power-transport` (4 local commits not in `main`). The separate `origin/fix/streaming-power-transport` branch was already merged into `main` as #89.
 
 Open on top of `main` as of 2026-12-29:
 
-- **#105** `reputation/wireless-token-admission` → `main`: draft, rebased onto `78db5ef`, both CI lanes green at `c1d4fcf`. Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Awaiting real Mac + tablet validation.
-- **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, retargeted to `main` and rebased onto #105's head `c1d4fcf`; both CI lanes green at `e04424b` with base `main`. Requires explicit opt-in for unencrypted wireless; tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent, and startup publication remains blocked. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; afterward the diff shrinks to #107's two commits. Do not merge before #105 and real-device validation; recheck CI after #105 merges.
-- **#82** `ci/dependabot-public-hardening-20261028` → `main`: draft adding Dependabot configuration and a bounded CodeQL workflow. Stale since Nov 26; needs a rebase onto current `main`, SHA-pinned actions to match #106, and fresh Swift CodeQL/CI verification.
+- **#105** `reputation/wireless-token-admission` → `main`: draft, based on `78db5ef` and now 5 commits behind `main` after #112 changed the same host files; both CI lanes were green only at `c1d4fcf` (Dec 29). Adds generation-fenced wireless authentication and token-reset handling, integrated with #109's USB-mode Wi-Fi request replies. Needs a rebase onto `2765cea`, fresh CI, and real Mac + tablet validation.
+- **#107** `reputation/explicit-cleartext-wireless-consent` → `main`: draft, based on `78db5ef` and stacked on #105 (`c1d4fcf`); both CI lanes were green at `e04424b` (Dec 29). Requires explicit opt-in for unencrypted wireless; tablet-triggered Wi-Fi switching and the Wireless menu item stay on USB without consent, and startup publication remains blocked. The Dec 31 audit merged it into `2765cea` in a temporary worktree and ran 562 Swift tests with 0 failures, but hosted CI has not run on the new base. Because it is stacked on #105, its PR diff includes #105's commits until #105 merges; do not merge before #105, a rebase, fresh CI, and real-device validation.
+- **#82** `ci/dependabot-public-hardening-20261028` → `main`: draft adding Dependabot configuration and a bounded CodeQL workflow. Still stale since Nov 26 and 57 commits behind `main`; its `macos-15` workflow change already landed independently, its CodeQL workflow uses tag refs rather than the immutable SHAs required by #106, and enabling Dependabot needs explicit maintainer confirmation. Needs a rebase, pinned actions, and fresh Swift CodeQL/CI verification, or splitting/closing.
 
-Nothing in the open stack is device-verified or user-confirmed. #105 and #107 are unit-tested and CI-green only.
+Nothing in the open stack is device-verified or user-confirmed. #105 and #107 are unit-tested only; hosted CI is green only at their Dec 29 heads.
 
 ### Landed
 
