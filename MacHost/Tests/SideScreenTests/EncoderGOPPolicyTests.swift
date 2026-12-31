@@ -2,53 +2,27 @@ import XCTest
 @testable import SideScreen
 
 final class EncoderGOPPolicyTests: XCTestCase {
-    func testUSBThirtyAndSixtyUseDifferentSafetyGOPs() {
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 30,
-                adaptiveUSBEnabled: true
-            ),
-            1
-        )
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 60,
-                adaptiveUSBEnabled: true
-            ),
-            3
-        )
-    }
-
-    func testAdaptiveHighRefreshUSBUsesFiveSecondSafetyGOP() {
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 90,
-                adaptiveUSBEnabled: true
-            ),
-            5
-        )
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 120,
-                adaptiveUSBEnabled: true
-            ),
-            5
-        )
-    }
-
-    func testExplicitlyDisabledAdaptiveUSBKeepsLegacyOneSecondGOP() {
-        XCTAssertEqual(
-            EncoderGOPPolicy.safetySeconds(
-                isWireless: false,
-                frameRate: 120,
-                adaptiveUSBEnabled: false
-            ),
-            1
-        )
+    func testUSBUsesThirtySecondSafetyGOPAcrossRates() {
+        for fps in [30, 60, 90, 120] {
+            XCTAssertEqual(
+                EncoderGOPPolicy.safetySeconds(
+                    isWireless: false,
+                    frameRate: fps,
+                    adaptiveUSBEnabled: true
+                ),
+                30,
+                "lossless TCP USB should use a 30s safety GOP at \(fps)fps"
+            )
+            XCTAssertEqual(
+                EncoderGOPPolicy.safetySeconds(
+                    isWireless: false,
+                    frameRate: fps,
+                    adaptiveUSBEnabled: false
+                ),
+                30,
+                "lossless TCP USB should use a 30s safety GOP at \(fps)fps even without adaptive pacing"
+            )
+        }
     }
 
     func testWirelessUsesThirtySecondSafetyGOP() {

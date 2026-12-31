@@ -108,9 +108,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var replugProbeInFlight = false
     private var replugProbeStartedAt: Date?
     private var replugProbeGeneration: UInt64 = 0
-    /// Latest rounded performance sample captured while the Settings window
-    /// may be hidden, so opening Settings mid-stream populates immediately.
-    private var latestPerformanceSample: (fps: Double, bitrate: Double)?
+    private struct StatsDeliveryState {
+        var settingsWindowVisible = false
+        var latestSample: (event: StreamingServer.SessionEvent, fps: Double, bitrate: Double)?
+    }
+    /// Leaf lock bridging `frameQueue` stat samples and the MainActor settings
+    /// window so a hidden window skips the 1 Hz `Task { @MainActor }` wakeup
+    /// entirely while still populating the newest sample the instant it opens.
+    private let statsDeliveryState = OSAllocatedUnfairLock(initialState: StatsDeliveryState())
     private var lastBackgroundStatusRefreshNs: UInt64 = 0
     private var usbPresenceSession: StreamingServer.SessionEvent?
     private var usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -634,6 +639,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         replugRecoveryEndTimer = timer
     }
 
+    /// Arm the short post-disconnect fast-refresh window and invalidate cached
+    /// ADB state so a dropped `adb reverse` tunnel (e.g. from an external ADB
+    /// or `adbd` restart) is repaired before the tablet's first 2.5 s resume
+    /// retry instead of waiting for the 10 s hidden background cadence.
+    @MainActor
+    func beginUSBDisconnectRecovery(refreshImmediately: Bool = true) {
+        guard settings.connectionMode == .usb, runtime.isRunning, !isTerminating else { return }
+        StatusDetector.invalidateDevicesOutputCache()
+        StatusDetector.invalidateReverseListCache()
+        usbReplugRecoveryUntil = .now + .seconds(Self.usbReplugRecoveryWindow)
+        lastBackgroundStatusRefreshNs = 0
+        updateStatusRefreshTimer()
+        scheduleReplugRecoveryEnd()
+        if refreshImmediately {
+            refreshStatusIndicators()
+        }
+    }
+
     @MainActor
     private func repairMissingUSBControl(server: StreamingServer) {
         guard let serial = usbPresencePolicy.boundSerial else { return }
@@ -718,6 +741,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // devices` instead of serving the 60 s / 3 s caches.
         StatusDetector.invalidateADBPathCache()
         StatusDetector.invalidateDevicesOutputCache()
+        StatusDetector.invalidateReverseListCache()
         runtime.usbRepairInFlight = true
         usbRepairStartedAt = Date()
         usbRepairGeneration &+= 1
@@ -955,9 +979,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // While the server runs the timer stays armed either way (background
         // replug self-heal).
         settingsWindow?.onWindowPresented = { [weak self] in
+            guard let self else { return }
+            // Set synchronously to match `onWindowHidden` so rapid
+            // present -> close cannot invert lock ordering.
+            let sample = self.statsDeliveryState.withLock { state -> (event: StreamingServer.SessionEvent, fps: Double, bitrate: Double)? in
+                state.settingsWindowVisible = true
+                return state.latestSample
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.runtime.clientConnected, let sample = self.latestPerformanceSample {
+                guard self.settingsWindow?.window?.isVisible == true else {
+                    self.statsDeliveryState.withLock { $0.settingsWindowVisible = false }
+                    self.updateStatusRefreshTimer()
+                    return
+                }
+                if self.runtime.clientConnected, let sample,
+                   self.serverEventGate.accepts(sample.event, liveServer: self.streamingServer) {
                     if self.performance.currentFPS != sample.fps {
                         self.performance.currentFPS = sample.fps
                     }
@@ -969,6 +1006,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         settingsWindow?.onWindowHidden = { [weak self] in
+            self?.statsDeliveryState.withLock { $0.settingsWindowVisible = false }
             Task { @MainActor [weak self] in
                 self?.updateStatusRefreshTimer()
             }
@@ -1014,6 +1052,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc func showSettings() {
+        guard !isTerminating else { return }
         settingsWindow?.present()
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor [weak self] in
@@ -1464,9 +1503,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.runtime.clientConnected = false
                     // Old news once the session it explained is over.
                     self.runtime.connectionNotice = nil
-                    self.latestPerformanceSample = nil
+                    self.statsDeliveryState.withLock { $0.latestSample = nil }
                     if sessionMode == .usb {
                         self.usbReplugDetectionArmed = self.usbPresencePolicy.boundRegistryID != nil
+                        self.beginUSBDisconnectRecovery()
                     }
                     // Final lastConnected snapshot at the disconnect moment.
                     self.persistWirelessDeviceDisconnect()
@@ -1488,22 +1528,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             server.onStats = { [weak self] event, fps, mbps in
+                guard let self else { return }
+                // Gate + coalesce off-main: record the rounded sample under a
+                // leaf lock and skip the 1 Hz MainActor hop completely while
+                // the settings window is hidden. Opening Settings reads the
+                // latest sample immediately and validates its session event.
+                let roundedFPS = Self.roundedPerformanceValue(fps)
+                let roundedBitrate = Self.roundedPerformanceValue(mbps)
+                let shouldPublish = self.statsDeliveryState.withLock { state -> Bool in
+                    state.latestSample = (event, roundedFPS, roundedBitrate)
+                    return state.settingsWindowVisible
+                }
+                guard shouldPublish else { return }
                 // Metrics are per-session. A sample already counted for a
                 // retired server — or for the session that has since ended or
                 // been replaced — must not overwrite the live numbers.
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     guard self.serverEventGate.accepts(event, liveServer: self.streamingServer) else { return }
-                    // Gate + coalesce: a hidden settings window renders none
-                    // of these numbers, so publishing at stats cadence only
-                    // woke SwiftUI to redraw invisible text. Rounding to 0.1
-                    // plus inequality guards drops the redundant publishes
-                    // that remain while visible. Disconnect/teardown zeroing
-                    // elsewhere stays unconditional.
-                    let roundedFPS = Self.roundedPerformanceValue(fps)
-                    let roundedBitrate = Self.roundedPerformanceValue(mbps)
-                    self.latestPerformanceSample = (roundedFPS, roundedBitrate)
-                    guard self.settingsWindow?.window?.isVisible == true else { return }
+                    guard self.settingsWindow?.window?.isVisible == true else {
+                        self.statsDeliveryState.withLock { $0.settingsWindowVisible = false }
+                        return
+                    }
                     if self.performance.currentFPS != roundedFPS {
                         self.performance.currentFPS = roundedFPS
                     }
@@ -1704,7 +1750,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         replugProbeGeneration &+= 1
         replugProbeInFlight = false
         replugProbeStartedAt = nil
-        latestPerformanceSample = nil
+        statsDeliveryState.withLock { $0.latestSample = nil }
         usbPresenceSession = nil
         usbPresenceProbeInFlight = nil
         usbPresencePolicy = USBPhysicalPresencePolicy()
@@ -2370,6 +2416,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
+        // Hide Settings immediately so a user cannot interact with a zombie
+        // "Stopped" window while Night Shift restore finishes on quit.
+        settingsWindow?.window?.orderOut(nil)
         // Stop producers of new adb work and retire the stream before waiting
         // for its Eye comfort restore. AppKit keeps handling events meanwhile.
         stopMomentumScroll()

@@ -123,11 +123,26 @@ internal class USBReconnectPolicy(
         onConnected()
     }
 
-    private companion object {
-        const val DEFAULT_MAX_ATTEMPTS = 8
-        const val DEFAULT_WINDOW_MS = 60_000L
-        const val BASE_DELAY_MS = 2_500L
-        const val MAX_DELAY_MS = 10_000L
-        const val MAX_DELAY_SHIFT = 2
+    companion object {
+        private const val DEFAULT_MAX_ATTEMPTS = 8
+        private const val DEFAULT_WINDOW_MS = 60_000L
+        private const val BASE_DELAY_MS = 2_500L
+        private const val MAX_DELAY_MS = 10_000L
+        private const val MAX_DELAY_SHIFT = 2
+
+        /**
+         * A manual USB Connect retry to the same endpoint as a previously live
+         * session preserves auto-resume eligibility so tapping Connect slightly
+         * before the Mac finishes repairing `adb reverse` does not permanently
+         * disable bounded recovery on that failure. Switching endpoints or
+         * explicitly disconnecting (which clears `everConnected`) starts clean.
+         */
+        fun preserveResumeEligibility(
+            previousEverConnected: Boolean,
+            previousHost: String?,
+            previousPort: Int?,
+            host: String,
+            port: Int,
+        ): Boolean = previousEverConnected && previousHost == host && previousPort == port
     }
 }

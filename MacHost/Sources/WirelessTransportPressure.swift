@@ -13,6 +13,11 @@ enum WirelessTransportPressure {
     private struct State {
         var generation: UInt64 = 0
         var wireless = false
+        /// True only for high-refresh (>60 Hz) USB sessions where
+        /// `USBAdaptiveLoadController` is active. Keeping this mirror inside
+        /// `stateLock` skips 3 redundant `USBAdaptiveLoadController` lock
+        /// acquisitions per frame on 60 Hz USB and wireless streams.
+        var usbAdaptiveActive = false
         var ready = false
         var sendsInFlight = 0
         var bytesInFlight = 0
@@ -48,14 +53,37 @@ enum WirelessTransportPressure {
             let generation = state.generation
 
             if wireless {
+                state.usbAdaptiveActive = false
                 USBAdaptiveLoadController.shared.retireCurrent()
             } else {
-                USBAdaptiveLoadController.shared.reset(
+                let effectiveMaxFPS = USBAdaptiveLoadController.shared.reset(
                     generation: generation,
                     maxFPS: configuredMaxFPS
                 )
+                state.usbAdaptiveActive = effectiveMaxFPS > 60
             }
             return generation
+        }
+    }
+
+    /// Keep the USB adaptive mirror aligned when a live session's source
+    /// ceiling changes mid-stream. Called outside `USBAdaptiveLoadController`'s
+    /// lock so the lock order never inverts.
+    static func setUSBAdaptiveActive(generation: UInt64, active: Bool) {
+        stateLock.withLock { state in
+            guard state.generation == generation, !state.wireless else { return }
+            state.usbAdaptiveActive = active
+        }
+    }
+
+    /// Whether per-frame TCP send-buffer sampling has an active consumer for
+    /// `generation` (wireless congestion gate or >60 Hz adaptive USB). 60 Hz
+    /// USB has neither, so `StreamingServer` can skip both the metadata read
+    /// and the `observeSendBuffer` lock on every frame.
+    static func needsSendBufferSampling(generation: UInt64) -> Bool {
+        stateLock.withLock { state in
+            guard state.generation == generation, state.ready else { return false }
+            return state.wireless || state.usbAdaptiveActive
         }
     }
 
@@ -75,7 +103,7 @@ enum WirelessTransportPressure {
             guard state.generation == generation, state.ready else { return nil }
             state.sendsInFlight += 1
             state.bytesInFlight += max(0, bytes)
-            return state.wireless ? nil : state.sendsInFlight
+            return state.usbAdaptiveActive ? state.sendsInFlight : nil
         }
 
         if let usbCount {
@@ -103,7 +131,7 @@ enum WirelessTransportPressure {
             guard state.generation == generation else { return nil }
             state.sendsInFlight = max(0, state.sendsInFlight - 1)
             state.bytesInFlight = max(0, state.bytesInFlight - max(0, bytes))
-            guard !state.wireless else { return nil }
+            guard state.usbAdaptiveActive else { return nil }
             let durationNs = nowNs >= sendStartedNs ? nowNs - sendStartedNs : 0
             return (durationNs, state.sendsInFlight)
         }
@@ -148,7 +176,7 @@ enum WirelessTransportPressure {
                 }
                 return false
             }
-            return true
+            return state.usbAdaptiveActive
         }
 
         if forwardToUSBLoadController {
@@ -172,6 +200,7 @@ enum WirelessTransportPressure {
             state.pauseUntilNs = 0
             state.lastAvailableSendBuffer = nil
             state.wireless = false
+            state.usbAdaptiveActive = false
             return retireUSB
         }
 

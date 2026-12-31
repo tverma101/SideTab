@@ -111,29 +111,55 @@ enum StatusDetector {
 
     static func physicalUSBClientSerial(videoPort: Int) -> String? {
         guard !wirelessModeActive, let output = adbDevicesOutput(allowCached: false) else { return nil }
-        return physicalUSBClientSerial(from: output, videoPort: videoPort) {
-            reverseListOutput(serial: $0, allowCached: false)
-        }
+        return physicalUSBClientSerial(
+            from: output,
+            videoPort: videoPort,
+            reverseList: { reverseListOutput(serial: $0, allowCached: false) },
+            hardwareSerial: { adbHardwareSerial(serial: $0) }
+        )
     }
 
     static func physicalUSBClientSerial(
-        from output: String, videoPort: Int, reverseList: (String) -> String?
+        from output: String,
+        videoPort: Int,
+        reverseList: (String) -> String?,
+        hardwareSerial: ((String) -> String?)? = nil
     ) -> String? {
         let physical = usbSerials(from: output)
         guard !physical.isEmpty else { return nil }
-        var owner: String?
+        var matching: [String] = []
         for row in output.split(whereSeparator: \.isNewline) {
             let fields = row.split(whereSeparator: \.isWhitespace)
             guard fields.count >= 2, fields[1] == "device" else { continue }
             let serial = String(fields[0])
             guard let mappings = reverseList(serial) else { return nil }
             guard reverseMappingConfigured(in: mappings, port: videoPort) else { continue }
-            guard owner == nil else { return nil }
-            owner = serial
+            matching.append(serial)
         }
-        // The Android client can stream with in-band control. Only the video
-        // port has to map, and a Wi-Fi ADB owner is not a physical USB client.
-        return owner.flatMap { physical.contains($0) ? $0 : nil }
+        guard !matching.isEmpty else { return nil }
+        if matching.count == 1 {
+            // The Android client can stream with in-band control. Only the video
+            // port has to map, and a Wi-Fi ADB owner is not a physical USB client.
+            return physical.contains(matching[0]) ? matching[0] : nil
+        }
+        // A single physical tablet attached over both USB and wireless/mDNS ADB
+        // shares one adbd daemon, so every transport reports identical reverse
+        // mappings. Collapse to its physical USB serial only if every matching
+        // transport probes cleanly and proves the same hardware serial.
+        guard let hardwareSerial else { return nil }
+        let physicalMatches = matching.filter { physical.contains($0) }
+        guard physicalMatches.count == 1 else { return nil }
+        var resolvedHardware: String?
+        for serial in matching {
+            guard let hw = hardwareSerial(serial)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !hw.isEmpty else { return nil }
+            if let existing = resolvedHardware, existing != hw {
+                return nil
+            }
+            resolvedHardware = hw
+        }
+        return physicalMatches[0]
     }
 
     /// A successful but empty list is evidence; a failed or unrecognized
@@ -244,6 +270,25 @@ enum StatusDetector {
     private static var cachedReverseListSerial: String?
     private static var lastReverseListCheck: Date = .distantPast
     private static let reverseListCacheSeconds: TimeInterval = 0.75
+
+    static func invalidateReverseListCache() {
+        cacheLock.lock()
+        cachedReverseList = ""
+        cachedReverseListSerial = nil
+        lastReverseListCheck = .distantPast
+        cacheLock.unlock()
+    }
+
+    private static func adbHardwareSerial(serial: String) -> String? {
+        guard let adbPath = adbExecutablePath(),
+              let result = ADBCommandRunner.run(
+                  adbPath,
+                  arguments: ["-s", serial, "shell", "getprop", "ro.serialno"]
+              ),
+              result.succeeded else { return nil }
+        let value = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
 
     private static func reverseListOutput(serial: String, allowCached: Bool = true) -> String? {
         cacheLock.lock()

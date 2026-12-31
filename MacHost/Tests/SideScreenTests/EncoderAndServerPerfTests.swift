@@ -833,4 +833,194 @@ final class EncoderAndServerPerfTests: XCTestCase {
         XCTAssertNotEqual(resumedEpoch, initialEpoch)
         try encodeOneFrame(encoder, width: width, height: height)
     }
+
+    // MARK: - Zero-copy EncodedFrameBuffer wire framing
+
+    func testEncodedFrameBufferWirePacketMatchesWireContract() {
+        let payload = Data([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0xAA, 0xBB])
+        var storage = Data(count: EncodedFrameBuffer.wireHeaderHeadroom)
+        storage.append(payload)
+        let baseFrame = EncodedFrameBuffer(storage: storage, payloadOffset: EncodedFrameBuffer.wireHeaderHeadroom)
+
+        XCTAssertEqual(baseFrame.payloadByteCount, payload.count)
+        XCTAssertEqual(baseFrame.payload, payload)
+        XCTAssertTrue(baseFrame.hasHeadroom(forMetadata: true))
+        XCTAssertTrue(baseFrame.hasHeadroom(forMetadata: false))
+
+        let timestampNs: UInt64 = 0x0102_0304_0506_0708
+        for isKeyframe in [false, true] {
+            for usesMetadata in [false, true] {
+                var frame = baseFrame
+                let wirePacket = frame.makeWirePacketInPlace(
+                    size: UInt32(payload.count),
+                    timestamp: timestampNs,
+                    isKeyframe: isKeyframe,
+                    usesMetadata: usesMetadata
+                )
+                var expected = Data()
+                var bigSize = UInt32(payload.count).bigEndian
+                if usesMetadata {
+                    expected.append(WireMessage.videoFrameWithMetadata)
+                    withUnsafeBytes(of: &bigSize) { expected.append(contentsOf: $0) }
+                    expected.append(isKeyframe ? 1 : 0)
+                    var bigTs = timestampNs.bigEndian
+                    withUnsafeBytes(of: &bigTs) { expected.append(contentsOf: $0) }
+                } else {
+                    expected.append(WireMessage.legacyVideoFrame)
+                    withUnsafeBytes(of: &bigSize) { expected.append(contentsOf: $0) }
+                }
+                expected.append(payload)
+                XCTAssertEqual(wirePacket, expected)
+            }
+        }
+
+        // Buffers without reserved headroom must return nil so StreamingServer
+        // uses the two-part batched fallback instead of copying.
+        var unpadded = EncodedFrameBuffer(storage: payload, payloadOffset: 0)
+        XCTAssertFalse(unpadded.hasHeadroom(forMetadata: true))
+        XCTAssertFalse(unpadded.hasHeadroom(forMetadata: false))
+        XCTAssertNil(
+            unpadded.makeWirePacketInPlace(
+                size: UInt32(payload.count),
+                timestamp: timestampNs,
+                isKeyframe: true,
+                usesMetadata: true
+            )
+        )
+    }
+
+    func testOnEncodedPacketProvidesWireHeaderHeadroom() throws {
+        let width = 640, height = 360
+        let encoder = VideoEncoder(
+            width: width,
+            height: height,
+            codec: .h264,
+            bitrateMbps: 10,
+            quality: "ultralow",
+            frameRate: 60
+        )
+        guard encoder.liveSessionEpoch != nil else {
+            throw XCTSkip("H.264 encoder session did not start")
+        }
+        guard let pixelBuffer = makePixelBuffer(width: width, height: height) else {
+            throw XCTSkip("could not create a pixel buffer")
+        }
+
+        let gotPacket = expectation(description: "received zero-copy EncodedFrameBuffer")
+        encoder.onEncodedPacket = { packet, timestampNs, isKeyframe, _ in
+            XCTAssertEqual(packet.payloadOffset, EncodedFrameBuffer.wireHeaderHeadroom)
+            XCTAssertGreaterThan(packet.payloadByteCount, 0)
+            var mutablePacket = packet
+            let wire = mutablePacket.makeWirePacketInPlace(
+                size: UInt32(packet.payloadByteCount),
+                timestamp: timestampNs,
+                isKeyframe: isKeyframe,
+                usesMetadata: true
+            )
+            XCTAssertNotNil(wire)
+            XCTAssertEqual(wire?.count, 14 + packet.payloadByteCount)
+            gotPacket.fulfill()
+        }
+        defer { encoder.onEncodedPacket = nil }
+
+        encoder.encode(
+            pixelBuffer: pixelBuffer,
+            presentationTimeStamp: CMTime(value: 1, timescale: 60)
+        )
+        wait(for: [gotPacket], timeout: 5)
+    }
+
+    func testSendBufferSamplingOnlyActiveWhenNeeded() {
+        let usbGen = WirelessTransportPressure.reset(wireless: false)
+        defer { WirelessTransportPressure.retire(generation: usbGen) }
+        XCTAssertFalse(WirelessTransportPressure.needsSendBufferSampling(generation: usbGen))
+
+        WirelessTransportPressure.setReady(generation: usbGen)
+        WirelessTransportPressure.setUSBAdaptiveActive(generation: usbGen, active: false)
+        XCTAssertFalse(WirelessTransportPressure.needsSendBufferSampling(generation: usbGen))
+
+        WirelessTransportPressure.setUSBAdaptiveActive(generation: usbGen, active: true)
+        XCTAssertTrue(WirelessTransportPressure.needsSendBufferSampling(generation: usbGen))
+
+        let wifiGen = WirelessTransportPressure.reset(wireless: true)
+        defer { WirelessTransportPressure.retire(generation: wifiGen) }
+        XCTAssertFalse(WirelessTransportPressure.needsSendBufferSampling(generation: usbGen))
+        XCTAssertFalse(WirelessTransportPressure.needsSendBufferSampling(generation: wifiGen))
+        WirelessTransportPressure.setReady(generation: wifiGen)
+        XCTAssertTrue(WirelessTransportPressure.needsSendBufferSampling(generation: wifiGen))
+    }
+
+    func testEncodedFrameHandoffPreservesPointerIdentityAcrossAsyncQueue() {
+        let payloadSize = 64 * 1024
+        var storage = Data(count: EncodedFrameBuffer.wireHeaderHeadroom + payloadSize)
+        storage[EncodedFrameBuffer.wireHeaderHeadroom] = 0x42
+        let originalPtr = storage.withUnsafeBytes { Int(bitPattern: $0.baseAddress) }
+        XCTAssertNotEqual(originalPtr, 0)
+
+        let handoff = EncodedFrameHandoff(
+            EncodedFrameBuffer(storage: storage, payloadOffset: EncodedFrameBuffer.wireHeaderHeadroom)
+        )
+        // Release the caller's copy so the handoff box owns the sole reference,
+        // matching VideoEncoder -> StreamingServer.sendPacket.
+        storage = Data()
+
+        let queue = DispatchQueue(label: "EncodedFrameHandoffTest")
+        let done = expectation(description: "async wire framing completed zero-copy")
+        queue.async {
+            guard var owned = handoff.take() else {
+                XCTFail("expected frame from handoff")
+                done.fulfill()
+                return
+            }
+            XCTAssertNil(handoff.take(), "move-once handoff must return nil on second take")
+            let wire = owned.makeWirePacketInPlace(
+                size: UInt32(payloadSize),
+                timestamp: 123_456,
+                isKeyframe: true,
+                usesMetadata: true
+            )
+            let wirePtr = wire?.withUnsafeBytes { Int(bitPattern: $0.baseAddress) }
+            XCTAssertEqual(
+                wirePtr,
+                originalPtr,
+                "in-place wire framing after move-once handoff must not trigger Data COW reallocation"
+            )
+            XCTAssertEqual(wire?.first, WireMessage.videoFrameWithMetadata)
+            XCTAssertEqual(wire?[14], 0x42)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+    }
+
+    func testEncodedFrameBufferSupportsNonZeroStartIndexSlice() {
+        var backing = Data([0xEE, 0xFF, 0xDD, 0xCC])
+        backing.append(Data(count: EncodedFrameBuffer.wireHeaderHeadroom))
+        let payload = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0x99])
+        backing.append(payload)
+        let slice = backing[4..<backing.endIndex]
+        XCTAssertEqual(slice.startIndex, 4)
+
+        var frame = EncodedFrameBuffer(storage: slice, payloadOffset: EncodedFrameBuffer.wireHeaderHeadroom)
+        XCTAssertEqual(frame.payload, payload)
+
+        let legacyWire = frame.makeWirePacketInPlace(
+            size: UInt32(payload.count),
+            timestamp: 99,
+            isKeyframe: false,
+            usesMetadata: false
+        )
+        XCTAssertEqual(legacyWire?.count, 5 + payload.count)
+        XCTAssertEqual(legacyWire?.first, WireMessage.legacyVideoFrame)
+        XCTAssertEqual(legacyWire?.suffix(payload.count), payload)
+
+        let metadataWire = frame.makeWirePacketInPlace(
+            size: UInt32(payload.count),
+            timestamp: 99,
+            isKeyframe: true,
+            usesMetadata: true
+        )
+        XCTAssertEqual(metadataWire?.count, 14 + payload.count)
+        XCTAssertEqual(metadataWire?.first, WireMessage.videoFrameWithMetadata)
+        XCTAssertEqual(metadataWire?.suffix(payload.count), payload)
+    }
 }

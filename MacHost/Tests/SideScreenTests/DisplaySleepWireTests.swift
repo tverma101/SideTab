@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 import XCTest
 @testable import SideScreen
 
@@ -286,6 +287,89 @@ final class DisplaySleepWireTests: XCTestCase {
         defer { replacement.cancel() }
         _ = try await receive(13, from: replacement)
         XCTAssertTrue(server.currentSessionSnapshot().live)
+    }
+
+    func testCoalescedCapabilityPreamblePublishesSingleDisplayConfigWithMetadata() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let codecNegotiations = OSAllocatedUnfairLock(initialState: 0)
+        let connected = expectation(description: "client connected")
+        server.onCodecNegotiated = { _ in
+            codecNegotiations.withLock { $0 += 1 }
+        }
+        server.onClientConnected = { _ in
+            connected.fulfill()
+        }
+        server.start()
+        defer { server.stop() }
+
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+
+        // Exact 8-byte preamble Android sends in one TCP write:
+        // hostIdle (16), decoderLimits 8192x8192 (15 + 4 bytes), stylus (12), metadata (8).
+        let preamble = Data([
+            WireMessage.clientSupportsHostIdle,
+            WireMessage.clientDecoderLimits, 0xC0, 0x80, 0xC0, 0x80,
+            WireMessage.clientSupportsStylus,
+            WireMessage.clientSupportsFrameMetadata,
+        ])
+        client.send(content: preamble, completion: .contentProcessed { _ in })
+
+        // Expect: stylus ack (1B) + a single displayConfig (13B).
+        let startup = try await receive(1 + 13, from: client)
+        XCTAssertEqual(startup[0], WireMessage.serverSupportsStylus)
+        XCTAssertEqual(startup[1], WireMessage.displayConfig)
+
+        // Follow with a ping; receiving pong immediately proves no duplicate
+        // displayConfig was emitted after the first startup publish.
+        let ping = Data([WireMessage.ping, 1, 2, 3, 4, 5, 6, 7, 8])
+        client.send(content: ping, completion: .contentProcessed { _ in })
+        let pong = try await receive(9, from: client)
+        XCTAssertEqual(pong[0], WireMessage.pong)
+        XCTAssertEqual(Array(pong[1..<9]), [1, 2, 3, 4, 5, 6, 7, 8])
+        await fulfillment(of: [connected], timeout: 2)
+        XCTAssertEqual(codecNegotiations.withLock { $0 }, 1)
+
+        let generation = WirelessTransportPressure.currentGeneration
+        server.sendFrame(Data([0xAA]), timestamp: 1234, isKeyframe: true, transportGeneration: generation)
+        // Metadata frame header: 1B type (6) + 4B size + 1B flags + 8B timestamp + 1B payload = 15B.
+        let frame = try await receive(15, from: client)
+        XCTAssertEqual(frame[0], WireMessage.videoFrameWithMetadata)
+        XCTAssertEqual(frame[14], 0xAA)
+    }
+
+    func testCoalescedAvcOnlyPreambleNegotiatesH264Once() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let negotiated = OSAllocatedUnfairLock<[StreamCodec]>(initialState: [])
+        server.onCodecNegotiated = { codec in
+            negotiated.withLock { $0.append(codec) }
+        }
+        server.start()
+        defer { server.stop() }
+
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+
+        let preamble = Data([
+            WireMessage.clientSupportsHostIdle,
+            WireMessage.clientAvcOnly,
+            WireMessage.clientDecoderLimits, 0xC0, 0x80, 0xC0, 0x80,
+            WireMessage.clientSupportsFrameMetadata,
+        ])
+        client.send(content: preamble, completion: .contentProcessed { _ in })
+
+        // Expect: codecSelected(H.264) (2B) + a single displayConfig (13B).
+        let startup = try await receive(2 + 13, from: client)
+        XCTAssertEqual(startup[0], WireMessage.codecSelected)
+        XCTAssertEqual(startup[1], StreamCodec.h264.wireId)
+        XCTAssertEqual(startup[2], WireMessage.displayConfig)
+
+        let ping = Data([WireMessage.ping, 9, 8, 7, 6, 5, 4, 3, 2])
+        client.send(content: ping, completion: .contentProcessed { _ in })
+        let pong = try await receive(9, from: client)
+        XCTAssertEqual(pong[0], WireMessage.pong)
+        XCTAssertEqual(Array(pong[1..<9]), [9, 8, 7, 6, 5, 4, 3, 2])
+        XCTAssertEqual(negotiated.withLock { $0 }, [.h264])
     }
 
     private func touchPacket(x: Float) -> Data {

@@ -518,6 +518,35 @@ final class SettingsWindowDetachTests: XCTestCase {
         controller.detachHostingViewIfNeeded()
         XCTAssertEqual(hiddenCount, 2)
     }
+
+    @MainActor
+    func testDeminiaturizeReFiresOnWindowPresentedWhileHostingViewAttached() {
+        let suite = "SettingsWindowDeminiaturizeTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DisplaySettings(defaults: defaults, keyPrefix: "SideScreenTest_")
+        let controller = SettingsWindowController(
+            settings: settings,
+            runtime: DisplayRuntimeState(),
+            performance: DisplayPerformanceState()
+        )
+        var presentedCount = 0
+        controller.onWindowPresented = { presentedCount += 1 }
+
+        // Before attach, deminiaturize must not claim the window is presented.
+        if let window = controller.window {
+            controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        }
+        XCTAssertEqual(presentedCount, 0)
+
+        controller.attachHostingViewIfNeeded()
+        if let window = controller.window {
+            controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        }
+        XCTAssertEqual(presentedCount, 1)
+
+        controller.detachHostingViewIfNeeded()
+    }
 }
 
 // MARK: - WirelessSectionModel pairing-token cache
@@ -667,6 +696,28 @@ final class AppDelegateTimerLifecycleTests: XCTestCase {
         app.updateStatusRefreshTimer()
         XCTAssertNil(app.usbReplugRecoveryUntil)
         XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 10, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testUSBDisconnectRecoveryArmsTwoSecondTimerForHiddenUSBHostOnly() {
+        let app = AppDelegate()
+        defer { app.stopStatusRefreshTimerIfNeeded() }
+        app.settings.connectionMode = .usb
+        app.runtime.isRunning = true
+        app.updateStatusRefreshTimer()
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 10, accuracy: 0.001)
+
+        app.beginUSBDisconnectRecovery(refreshImmediately: false)
+        XCTAssertNotNil(app.usbReplugRecoveryUntil)
+        XCTAssertEqual(app.statusRefreshTimer?.timeInterval ?? 0, 2, accuracy: 0.001)
+
+        // Wireless mode must ignore USB disconnect recovery and keep zero timer.
+        app.usbReplugRecoveryUntil = nil
+        app.settings.connectionMode = .wireless
+        app.updateStatusRefreshTimer()
+        app.beginUSBDisconnectRecovery(refreshImmediately: false)
+        XCTAssertNil(app.usbReplugRecoveryUntil)
+        XCTAssertNil(app.statusRefreshTimer)
     }
 
     func testPerformanceRoundingToTenths() {

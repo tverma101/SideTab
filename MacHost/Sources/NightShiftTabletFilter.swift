@@ -656,28 +656,33 @@ final class NightShiftTabletFilter {
     /// Restore every visible snapshot except the active physical client. This
     /// is used both for ownership transfer and conditional grace expiry. A
     /// missing/unreachable device simply keeps its snapshot for the retry.
+    /// Stops probing as soon as all pending snapshot serials have been handled
+    /// so unreachable secondary ADB transports (e.g. stale Wi-Fi/mDNS rows for
+    /// a tablet already restored over USB) cannot stall teardown.
     private func restoreSnapshots(except activeHardwareSerial: String?) {
-        for (serial, probe) in eligibleTabletsForRelease() {
-            guard probe.serialNumber != activeHardwareSerial else { continue }
-            restore(serial, probe: probe)
+        var remaining = Set(snapshots.serialNumbers)
+        if let activeHardwareSerial {
+            remaining.remove(activeHardwareSerial)
         }
-    }
-
-    private func probedTablets(
-        _ transports: [EyeComfortPlan.ReadyTransport]
-    ) -> [(serial: String, probe: EyeComfortPlan.Probe)] {
+        guard !remaining.isEmpty else { return }
+        guard let transports = adbTransports() else { return }
+        var foundEligible = false
         var seen = Set<String>()
-        var tablets: [(String, EyeComfortPlan.Probe)] = []
         for transport in transports {
+            guard !remaining.isEmpty else { break }
             let serial = transport.serial
             guard let raw = shell(serial, EyeComfortPlan.probeScript),
                   let probe = EyeComfortPlan.parseProbe(raw),
                   probe.hasSideTab, probe.settings != nil,
                   seen.insert(probe.serialNumber).inserted
             else { continue }
-            tablets.append((serial, probe))
+            foundEligible = true
+            guard remaining.remove(probe.serialNumber) != nil else { continue }
+            restore(serial, probe: probe)
         }
-        return tablets
+        if !foundEligible {
+            noteSkip("no adb tablet with SideTab and Eye comfort shield")
+        }
     }
 
     private func adbTransports() -> [EyeComfortPlan.ReadyTransport]? {
@@ -729,27 +734,43 @@ final class NightShiftTabletFilter {
             }
             scopeDescription = "matching wireless client \(clientHost) model \(deviceModel)"
         }
-        guard candidates.count == 1 else {
-            noteSkip(candidates.isEmpty
-                ? "no adb transport \(scopeDescription)"
-                : "multiple adb transports \(scopeDescription); client identity ambiguous")
+        guard !candidates.isEmpty else {
+            noteSkip("no adb transport \(scopeDescription)")
             return nil
         }
-        let transport = candidates[0]
-        guard let raw = shell(transport.serial, EyeComfortPlan.probeScript),
-              let probe = EyeComfortPlan.parseProbe(raw)
-        else {
-            noteSkip("could not probe the connected client's adb hardware serial")
-            return nil
+        if candidates.count == 1 {
+            let transport = candidates[0]
+            guard let raw = shell(transport.serial, EyeComfortPlan.probeScript),
+                  let probe = EyeComfortPlan.parseProbe(raw)
+            else {
+                noteSkip("could not probe the connected client's adb hardware serial")
+                return nil
+            }
+            return ClientIdentity(transportSerial: transport.serial, probe: probe)
         }
-        return ClientIdentity(transportSerial: transport.serial, probe: probe)
-    }
-
-    private func eligibleTabletsForRelease() -> [(serial: String, probe: EyeComfortPlan.Probe)] {
-        guard let transports = adbTransports() else { return [] }
-        let tablets = probedTablets(transports)
-        if tablets.isEmpty { noteSkip("no adb tablet with SideTab and Eye comfort shield") }
-        return tablets
+        // Multiple transports matched the scope (e.g. USB + TCP/mDNS ADB for
+        // the same tablet, which share one adbd reverse table). Collapse to the
+        // first candidate (USB-first via `readyTransports`) only if every
+        // candidate probes cleanly and reports the exact same hardware serial;
+        // any failed probe or distinct second device stays fail-closed.
+        var preferred: ClientIdentity?
+        for transport in candidates {
+            guard let raw = shell(transport.serial, EyeComfortPlan.probeScript),
+                  let probe = EyeComfortPlan.parseProbe(raw)
+            else {
+                noteSkip("multiple adb transports \(scopeDescription); client identity ambiguous")
+                return nil
+            }
+            if let existing = preferred {
+                guard existing.hardwareSerial == probe.serialNumber else {
+                    noteSkip("multiple adb transports \(scopeDescription); client identity ambiguous")
+                    return nil
+                }
+            } else {
+                preferred = ClientIdentity(transportSerial: transport.serial, probe: probe)
+            }
+        }
+        return preferred
     }
 
     private func show(_ target: NightShiftTarget, on serial: String, probe: EyeComfortPlan.Probe) -> Bool {

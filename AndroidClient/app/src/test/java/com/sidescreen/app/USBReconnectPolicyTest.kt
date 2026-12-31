@@ -202,4 +202,57 @@ class USBReconnectPolicyTest {
         policy.noteCableState(configured = true, eligible = true)
         assertFalse(policy.rearmAfterReplug())
     }
+
+    @Test
+    fun `manual retry to the same previously connected endpoint preserves resume eligibility`() {
+        assertTrue(
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = true,
+                previousHost = "127.0.0.1",
+                previousPort = 54321,
+                host = "127.0.0.1",
+                port = 54321,
+            ),
+        )
+    }
+
+    @Test
+    fun `manual connect to a different endpoint or without prior live session starts clean`() {
+        assertFalse(
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = false,
+                previousHost = "127.0.0.1",
+                previousPort = 54321,
+                host = "127.0.0.1",
+                port = 54321,
+            ),
+        )
+        assertFalse(
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = true,
+                previousHost = "127.0.0.1",
+                previousPort = 54321,
+                host = "127.0.0.1",
+                port = 54322,
+            ),
+        )
+        assertFalse(
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = true,
+                previousHost = "127.0.0.1",
+                previousPort = 54321,
+                host = "::1",
+                port = 54321,
+            ),
+        )
+        assertFalse(
+            USBReconnectPolicy.preserveResumeEligibility(
+                previousEverConnected = false,
+                previousHost = null,
+                previousPort = null,
+                host = "127.0.0.1",
+                port = 54321,
+            ),
+        )
+    }
 }

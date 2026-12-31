@@ -278,7 +278,10 @@ final class NightShiftMirror {
         self.filter = filter
         self.isEnabled = isEnabled
         self.releaseGrace = releaseGrace
-        monitor.onChange = { [weak filter] target in filter?.show(target) }
+        monitor.onChange = { [weak self] target in
+            guard let self, self.clientIsConnected else { return }
+            self.filter.show(target)
+        }
         // A crash or a quit that timed out can leave a tablet overridden.
         // Try immediately from launch, even with the mirror opted out, then
         // keep a slow retry alive until the hand-back succeeds.
@@ -448,7 +451,7 @@ final class NightShiftMirror {
         guard reconciliationTimer == nil else { return }
         let t = Timer(timeInterval: Self.reconciliationInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isMirroring else { return }
+                guard let self, self.isMirroring, self.clientIsConnected else { return }
                 if self.filter.needsReconciliation { self.monitor.reconcile() }
                 // Ownership transfer can leave an unreachable prior tablet
                 // pending. Unlike the active tablet's own snapshot, foreign

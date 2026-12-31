@@ -9,9 +9,8 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.Surface
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 
 private fun diagLog(msg: String) = DiagLog.log("VD", msg)
 
@@ -258,17 +257,9 @@ class VideoDecoder(
         }
     }
 
-    // The callback is asynchronous and can finish after release() starts. Keep
-    // the codec generation with every index so a recreated decoder can never
-    // consume a stale index from its predecessor.
-    private data class InputBufferRef(
-        val generation: Long,
-        val index: Int,
-    )
-
     // Available input buffers — fed by onInputBufferAvailable callback.
-    private val availableInputBuffers = LinkedBlockingQueue<InputBufferRef>()
-    @Volatile private var decoderGeneration = 0L
+    private val availableInputBuffers = GenerationInputBufferQueue()
+    private val decoderGeneration = AtomicLong(0L)
 
     init {
         setupDecoder()
@@ -307,8 +298,8 @@ class VideoDecoder(
 
     @Synchronized
     private fun setupDecoder() {
-        val generation = decoderGeneration + 1L
-        decoderGeneration = generation
+        val generation = decoderGeneration.incrementAndGet()
+        availableInputBuffers.reset(generation)
         // A rebuild starts a fresh one-shot failure report, fresh watchdog,
         // and clean frame counters; nothing may carry over from the prior codec.
         failureSink.reset()
@@ -352,8 +343,8 @@ class VideoDecoder(
                     codec: MediaCodec,
                     index: Int,
                 ) {
-                    if (decoderGeneration == generation) {
-                        availableInputBuffers.offer(InputBufferRef(generation, index))
+                    if (decoderGeneration.get() == generation) {
+                        availableInputBuffers.offer(generation, index)
                     }
                 }
 
@@ -369,7 +360,7 @@ class VideoDecoder(
                     codec: MediaCodec,
                     e: MediaCodec.CodecException,
                 ) {
-                    if (decoderGeneration != generation || decoder !== codec) return
+                    if (decoderGeneration.get() != generation || decoder !== codec) return
                     diagLog("Codec error: ${e.diagnosticInfo}")
                     Log.e(TAG, "Codec error: ${e.diagnosticInfo}", e)
                     // A codec that reports an internal error does not resume on
@@ -379,14 +370,14 @@ class VideoDecoder(
                     // with a sticky CodecException. Asking for a keyframe cannot
                     // revive it, so report the failure and let the owner build a
                     // replacement instead of feeding a dead codec forever.
-                    signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.diagnosticInfo))
+                    signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.diagnosticInfo), generation)
                 }
 
                 override fun onOutputFormatChanged(
                     codec: MediaCodec,
                     format: MediaFormat,
                 ) {
-                    if (decoderGeneration != generation || decoder !== codec) return
+                    if (decoderGeneration.get() != generation || decoder !== codec) return
                     diagLog("Output format changed: $format")
                     runCatching {
                         val w = format.getInteger(MediaFormat.KEY_WIDTH)
@@ -523,9 +514,13 @@ class VideoDecoder(
             // executing — isReady gates frame callers on codecStarted.
             isRunning = true
             codec.start()
-            codecStarted = true
-            initializingCodec = null
-            decoder = codec
+            synchronized(codecAccessLock) {
+                if (decoderGeneration.get() == generation) {
+                    codecStarted = true
+                    initializingCodec = null
+                    decoder = codec
+                }
+            }
             diagLog {
                 "Decoder started: ${currentWidth}x$currentHeight, target=${decoderTargetRate.toInt()}fps " +
                     "panel=${"%.1f".format(panelRefreshRate)}Hz, " +
@@ -533,13 +528,16 @@ class VideoDecoder(
                     "surface=$surface, valid=${surface.isValid}"
             }
         } catch (failure: Throwable) {
-            isRunning = false
-            codecStarted = false
-            decoderGeneration += 1L
-            availableInputBuffers.clear()
-            val codec = decoder ?: initializingCodec
-            decoder = null
-            initializingCodec = null
+            val nextGeneration = decoderGeneration.incrementAndGet()
+            val codec: MediaCodec?
+            synchronized(codecAccessLock) {
+                isRunning = false
+                codecStarted = false
+                codec = decoder ?: initializingCodec
+                decoder = null
+                initializingCodec = null
+            }
+            availableInputBuffers.reset(nextGeneration)
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             thread.quitSafely()
@@ -619,13 +617,13 @@ class VideoDecoder(
                     "dropped=${droppedFrames.get()}, availBufs=${availableInputBuffers.size}"
             }
         }
-        val generation = decoderGeneration
+        val generation = decoderGeneration.get()
         val codec =
             decoder ?: run {
                 diagLog("decoder is null in decode()")
                 return
             }
-        if (!isRunning || generation != decoderGeneration) return
+        if (!isRunning || generation != decoderGeneration.get()) return
 
         if (needsKeyframe && !isKeyframe) {
             dropFrame(
@@ -634,7 +632,7 @@ class VideoDecoder(
                 waitForKeyframe = true,
                 // Avoid asking the host for a large refresh while the wired
                 // decoder still has no input slot to accept it.
-                requestRefresh = wireless || availableInputBuffers.any { it.generation == generation },
+                requestRefresh = wireless || availableInputBuffers.hasAvailable(generation),
             )
             // Waiting for an IDR looks like silence but is a normal state: the
             // host may take a few hundred ms to answer a forced keyframe, and
@@ -643,8 +641,9 @@ class VideoDecoder(
             // wedge, so the watchdog runs here too — it is inert until real
             // feed pressure has accumulated, which is what stops a decoder that
             // is merely waiting for its next keyframe from being torn down.
-            feedPressure.onFeedAttempt(watchdogNowMs())
-            evaluateNoOutputWatchdog()
+            val attemptMs = watchdogNowMs()
+            feedPressure.onFeedAttempt(attemptMs)
+            evaluateNoOutputWatchdog(attemptMs, generation)
             return
         }
 
@@ -652,17 +651,21 @@ class VideoDecoder(
         // its input slots after a large keyframe; Wi-Fi keeps its latency bound.
         val inputWaitMs = if (wireless) WIRELESS_INPUT_BUFFER_WAIT_MS else WIRED_INPUT_BUFFER_WAIT_MS
         val index = pollInputBuffer(generation, inputWaitMs)
-        val stillCurrent = isRunning && generation == decoderGeneration && decoder === codec
+        val stillCurrent = isRunning && generation == decoderGeneration.get() && decoder === codec
         if (!stillCurrent) return
         if (Thread.currentThread().isInterrupted) {
             DecoderRecoveryPolicy.polledInputAction(
                 stillCurrent = true,
                 interrupted = true,
-                returnSlot = { index?.let { returnInputSlot(codec, it, frameTimestamp) } },
+                returnSlot = {
+                    if (index != GenerationInputBufferQueue.NO_BUFFER) {
+                        returnInputSlot(codec, index, frameTimestamp)
+                    }
+                },
             )
             return
         }
-        if (index == null) {
+        if (index == GenerationInputBufferQueue.NO_BUFFER) {
             // This is genuine decoder pressure, not the callback race above.
             // Do not feed later P-frames against a missing reference: that is
             // the visible cursor tear/glitch. Pause until the requested IDR.
@@ -681,9 +684,10 @@ class VideoDecoder(
             // attempt from here on fails the same way, so the watchdog has to be
             // evaluated here as well. With no prior feed pressure this is inert,
             // which is what keeps an idle or still-warming decoder healthy.
-            feedPressure.onFeedAttempt(watchdogNowMs())
+            val timeoutMs = watchdogNowMs()
+            feedPressure.onFeedAttempt(timeoutMs)
             feedPressure.onInputWaitTimeout()
-            evaluateNoOutputWatchdog()
+            evaluateNoOutputWatchdog(timeoutMs, generation)
             return
         }
 
@@ -691,46 +695,37 @@ class VideoDecoder(
     }
 
     /**
-     * Wait for an input buffer from this decoder generation only. Old
-     * MediaCodec callbacks may still enqueue after release(), so silently
-     * discard those references while preserving the bounded wait budget.
+     * Wait for an input buffer from this decoder generation only. Fast path
+     * avoids clock reads and blocking when an input slot is already queued;
+     * resets wake waiting callers immediately on release or rebuild.
      */
-    private fun pollInputBuffer(generation: Long, waitMs: Long): Int? {
-        var deadlineNs = Long.MIN_VALUE
-        while (isRunning && decoderGeneration == generation) {
-            val ref = availableInputBuffers.poll()
-            if (ref != null) {
-                if (ref.generation == generation && decoderGeneration == generation) {
-                    return ref.index
-                }
-                continue
-            }
-            val waitStartedNs = System.nanoTime()
-            if (deadlineNs == Long.MIN_VALUE) {
-                deadlineNs = waitStartedNs + waitMs * 1_000_000L
-            }
-            val remainingNs = deadlineNs - waitStartedNs
-            if (remainingNs <= 0L) return null
-            val waitedRef =
-                try {
-                    availableInputBuffers.poll(remainingNs, TimeUnit.NANOSECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return null
-                } finally {
-                    val waitedNs = System.nanoTime() - waitStartedNs
-                    inputBufferWaitCount.incrementAndGet()
-                    inputBufferWaitSumNs.addAndGet(waitedNs)
-                    inputBufferWaitMaxNs.accumulateAndGet(waitedNs) { current, candidate ->
-                        if (candidate > current) candidate else current
-                    }
-                }
-            if (waitedRef == null) return null
-            if (waitedRef.generation == generation && decoderGeneration == generation) {
-                return waitedRef.index
+    private fun pollInputBuffer(
+        generation: Long,
+        waitMs: Long,
+    ): Int {
+        if (!isRunning || decoderGeneration.get() != generation) {
+            return GenerationInputBufferQueue.NO_BUFFER
+        }
+        val immediate = availableInputBuffers.pollNow(generation)
+        if (immediate != GenerationInputBufferQueue.NO_BUFFER) {
+            return immediate
+        }
+        if (waitMs <= 0L) return GenerationInputBufferQueue.NO_BUFFER
+
+        val waitStartedNs = System.nanoTime()
+        return try {
+            availableInputBuffers.pollAwait(generation, waitMs * 1_000_000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            GenerationInputBufferQueue.NO_BUFFER
+        } finally {
+            val waitedNs = System.nanoTime() - waitStartedNs
+            inputBufferWaitCount.incrementAndGet()
+            inputBufferWaitSumNs.addAndGet(waitedNs)
+            inputBufferWaitMaxNs.accumulateAndGet(waitedNs) { current, candidate ->
+                if (candidate > current) candidate else current
             }
         }
-        return null
     }
 
     private fun queueFrame(
@@ -746,9 +741,10 @@ class VideoDecoder(
         var oversizeCapacity = -1
         var nullInputBuffer = false
         var failedException: Exception? = null
+        var fedAtMs = 0L
 
         synchronized(codecAccessLock) {
-            if (!isRunning || decoderGeneration != generation || decoder !== codec) return
+            if (!isRunning || decoderGeneration.get() != generation || decoder !== codec) return
             try {
                 val inputBuffer = codec.getInputBuffer(index)
                 if (inputBuffer == null) {
@@ -758,8 +754,8 @@ class VideoDecoder(
                     return@synchronized
                 }
                 val capacity = inputBuffer.capacity()
-                // One monotonic read serves both watchdog stamps for this frame.
-                val fedAtMs = watchdogNowMs()
+                // One monotonic read serves feed tracking and watchdog evaluation.
+                fedAtMs = watchdogNowMs()
                 feedPressure.onFeedAttempt(fedAtMs)
                 if (DecoderRecoveryPolicy.inputFrameAction(frameSize, capacity) ==
                     DecoderRecoveryPolicy.InputFrameAction.REJECT
@@ -808,6 +804,7 @@ class VideoDecoder(
                     height = currentHeight,
                     returnSlot = {},
                 ),
+                generation,
             )
             return
         }
@@ -815,12 +812,12 @@ class VideoDecoder(
         if (err != null) {
             // A concurrent release() or updateResolution() retires this generation;
             // do not let its expected IllegalStateException kill the replacement.
-            if (!isRunning || decoderGeneration != generation || decoder !== codec) return
+            if (!isRunning || decoderGeneration.get() != generation || decoder !== codec) return
             needsKeyframe = true
             requestKeyframe("queue input failed")
             Log.e(TAG, "decode direct feed error", err)
             if (err is IllegalStateException) {
-                signalFailure(DecoderRecoveryPolicy.codecErrorReason(err.message))
+                signalFailure(DecoderRecoveryPolicy.codecErrorReason(err.message), generation)
             }
             return
         }
@@ -829,7 +826,7 @@ class VideoDecoder(
             diagLog("Decoder stalled: $queuedInputCount frames queued, none out")
             onDecoderStalled?.invoke()
         }
-        evaluateNoOutputWatchdog()
+        evaluateNoOutputWatchdog(fedAtMs, generation)
     }
 
     /**
@@ -877,12 +874,24 @@ class VideoDecoder(
      * [onDecoderFailure] is delivered as soon as it attaches rather than being
      * consumed with nowhere to go.
      */
-    private fun signalFailure(reason: String) {
-        if (failureSink.hasReported) return
-        codecStarted = false
-        isRunning = false
-        decoderGeneration += 1L
-        availableInputBuffers.clear()
+    private fun signalFailure(
+        reason: String,
+        expectedGeneration: Long,
+    ) {
+        val nextGeneration = expectedGeneration + 1L
+        val advanced =
+            synchronized(codecAccessLock) {
+                if (!decoderGeneration.compareAndSet(expectedGeneration, nextGeneration)) {
+                    false
+                } else {
+                    codecStarted = false
+                    isRunning = false
+                    true
+                }
+            }
+        if (!advanced) return
+        availableInputBuffers.reset(nextGeneration)
+        if (decoderGeneration.get() != nextGeneration || failureSink.hasReported) return
         diagLog("Decoder failure: $reason")
         runCatching { failureSink.report(reason) }
             .onFailure { Log.e(TAG, "decoder failure callback failed", it) }
@@ -897,15 +906,18 @@ class VideoDecoder(
      * alike, because a codec that has spent its input slots never reaches the
      * success path again.
      */
-    private fun evaluateNoOutputWatchdog() {
-        if (failureSink.hasReported) return
+    private fun evaluateNoOutputWatchdog(
+        nowMs: Long = watchdogNowMs(),
+        generation: Long = decoderGeneration.get(),
+    ) {
+        if (failureSink.hasReported || decoderGeneration.get() != generation) return
         val fed = feedPressure.fedSinceOutput.get()
         val attempts = feedPressure.attemptsSinceOutput.get()
         val timeouts = feedPressure.inputWaitTimeouts.get()
         val lastOutput = feedPressure.lastOutputAtMs.get()
         val firstDemand = feedPressure.firstFedAtMs.get()
         if (firstDemand <= 0L) return
-        val msSinceOutput = DecoderRecoveryPolicy.outputSilenceMs(watchdogNowMs(), lastOutput, firstDemand)
+        val msSinceOutput = DecoderRecoveryPolicy.outputSilenceMs(nowMs, lastOutput, firstDemand)
         if (DecoderRecoveryPolicy.shouldReportNoOutput(
                 inputFramesSinceOutput = fed,
                 feedAttemptsSinceOutput = attempts,
@@ -919,7 +931,7 @@ class VideoDecoder(
                     "idle=${msSinceOutput}ms"
             }
             if (feedPressure.lastOutputAtMs.get() == lastOutput) {
-                signalFailure(DecoderRecoveryPolicy.noOutputReason(fed, msSinceOutput))
+                signalFailure(DecoderRecoveryPolicy.noOutputReason(fed, msSinceOutput), generation)
             }
         }
     }
@@ -967,7 +979,7 @@ class VideoDecoder(
         info: MediaCodec.BufferInfo,
         generation: Long,
     ) {
-        if (generation != decoderGeneration || !isRunning || decoder !== codec) {
+        if (generation != decoderGeneration.get() || !isRunning || decoder !== codec) {
             runCatching { codec.releaseOutputBuffer(index, false) }
             return
         }
@@ -1016,8 +1028,9 @@ class VideoDecoder(
                     }
                 }
                 codec.releaseOutputBuffer(index, false)
-                feedPressure.onOutputDecoded(watchdogNowMs())
-                updateStats()
+                val outputNowMs = watchdogNowMs()
+                feedPressure.onOutputDecoded(outputNowMs)
+                updateStats(outputNowMs)
                 return
             }
 
@@ -1034,8 +1047,9 @@ class VideoDecoder(
                         null
                     }
                 if (sink != null && img != null) {
-                    feedPressure.onOutputDecoded(watchdogNowMs())
-                    updateStats()
+                    val outputNowMs = watchdogNowMs()
+                    feedPressure.onOutputDecoded(outputNowMs)
+                    updateStats(outputNowMs)
                     sink(img) {
                         try {
                             codec.releaseOutputBuffer(index, false)
@@ -1057,9 +1071,10 @@ class VideoDecoder(
             }
 
             codec.releaseOutputBuffer(index, true)
-            feedPressure.onOutputDecoded(watchdogNowMs())
+            val outputNowMs = watchdogNowMs()
+            feedPressure.onOutputDecoded(outputNowMs)
             onFrameRendered?.invoke()
-            updateStats()
+            updateStats(outputNowMs)
         } catch (e: Exception) {
             Log.e(TAG, "releaseOutputBuffer failed", e)
             try {
@@ -1068,8 +1083,8 @@ class VideoDecoder(
             }
             // An abandoned surface or faulted codec throws IllegalStateException
             // on render. Report it so recovery rebuilds instead of staying black.
-            if (e is IllegalStateException && generation == decoderGeneration && isRunning && decoder === codec) {
-                signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.message))
+            if (e is IllegalStateException && generation == decoderGeneration.get() && isRunning && decoder === codec) {
+                signalFailure(DecoderRecoveryPolicy.codecErrorReason(e.message), generation)
             }
         }
     }
@@ -1105,13 +1120,12 @@ class VideoDecoder(
         latencyMaxNs = 0
     }
 
-    private fun updateStats() {
-        val now = SystemClock.elapsedRealtime()
-        val elapsed = now - lastStatsTime
+    private fun updateStats(nowMs: Long = watchdogNowMs()) {
+        val elapsed = nowMs - lastStatsTime
         if (elapsed >= 1000) {
             droppedFrames.set(0L)
             staleOutputDrops = 0L
-            lastStatsTime = now
+            lastStatsTime = nowMs
         }
     }
 
@@ -1129,18 +1143,18 @@ class VideoDecoder(
      */
     @Synchronized
     private fun releaseCodec(detachFailureCallback: Boolean) {
-        isRunning = false
-        codecStarted = false
-        decoderGeneration += 1L
-        availableInputBuffers.clear()
+        val nextGeneration = decoderGeneration.incrementAndGet()
         val activeCodec: MediaCodec?
         val pendingCodec: MediaCodec?
         synchronized(codecAccessLock) {
+            isRunning = false
+            codecStarted = false
             activeCodec = decoder
             pendingCodec = initializingCodec
             decoder = null
             initializingCodec = null
         }
+        availableInputBuffers.reset(nextGeneration)
         // Stop/release outside codecAccessLock: once decoder is null no new
         // queueFrame can use the codec, and holding the lock across stop()
         // would block the socket thread while MediaCodec waits on callbacks.
@@ -1239,5 +1253,147 @@ class VideoDecoder(
 
         /** Surface output is the default whenever CfL buffer mode is off. */
         internal fun usesSurfaceOutput(bufferOutput: Boolean): Boolean = !bufferOutput
+    }
+}
+
+/**
+ * Primitive ring-buffer queue of MediaCodec input buffer indices scoped to one
+ * decoder generation. Avoids per-frame wrapper/node allocations on the hot path
+ * and wakes any blocked [pollAwait] immediately when [reset] advances the
+ * generation (release, resolution rebuild, or codec failure).
+ */
+internal class GenerationInputBufferQueue(
+    initialCapacity: Int = 16,
+) {
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private var buffer = IntArray(initialCapacity.coerceAtLeast(4))
+    private var head = 0
+    private var count = 0
+    private var activeGeneration = 0L
+
+    val size: Int
+        get() {
+            lock.lock()
+            return try {
+                count
+            } finally {
+                lock.unlock()
+            }
+        }
+
+    fun reset(newGeneration: Long) {
+        lock.lock()
+        try {
+            // Generations are strictly monotonic: ignore a stale or duplicate
+            // reset so an out-of-order teardown/failure cannot roll the queue
+            // back behind a rebuilt decoder generation.
+            if (newGeneration <= activeGeneration) return
+            activeGeneration = newGeneration
+            head = 0
+            count = 0
+            notEmpty.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun offer(
+        generation: Long,
+        index: Int,
+    ): Boolean {
+        lock.lock()
+        try {
+            if (generation != activeGeneration) return false
+            if (count == buffer.size) {
+                grow()
+            }
+            val tail = (head + count) % buffer.size
+            buffer[tail] = index
+            count++
+            notEmpty.signal()
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun hasAvailable(generation: Long): Boolean {
+        lock.lock()
+        return try {
+            activeGeneration == generation && count > 0
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun sizeForGeneration(generation: Long): Int {
+        lock.lock()
+        return try {
+            if (activeGeneration == generation) count else 0
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** Non-blocking fast path; returns [NO_BUFFER] if empty or stale generation. */
+    fun pollNow(generation: Long): Int {
+        lock.lock()
+        return try {
+            if (activeGeneration != generation || count == 0) {
+                NO_BUFFER
+            } else {
+                removeHeadLocked()
+            }
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /**
+     * Blocks up to [timeoutNs] for a slot in [generation], returning
+     * [NO_BUFFER] on timeout or generation change.
+     */
+    @Throws(InterruptedException::class)
+    fun pollAwait(
+        generation: Long,
+        timeoutNs: Long,
+    ): Int {
+        lock.lock()
+        try {
+            var remainingNs = timeoutNs
+            while (activeGeneration == generation && count == 0) {
+                if (remainingNs <= 0L) return NO_BUFFER
+                remainingNs = notEmpty.awaitNanos(remainingNs)
+            }
+            if (activeGeneration != generation || count == 0) return NO_BUFFER
+            return removeHeadLocked()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun removeHeadLocked(): Int {
+        val index = buffer[head]
+        head++
+        if (head == buffer.size) head = 0
+        count--
+        return index
+    }
+
+    private fun grow() {
+        val oldCap = buffer.size
+        val next = IntArray(oldCap * 2)
+        val firstPart = oldCap - head
+        System.arraycopy(buffer, head, next, 0, firstPart)
+        if (head > 0) {
+            System.arraycopy(buffer, 0, next, firstPart, head)
+        }
+        buffer = next
+        head = 0
+    }
+
+    companion object {
+        const val NO_BUFFER = -1
     }
 }

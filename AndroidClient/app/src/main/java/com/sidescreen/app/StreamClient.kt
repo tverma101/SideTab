@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Process
-import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -157,7 +156,7 @@ class StreamClient(
     private var diagFrameCount = 0L
     private var frameCallbackAccumNs = 0L
     private var frameCallbackSamples = 0
-    private var lastStatsTime = SystemClock.elapsedRealtime()
+    private var lastStatsTimeNs = System.nanoTime()
     private var hostCaptureSeen = false
     private var hostCaptureSampleCount = 0L
     private var hostCaptureAgeSumNs = 0L
@@ -351,6 +350,11 @@ class StreamClient(
                 }
                 s.tcpNoDelay = true
                 s.keepAlive = true
+                runCatching {
+                    s.receiveBufferSize = USB_VIDEO_SOCKET_RECEIVE_BUFFER_BYTES
+                }.onFailure { error ->
+                    Log.w(TAG, "connect: USB receive buffer hint unavailable: ${error.message}")
+                }
                 s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                 val generation = installConnectedSocket(s)
                 diagLog { "USB socket opened to $host:$port control=$controlPort generation=$generation" }
@@ -861,7 +865,7 @@ class StreamClient(
             if (isWirelessSession) {
                 WirelessTransportProfile.VIDEO_STREAM_BUFFER_BYTES
             } else {
-                65536
+                USB_VIDEO_STREAM_BUFFER_BYTES
             }
         val input = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), inputBufferSize))
         val output = DataOutputStream(s.getOutputStream())
@@ -899,7 +903,7 @@ class StreamClient(
         }
         bytesReceived = 0L
         framesReceived = 0L
-        lastStatsTime = SystemClock.elapsedRealtime()
+        lastStatsTimeNs = System.nanoTime()
 
         // Covered by the same bounded-write contract as steady-state traffic: a
         // host that has accepted the TCP connection but stopped reading would
@@ -1084,121 +1088,134 @@ class StreamClient(
             true
         }
 
-        while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
-            val type = input.readByte()
-            if (!sawFirstByte) {
-                sawFirstByte = true
-                onFirstByte()
+        val previousThreadPriority =
+            runCatching {
+                val tid = Process.myTid()
+                val prev = Process.getThreadPriority(tid)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                prev
+            }.getOrNull()
+        try {
+            while (isTransportGenerationCurrent(generation) && !connectionAttemptCancelled) {
+                val type = input.readByte()
+                if (!sawFirstByte) {
+                    sawFirstByte = true
+                    onFirstByte()
+                }
+                // Any byte off the video socket is proof the host is alive, not
+                // just video frames. The probe watchdog used to watch frame
+                // arrivals only, so a stream that was demonstrably alive but
+                // between clean frames looked identical to a dead one.
+                noteVideoRead()
+                when (type.toInt()) {
+                    MESSAGE_VIDEO_FRAME ->
+                        receiveVideoFrame(input, videoBuffer, hasMetadata = false, acceptFrame = acceptFrame)
+                    MESSAGE_VIDEO_FRAME_WITH_METADATA ->
+                        receiveVideoFrame(input, videoBuffer, hasMetadata = true, acceptFrame = acceptFrame)
+
+                    MESSAGE_DISPLAY_CONFIG -> {
+                        val width = input.readInt()
+                        val height = input.readInt()
+                        val transform = input.readInt()
+                        val config = DisplayConfig.fromWire(width, height, transform)
+                            ?: throw IOException("Invalid display config ${width}x$height transform=$transform")
+                        diagLog {
+                            "Display config: ${config.width}x${config.height} @ ${config.rotation}°, " +
+                                "h=${config.flipHorizontal}, v=${config.flipVertical}"
+                        }
+                        onDisplaySize?.invoke(
+                            config.width,
+                            config.height,
+                            config.rotation,
+                            config.flipHorizontal,
+                            config.flipVertical,
+                        )
+                    }
+
+                    MESSAGE_PONG -> {
+                        input.readFully(pongBuffer)
+                        val sentTime = readLongLE(pongBuffer, 0)
+                        val rtt = (System.nanoTime() - sentTime) / 1_000_000.0
+                        // noteVideoRead() already retired the outstanding probe
+                        // and its miss run when this pong's type byte arrived,
+                        // so only report whether it answers the latest probe.
+                        val matchedProbe =
+                            synchronized(videoProbeLock) {
+                                sentTime == lastVideoProbeSentNs
+                            }
+                        if (BuildConfig.DEBUG) {
+                            diagLog { String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe) }
+                        }
+                        if (!controlChannel.isConnected) {
+                            onLatencyMeasured?.invoke(rtt)
+                        }
+                    }
+
+                    MESSAGE_CODEC_SELECTED -> {
+                        val codecId = input.readByte().toInt()
+                        streamCodecIsHevc = codecId == 0
+                        codecNegotiated = true
+                        diagLog { "Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}" }
+                        onCodecSelected?.invoke(streamCodecIsHevc)
+                    }
+
+                    MESSAGE_HOST_IDLE, MESSAGE_HOST_ACTIVE -> {
+                        val nextIdle = type.toInt() == MESSAGE_HOST_IDLE
+                        if (nextIdle == idle) continue
+                        val signal = if (nextIdle) VideoStartupSignal.HOST_IDLE else VideoStartupSignal.HOST_ACTIVE
+                        if (!onStartupSignal(signal)) throw SocketTimeoutException("Video startup timed out")
+                        val updated = synchronized(transportLock) {
+                            if (!isConnected || transportGeneration != generation || connectionAttemptCancelled) {
+                                false
+                            } else {
+                                hostVideoIdle = nextIdle
+                                true
+                            }
+                        }
+                        if (!updated) return
+                        idle = nextIdle
+                        waitingForSync = true
+                        if (idle) {
+                            videoBuffer.clear()
+                            touchMoveCoalescer.advanceBoundary()
+                            stylusMotionCoalescer.advanceBoundary()
+                            announceReady()
+                        }
+                        onHostVideoStandbyChanged?.invoke(idle)
+                    }
+
+                    MESSAGE_SERVER_SUPPORTS_STYLUS -> {
+                        stylusSupported = true
+                        diagLog { "Mac host accepted S Pen stylus events" }
+                    }
+
+                    else -> {
+                        // The video stream is a byte-exact framing with no
+                        // resynchronisation marker, so a single lost, duplicated
+                        // or short byte — or a message type a newer host sends
+                        // that this build predates — lands here, and every
+                        // later field is read from the wrong offset. There is no
+                        // way to recover in place.
+                        //
+                        // What was wrong before was not the teardown, it was the
+                        // attribution: this was reported as a transport error
+                        // indistinguishable from a dead socket, so a protocol
+                        // desync and a real disconnect were conflated in the
+                        // field. It is now a distinct error type so the two are
+                        // separable in diagnostics, and the reconnect path
+                        // re-establishes a cleanly framed stream.
+                        desyncedMessageCount += 1
+                        diagLog {
+                            "Video stream desync on message type ${type.toInt()} " +
+                                "(occurrence $desyncedMessageCount) — reconnecting for a clean frame"
+                        }
+                        throw VideoStreamDesyncException(type.toInt())
+                    }
+                }
             }
-            // Any byte off the video socket is proof the host is alive, not
-            // just video frames. The probe watchdog used to watch frame
-            // arrivals only, so a stream that was demonstrably alive but
-            // between clean frames looked identical to a dead one.
-            noteVideoRead()
-            when (type.toInt()) {
-                MESSAGE_VIDEO_FRAME ->
-                    receiveVideoFrame(input, videoBuffer, hasMetadata = false, acceptFrame = acceptFrame)
-                MESSAGE_VIDEO_FRAME_WITH_METADATA ->
-                    receiveVideoFrame(input, videoBuffer, hasMetadata = true, acceptFrame = acceptFrame)
-
-                MESSAGE_DISPLAY_CONFIG -> {
-                    val width = input.readInt()
-                    val height = input.readInt()
-                    val transform = input.readInt()
-                    val config = DisplayConfig.fromWire(width, height, transform)
-                        ?: throw IOException("Invalid display config ${width}x$height transform=$transform")
-                    diagLog {
-                        "Display config: ${config.width}x${config.height} @ ${config.rotation}°, " +
-                            "h=${config.flipHorizontal}, v=${config.flipVertical}"
-                    }
-                    onDisplaySize?.invoke(
-                        config.width,
-                        config.height,
-                        config.rotation,
-                        config.flipHorizontal,
-                        config.flipVertical,
-                    )
-                }
-
-                MESSAGE_PONG -> {
-                    input.readFully(pongBuffer)
-                    val sentTime = readLongLE(pongBuffer, 0)
-                    val rtt = (System.nanoTime() - sentTime) / 1_000_000.0
-                    // noteVideoRead() already retired the outstanding probe
-                    // and its miss run when this pong's type byte arrived,
-                    // so only report whether it answers the latest probe.
-                    val matchedProbe =
-                        synchronized(videoProbeLock) {
-                            sentTime == lastVideoProbeSentNs
-                        }
-                    if (BuildConfig.DEBUG) {
-                        diagLog { String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe) }
-                    }
-                    if (!controlChannel.isConnected) {
-                        onLatencyMeasured?.invoke(rtt)
-                    }
-                }
-
-                MESSAGE_CODEC_SELECTED -> {
-                    val codecId = input.readByte().toInt()
-                    streamCodecIsHevc = codecId == 0
-                    codecNegotiated = true
-                    diagLog { "Server selected codec: ${if (streamCodecIsHevc) "HEVC" else "H.264"}" }
-                    onCodecSelected?.invoke(streamCodecIsHevc)
-                }
-
-                MESSAGE_HOST_IDLE, MESSAGE_HOST_ACTIVE -> {
-                    val nextIdle = type.toInt() == MESSAGE_HOST_IDLE
-                    if (nextIdle == idle) continue
-                    val signal = if (nextIdle) VideoStartupSignal.HOST_IDLE else VideoStartupSignal.HOST_ACTIVE
-                    if (!onStartupSignal(signal)) throw SocketTimeoutException("Video startup timed out")
-                    val updated = synchronized(transportLock) {
-                        if (!isConnected || transportGeneration != generation || connectionAttemptCancelled) {
-                            false
-                        } else {
-                            hostVideoIdle = nextIdle
-                            true
-                        }
-                    }
-                    if (!updated) return
-                    idle = nextIdle
-                    waitingForSync = true
-                    if (idle) {
-                        videoBuffer.clear()
-                        touchMoveCoalescer.advanceBoundary()
-                        stylusMotionCoalescer.advanceBoundary()
-                        announceReady()
-                    }
-                    onHostVideoStandbyChanged?.invoke(idle)
-                }
-
-                MESSAGE_SERVER_SUPPORTS_STYLUS -> {
-                    stylusSupported = true
-                    diagLog { "Mac host accepted S Pen stylus events" }
-                }
-
-                else -> {
-                    // The video stream is a byte-exact framing with no
-                    // resynchronisation marker, so a single lost, duplicated
-                    // or short byte — or a message type a newer host sends
-                    // that this build predates — lands here, and every
-                    // later field is read from the wrong offset. There is no
-                    // way to recover in place.
-                    //
-                    // What was wrong before was not the teardown, it was the
-                    // attribution: this was reported as a transport error
-                    // indistinguishable from a dead socket, so a protocol
-                    // desync and a real disconnect were conflated in the
-                    // field. It is now a distinct error type so the two are
-                    // separable in diagnostics, and the reconnect path
-                    // re-establishes a cleanly framed stream.
-                    desyncedMessageCount += 1
-                    diagLog {
-                        "Video stream desync on message type ${type.toInt()} " +
-                            "(occurrence $desyncedMessageCount) — reconnecting for a clean frame"
-                    }
-                    throw VideoStreamDesyncException(type.toInt())
-                }
+        } finally {
+            if (previousThreadPriority != null) {
+                runCatching { Process.setThreadPriority(previousThreadPriority) }
             }
         }
     }
@@ -1645,19 +1662,22 @@ class StreamClient(
         }
     }
 
-    private fun updateStats(bytes: Int) {
+    private fun updateStats(
+        bytes: Int,
+        nowNs: Long,
+    ) {
         bytesReceived += bytes
         framesReceived++
 
-        val now = SystemClock.elapsedRealtime()
-        val elapsed = now - lastStatsTime
-        if (elapsed >= 1000) {
-            val mbps = (bytesReceived * 8.0) / (elapsed / 1000.0) / 1_000_000
-            val fps = (framesReceived * 1000.0) / elapsed
+        val elapsedNs = nowNs - lastStatsTimeNs
+        if (elapsedNs >= 1_000_000_000L) {
+            val elapsedSeconds = elapsedNs / 1_000_000_000.0
+            val mbps = (bytesReceived * 8.0) / elapsedSeconds / 1_000_000.0
+            val fps = framesReceived / elapsedSeconds
             onStats?.invoke(fps, mbps)
             bytesReceived = 0
             framesReceived = 0
-            lastStatsTime = now
+            lastStatsTimeNs = nowNs
         }
     }
 
@@ -1681,7 +1701,9 @@ class StreamClient(
             // meaningful through the control-channel clock offset.
             val hostCaptureUptimeNs = input.readLong()
             isKeyframe = (flags and FRAME_FLAG_KEYFRAME) != 0
-            recordHostCaptureTiming(hostCaptureUptimeNs)
+            if (BuildConfig.DEBUG) {
+                recordHostCaptureTiming(hostCaptureUptimeNs)
+            }
         }
 
         val frameData = videoBuffer.acquire(frameSize)
@@ -1707,35 +1729,37 @@ class StreamClient(
         clearProbeStateIfNeeded()
 
         checkKeyframeFreshness(receiveTimestamp, isKeyframe, previousFrameReceivedNs)
-        diagFrameCount++
-        if (diagFrameCount == 1L) {
-            diagLog {
-                "First video frame: size=$frameSize, keyframe=$isKeyframe, " +
-                    "metadata=$hasMetadata, callback=${onFrameReceived != null}"
+        if (BuildConfig.DEBUG) {
+            diagFrameCount++
+            if (diagFrameCount == 1L) {
+                diagLog {
+                    "First video frame: size=$frameSize, keyframe=$isKeyframe, " +
+                        "metadata=$hasMetadata, callback=${onFrameReceived != null}"
+                }
             }
-        }
-        if (diagFrameCount % 60L == 0L) {
-            // Average + formatting live inside the lazy supplier so release
-            // builds skip them; the accumulator reset stays unconditional.
-            diagLog {
-                val avgCallbackMs =
-                    if (frameCallbackSamples > 0) {
-                        frameCallbackAccumNs / 1e6 / frameCallbackSamples
-                    } else {
-                        0.0
-                    }
-                "Frames received: $diagFrameCount, readLoop callback avg=" +
-                    String.format(Locale.US, "%.2fms", avgCallbackMs)
+            if (diagFrameCount % 60L == 0L) {
+                diagLog {
+                    val avgCallbackMs =
+                        if (frameCallbackSamples > 0) {
+                            frameCallbackAccumNs / 1e6 / frameCallbackSamples
+                        } else {
+                            0.0
+                        }
+                    "Frames received: $diagFrameCount, readLoop callback avg=" +
+                        String.format(Locale.US, "%.2fms", avgCallbackMs)
+                }
+                frameCallbackAccumNs = 0
+                frameCallbackSamples = 0
             }
-            frameCallbackAccumNs = 0
-            frameCallbackSamples = 0
-        }
 
-        val cbStart = System.nanoTime()
-        onFrameReceived?.invoke(frameData, frameSize, receiveTimestamp, isKeyframe)
-        frameCallbackAccumNs += System.nanoTime() - cbStart
-        frameCallbackSamples++
-        updateStats(frameSize)
+            val cbStart = System.nanoTime()
+            onFrameReceived?.invoke(frameData, frameSize, receiveTimestamp, isKeyframe)
+            frameCallbackAccumNs += System.nanoTime() - cbStart
+            frameCallbackSamples++
+        } else {
+            onFrameReceived?.invoke(frameData, frameSize, receiveTimestamp, isKeyframe)
+        }
+        updateStats(frameSize, receiveTimestamp)
     }
 
     /**
@@ -1959,11 +1983,15 @@ class StreamClient(
         // Long enough for a healthy address to win alone, short enough that a
         // dead one is not waited for.
         private const val WIRELESS_HOST_STAGGER_MS = 300L
-        // Five-second USB safety GOP plus one second of scheduling/decode slack.
-        // Wireless uses a 30-second fallback GOP on MacHost, so give it 35s
-        // before asking for an unsolicited keyframe refresh.
-        private const val KEYFRAME_STALE_INTERVAL_NS = 6_000_000_000L
+        // Both USB and wireless use a 30-second safety GOP on MacHost over
+        // lossless TCP; give 5s of scheduling/decode slack before requesting an
+        // unsolicited keyframe refresh.
+        internal const val KEYFRAME_STALE_INTERVAL_NS = 35_000_000_000L
         internal const val WIRELESS_KEYFRAME_STALE_INTERVAL_NS = 35_000_000_000L
+        // Larger receive and read-ahead buffers for high-bitrate USB streams
+        // (up to 100–150 Mbps bursts) to cut kernel-to-user read syscalls.
+        internal const val USB_VIDEO_SOCKET_RECEIVE_BUFFER_BYTES = 512 * 1024
+        internal const val USB_VIDEO_STREAM_BUFFER_BYTES = 128 * 1024
         private const val COALESCED_INPUT_BURST = 2
         private const val TOUCH_ACTION_MOVE = 1
 

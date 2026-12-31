@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -17,10 +18,10 @@ import os
 /// Display IDs change when the sender restarts (new CGVirtualDisplay) — the
 /// monitor re-scans on every plist change, so nothing needs configuring.
 ///
-/// EFFICIENCY: stat-poll 3x/s; parse only when mtime changes (~5ms); the client
-/// applies the backlight directly — zero per-frame cost, OLED power saved
-/// (fabricated dimming darkens pixels at full backlight: no power saved, and
-/// the encoder spends bits on darkening).
+/// EFFICIENCY: kernel kqueue vnode watch (parent dir + plist file) with POSIX
+/// `stat()` mtime filtering (zero Foundation allocations, zero idle wakeups
+/// when brightness is untouched, immediate response on change); falls back to
+/// a low-power utility timer only when the parent directory does not yet exist.
 ///
 /// Gate: `defaults write com.sidescreen.app SideScreen_exp_brightness -bool true`
 /// Default off — production behavior unchanged when unset.
@@ -28,25 +29,38 @@ import os
 final class BrightnessMonitor {
     var onBrightness: ((UInt8) -> Void)?
 
+    private struct FileMtime: Equatable {
+        let seconds: Int
+        let nanoseconds: Int
+    }
+
+    private struct WatcherState {
+        var active = false
+        var generation: UInt64 = 0
+        var polledMtime: FileMtime?
+        var dirSource: DispatchSourceFileSystemObject?
+        var fileSource: DispatchSourceFileSystemObject?
+        var fallbackTimer: DispatchSourceTimer?
+    }
+
     private let prefsPath: String
     private let pollS: TimeInterval
     private let debounceS: TimeInterval
-    private var lastMtime: TimeInterval?
+    private var lastMtime: FileMtime?
     private var baselineTaken = false
     private var lastValue: Double?
     private var lastSentAt: TimeInterval = 0
-    /// Utility-queue stat poll. The `attributesOfItem` stat runs off the main
-    /// run loop; the main actor is only hopped to when the mtime actually
-    /// changes, so an idle menu-bar host pays no main-thread wakeups for a
-    /// file that has not moved.
-    private let pollTimerBox = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+    private let watchQueue = DispatchQueue(label: "BrightnessMonitor.watch", qos: .utility)
+    private let watcherBox = OSAllocatedUnfairLock(initialState: WatcherState())
     private var runGeneration: UInt64 = 0
-    /// Last mtime observed by the poll queue. Lock-guarded box because the
-    /// poll handler runs off the main actor (`nonisolated` mutable storage
-    /// is not allowed on an actor-isolated class).
-    private let polledMtimeBox = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
     private var pendingDebounce: DispatchWorkItem?
     private let displayNames: [String]
+
+    /// Test observability: true when kernel kqueue vnode monitoring is active
+    /// instead of the timer fallback.
+    var usesEventDrivenWatchForTesting: Bool {
+        watcherBox.withLock { $0.active && $0.dirSource != nil && $0.fallbackTimer == nil }
+    }
 
     init(
         prefsPath: String = NSHomeDirectory() + "/Library/Preferences/pro.betterdisplay.BetterDisplay.plist",
@@ -61,62 +75,184 @@ final class BrightnessMonitor {
     }
 
     deinit {
-        pollTimerBox.withLock { timer in
-            timer?.cancel()
-            timer = nil
+        watcherBox.withLock { state in
+            state.active = false
+            state.dirSource?.cancel()
+            state.dirSource = nil
+            state.fileSource?.cancel()
+            state.fileSource = nil
+            state.fallbackTimer?.cancel()
+            state.fallbackTimer = nil
         }
     }
 
-    /// Stat-poll on a utility queue with 100 ms leeway (the DispatchSource
-    /// equivalent of the old timer's 0.1 s tolerance). Only a changed mtime
-    /// hops to the main actor to parse and dispatch, so the 3 Hz poll never
-    /// wakes the main run loop for an untouched prefs file.
+    /// Event-driven kqueue watch on the preferences directory (catches atomic
+    /// `cfprefsd` rename replacements) plus the plist file itself (catches
+    /// in-place writes). Falls back to a utility-queue stat timer only when the
+    /// parent directory cannot be opened yet.
     func start() {
-        guard pollTimerBox.withLock({ $0 == nil }) else { return }
-        runGeneration &+= 1
-        let gen = runGeneration
+        let startedGen = watcherBox.withLock { state -> UInt64? in
+            if state.active { return nil }
+            state.active = true
+            state.generation &+= 1
+            return state.generation
+        }
+        guard let gen = startedGen else { return }
+
+        runGeneration = gen
         let path = prefsPath
-        let interval = DispatchTimeInterval.milliseconds(max(50, Int((pollS * 1000).rounded())))
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "BrightnessMonitor.poll", qos: .utility))
-        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
-        source.setEventHandler { [weak self] in
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                  let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970
-            else { return }
-            guard let self else { return }
-            let changed = self.polledMtimeBox.withLock { recorded -> Bool in
-                if recorded == mt { return false }
-                recorded = mt
+        let dirPath = (path as NSString).deletingLastPathComponent
+        let dirFd = open(dirPath, O_EVTONLY)
+
+        if dirFd >= 0 {
+            let dirSource = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: dirFd,
+                eventMask: [.write, .rename, .delete],
+                queue: watchQueue
+            )
+            dirSource.setCancelHandler {
+                close(dirFd)
+            }
+            dirSource.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.reattachFileWatchIfNeeded(path: path, generation: gen)
+                self.checkFileMtime(path: path, generation: gen)
+            }
+            let installed = watcherBox.withLock { state -> Bool in
+                guard state.active, state.generation == gen else { return false }
+                state.dirSource = dirSource
                 return true
             }
-            guard changed else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.runGeneration == gen,
-                      self.pollTimerBox.withLock({ $0 != nil }) else { return }
-                self.processPrefsChange(mtime: mt)
+            guard installed else {
+                dirSource.resume()
+                dirSource.cancel()
+                return
             }
+            dirSource.resume()
+            watchQueue.async { [weak self] in
+                guard let self else { return }
+                self.reattachFileWatchIfNeeded(path: path, generation: gen)
+                self.checkFileMtime(path: path, generation: gen)
+            }
+            debugLog("BrightnessMonitor: watching \(prefsPath) (kqueue event-driven)")
+            return
         }
-        pollTimerBox.withLock { $0 = source }
-        source.resume()
-        debugLog("BrightnessMonitor: watching \(prefsPath) (poll \(pollS)s)")
+
+        let interval = DispatchTimeInterval.milliseconds(max(50, Int((pollS * 1000).rounded())))
+        let source = DispatchSource.makeTimerSource(queue: watchQueue)
+        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
+        source.setEventHandler { [weak self] in
+            self?.checkFileMtime(path: path, generation: gen)
+        }
+        let installed = watcherBox.withLock { state -> Bool in
+            guard state.active, state.generation == gen else { return false }
+            state.fallbackTimer = source
+            return true
+        }
+        if installed {
+            source.resume()
+            debugLog("BrightnessMonitor: watching \(prefsPath) (poll fallback \(pollS)s)")
+        } else {
+            source.resume()
+            source.cancel()
+        }
     }
 
     /// Also cancels a pending debounced send: without this a slider drag
     /// coalesced just before stop() pushes its value through a stopped server.
     func stop() {
-        runGeneration &+= 1
-        pollTimerBox.withLock { timer in
-            timer?.cancel()
-            timer = nil
+        let stoppedGen = watcherBox.withLock { state -> UInt64 in
+            state.active = false
+            state.generation &+= 1
+            state.polledMtime = nil
+            state.dirSource?.cancel()
+            state.dirSource = nil
+            state.fileSource?.cancel()
+            state.fileSource = nil
+            state.fallbackTimer?.cancel()
+            state.fallbackTimer = nil
+            return state.generation
         }
+        runGeneration = stoppedGen
         pendingDebounce?.cancel()
         pendingDebounce = nil
     }
 
+    private nonisolated static func readMtime(atPath path: String) -> FileMtime? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return FileMtime(
+            seconds: Int(info.st_mtimespec.tv_sec),
+            nanoseconds: Int(info.st_mtimespec.tv_nsec)
+        )
+    }
+
+    private nonisolated func checkFileMtime(path: String, generation gen: UInt64) {
+        guard let mt = Self.readMtime(atPath: path) else { return }
+        let changed = watcherBox.withLock { state -> Bool in
+            guard state.active, state.generation == gen else { return false }
+            if state.polledMtime == mt { return false }
+            state.polledMtime = mt
+            return true
+        }
+        guard changed else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.runGeneration == gen,
+                  self.watcherBox.withLock({ $0.active && $0.generation == gen }) else { return }
+            self.processPrefsChange(mtime: mt)
+        }
+    }
+
+    private nonisolated func reattachFileWatchIfNeeded(path: String, generation gen: UInt64) {
+        let shouldAttach = watcherBox.withLock {
+            $0.active && $0.generation == gen && $0.fileSource == nil
+        }
+        guard shouldAttach else { return }
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: watchQueue
+        )
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.setEventHandler { [weak self, weak source] in
+            guard let self else { return }
+            if let source, !source.data.intersection([.delete, .rename]).isEmpty {
+                // Atomic rename replaced the inode; drop this descriptor so
+                // the new inode can be watched immediately.
+                let stillCurrent = self.watcherBox.withLock { state -> Bool in
+                    guard state.active, state.generation == gen else { return false }
+                    if state.fileSource === source {
+                        state.fileSource = nil
+                    }
+                    return true
+                }
+                source.cancel()
+                guard stillCurrent else { return }
+                self.reattachFileWatchIfNeeded(path: path, generation: gen)
+            }
+            self.checkFileMtime(path: path, generation: gen)
+        }
+        let installed = watcherBox.withLock { state -> Bool in
+            guard state.active, state.generation == gen, state.fileSource == nil else { return false }
+            state.fileSource = source
+            return true
+        }
+        if installed {
+            source.resume()
+        } else {
+            source.resume()
+            source.cancel()
+        }
+    }
+
     /// Main-actor prefs parse/dispatch for one observed mtime change. The
-    /// poll queue already dedupes unchanged mtimes; `lastMtime` is rechecked
+    /// watch queue already dedupes unchanged mtimes; `lastMtime` is rechecked
     /// here so an out-of-order delivery cannot reprocess a stale change.
-    private func processPrefsChange(mtime mt: TimeInterval) {
+    private func processPrefsChange(mtime mt: FileMtime) {
         if lastMtime == mt { return }
         lastMtime = mt
         guard let dict = parsePrefs() else { return }
