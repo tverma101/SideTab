@@ -129,6 +129,7 @@ class StreamClient(
     @Volatile internal var onWirelessRetrying: ((attempt: Int, maxAttempts: Int) -> Unit)? = null
     @Volatile internal var onWirelessHostSwitching: (() -> Unit)? = null
     @Volatile var onDisplaySize: ((Int, Int, Int, Boolean, Boolean) -> Unit)? = null
+    @Volatile var onHostRefreshRate: ((Int) -> Unit)? = null
     @Volatile var onStats: ((Double, Double) -> Unit)? = null
     @Volatile var onCodecSelected: ((Boolean) -> Unit)? = null
     @Volatile var onBrightness: ((Int) -> Unit)? = null
@@ -161,6 +162,11 @@ class StreamClient(
     private var hostCaptureSampleCount = 0L
     private var hostCaptureAgeSumNs = 0L
     private var hostCaptureAgeSamples = 0L
+    private var lastFrameStatsLogNs = 0L
+    private var lastCaptureArrivalLogNs = 0L
+    private var lastStaleClockLogNs = 0L
+    private var lastVideoPingLogNs = 0L
+    private var lastVideoPongLogNs = 0L
 
     private val keyframeRequestLock = Any()
     @Volatile
@@ -903,7 +909,19 @@ class StreamClient(
         }
         bytesReceived = 0L
         framesReceived = 0L
+        diagFrameCount = 0L
+        frameCallbackAccumNs = 0L
+        frameCallbackSamples = 0
+        hostCaptureSeen = false
+        hostCaptureSampleCount = 0L
+        hostCaptureAgeSumNs = 0L
+        hostCaptureAgeSamples = 0L
         lastStatsTimeNs = System.nanoTime()
+        lastFrameStatsLogNs = 0L
+        lastCaptureArrivalLogNs = 0L
+        lastStaleClockLogNs = 0L
+        lastVideoPingLogNs = 0L
+        lastVideoPongLogNs = 0L
 
         // Covered by the same bounded-write contract as steady-state traffic: a
         // host that has accepted the TCP connection but stopped reading would
@@ -937,7 +955,7 @@ class StreamClient(
      */
     private fun advertiseCapabilities(out: DataOutputStream) {
         val startedNs = System.nanoTime()
-        val packet = ByteArray(9)
+        val packet = ByteArray(10)
         var size = 0
         packet[size++] = MESSAGE_CLIENT_SUPPORTS_HOST_IDLE.toByte()
         val avcOnly = !CodecCapabilities.hasHevcDecoder
@@ -960,6 +978,7 @@ class StreamClient(
 
         packet[size++] = MESSAGE_CLIENT_SUPPORTS_STYLUS.toByte()
         packet[size++] = MESSAGE_CLIENT_SUPPORTS_FRAME_METADATA.toByte()
+        packet[size++] = MESSAGE_CLIENT_SUPPORTS_REFRESH_RATE.toByte()
         out.write(packet, 0, size)
         out.flush()
 
@@ -967,7 +986,7 @@ class StreamClient(
             String.format(
                 Locale.US,
                 "Advertised capabilities in one write: bytes=%d avcOnly=%s decoder=%s " +
-                    "stylus=true metadata=true tookMs=%.2f",
+                    "stylus=true metadata=true refreshRate=true tookMs=%.2f",
                 size,
                 avcOnly,
                 decoderLimit != null,
@@ -1065,6 +1084,8 @@ class StreamClient(
         onReady: () -> Unit,
     ) {
         val pongBuffer = ByteArray(8)
+        val frameHeaderBuffer = ByteArray(FRAME_METADATA_HEADER_BYTES)
+        val refreshRateBuffer = ByteArray(2)
         val videoBuffer = VideoReceiveBuffer()
         var idle = false
         var waitingForSync = true
@@ -1109,9 +1130,9 @@ class StreamClient(
                 noteVideoRead()
                 when (type.toInt()) {
                     MESSAGE_VIDEO_FRAME ->
-                        receiveVideoFrame(input, videoBuffer, hasMetadata = false, acceptFrame = acceptFrame)
+                        receiveVideoFrame(input, videoBuffer, frameHeaderBuffer, hasMetadata = false, acceptFrame = acceptFrame)
                     MESSAGE_VIDEO_FRAME_WITH_METADATA ->
-                        receiveVideoFrame(input, videoBuffer, hasMetadata = true, acceptFrame = acceptFrame)
+                        receiveVideoFrame(input, videoBuffer, frameHeaderBuffer, hasMetadata = true, acceptFrame = acceptFrame)
 
                     MESSAGE_DISPLAY_CONFIG -> {
                         val width = input.readInt()
@@ -1135,7 +1156,8 @@ class StreamClient(
                     MESSAGE_PONG -> {
                         input.readFully(pongBuffer)
                         val sentTime = readLongLE(pongBuffer, 0)
-                        val rtt = (System.nanoTime() - sentTime) / 1_000_000.0
+                        val pongNowNs = System.nanoTime()
+                        val rtt = (pongNowNs - sentTime) / 1_000_000.0
                         // noteVideoRead() already retired the outstanding probe
                         // and its miss run when this pong's type byte arrived,
                         // so only report whether it answers the latest probe.
@@ -1143,12 +1165,28 @@ class StreamClient(
                             synchronized(videoProbeLock) {
                                 sentTime == lastVideoProbeSentNs
                             }
-                        if (BuildConfig.DEBUG) {
+                        if (BuildConfig.DEBUG &&
+                            DiagLog.shouldLogPeriodic(
+                                nowNs = pongNowNs,
+                                lastLogNs = lastVideoPongLogNs,
+                                force = !matchedProbe || rtt >= DiagLog.SLOW_PONG_THRESHOLD_MS,
+                            )
+                        ) {
+                            lastVideoPongLogNs = pongNowNs
                             diagLog { String.format(Locale.US, "VIDEO PONG rtt=%.2fms matched=%s", rtt, matchedProbe) }
                         }
                         if (!controlChannel.isConnected) {
                             onLatencyMeasured?.invoke(rtt)
                         }
+                    }
+
+                    MESSAGE_HOST_REFRESH_RATE -> {
+                        input.readFully(refreshRateBuffer)
+                        val hz =
+                            decodeHostRefreshRateHz(refreshRateBuffer[0].toInt(), refreshRateBuffer[1].toInt())
+                                ?: throw IOException("Invalid host refresh rate")
+                        diagLog { "Host refresh rate: ${hz}Hz" }
+                        onHostRefreshRate?.invoke(hz)
                     }
 
                     MESSAGE_CODEC_SELECTED -> {
@@ -1500,7 +1538,10 @@ class StreamClient(
             if (!probeWasReserved) return@executeOnTouchThread
 
             try {
-                diagLog { String.format(Locale.US, "VIDEO PING dispatch=%.2fms", (writeTime - queuedAt) / 1e6) }
+                if (BuildConfig.DEBUG && DiagLog.shouldLogPeriodic(writeTime, lastVideoPingLogNs)) {
+                    lastVideoPingLogNs = writeTime
+                    diagLog { String.format(Locale.US, "VIDEO PING dispatch=%.2fms", (writeTime - queuedAt) / 1e6) }
+                }
                 inBandPingPacket[0] = MESSAGE_PING.toByte()
                 putLongLE(inBandPingPacket, 1, writeTime)
                 writeInBand(transport, inBandPingPacket, 0, inBandPingPacket.size)
@@ -1684,25 +1725,33 @@ class StreamClient(
     private fun receiveVideoFrame(
         input: DataInputStream,
         videoBuffer: VideoReceiveBuffer,
+        frameHeaderBuffer: ByteArray,
         hasMetadata: Boolean,
         acceptFrame: (Boolean) -> Boolean,
     ) {
-        val frameSize = input.readInt()
-        if (frameSize <= 0 || frameSize > MAX_FRAME_SIZE) {
-            throw IOException("Invalid frame size: $frameSize")
-        }
-
+        val frameSize: Int
         var isKeyframe = false
         if (hasMetadata) {
-            val flags = input.readUnsignedByte()
+            input.readFully(frameHeaderBuffer, 0, FRAME_METADATA_HEADER_BYTES)
+            frameSize = readIntBE(frameHeaderBuffer, 0)
+            if (frameSize <= 0 || frameSize > MAX_FRAME_SIZE) {
+                throw IOException("Invalid frame size: $frameSize")
+            }
+            val flags = frameHeaderBuffer[4].toInt() and 0xFF
             // macOS uptime nanoseconds (DispatchTime.uptimeNanoseconds) in
             // network byte order: a DIFFERENT clock domain from the
             // System.nanoTime() this device uses for the decoder PTS. It is only
             // meaningful through the control-channel clock offset.
-            val hostCaptureUptimeNs = input.readLong()
+            val hostCaptureUptimeNs = readLongBE(frameHeaderBuffer, 5)
             isKeyframe = (flags and FRAME_FLAG_KEYFRAME) != 0
             if (BuildConfig.DEBUG) {
                 recordHostCaptureTiming(hostCaptureUptimeNs)
+            }
+        } else {
+            input.readFully(frameHeaderBuffer, 0, LEGACY_FRAME_HEADER_BYTES)
+            frameSize = readIntBE(frameHeaderBuffer, 0)
+            if (frameSize <= 0 || frameSize > MAX_FRAME_SIZE) {
+                throw IOException("Invalid frame size: $frameSize")
             }
         }
 
@@ -1737,7 +1786,8 @@ class StreamClient(
                         "metadata=$hasMetadata, callback=${onFrameReceived != null}"
                 }
             }
-            if (diagFrameCount % 60L == 0L) {
+            if (diagFrameCount % 60L == 0L && DiagLog.shouldLogPeriodic(receiveTimestamp, lastFrameStatsLogNs)) {
+                lastFrameStatsLogNs = receiveTimestamp
                 diagLog {
                     val avgCallbackMs =
                         if (frameCallbackSamples > 0) {
@@ -1782,13 +1832,19 @@ class StreamClient(
         hostCaptureSampleCount++
         if (hostCaptureSampleCount % 60L != 0L) return
         val offsetNs = controlChannel.hostClockOffsetNs ?: return
-        val captureToArrivalNs = System.nanoTime() - (hostCaptureUptimeNs - offsetNs)
+        val nowNs = System.nanoTime()
+        val captureToArrivalNs = nowNs - (hostCaptureUptimeNs - offsetNs)
         if (captureToArrivalNs < 0L) {
-            diagLog { "Host capture timestamp is ahead of the local clock by ${-captureToArrivalNs / 1_000_000}ms; offset estimate is stale" }
+            if (DiagLog.shouldLogPeriodic(nowNs, lastStaleClockLogNs)) {
+                lastStaleClockLogNs = nowNs
+                diagLog { "Host capture timestamp is ahead of the local clock by ${-captureToArrivalNs / 1_000_000}ms; offset estimate is stale" }
+            }
             return
         }
         hostCaptureAgeSumNs += captureToArrivalNs
         hostCaptureAgeSamples++
+        if (!DiagLog.shouldLogPeriodic(nowNs, lastCaptureArrivalLogNs)) return
+        lastCaptureArrivalLogNs = nowNs
         // Formatting lives in the lazy supplier; the reset below is
         // unconditional so release builds keep the same sampling cadence.
         diagLog {
@@ -2025,11 +2081,47 @@ class StreamClient(
         private const val MESSAGE_CLIENT_SUPPORTS_HOST_IDLE = 16
         private const val MESSAGE_HOST_IDLE = 17
         private const val MESSAGE_HOST_ACTIVE = 18
+        internal const val MESSAGE_CLIENT_SUPPORTS_REFRESH_RATE = 19
+        internal const val MESSAGE_HOST_REFRESH_RATE = 20
+        internal const val MIN_WIRE_REFRESH_RATE_HZ = 1
+        internal const val MAX_WIRE_REFRESH_RATE_HZ = 240
+        private const val LEGACY_FRAME_HEADER_BYTES = 4
+        private const val FRAME_METADATA_HEADER_BYTES = 13
         private const val MESSAGE_CLIENT_SUPPORTS_STYLUS = StylusProtocol.CLIENT_SUPPORTS_STYLUS
         private const val MESSAGE_SERVER_SUPPORTS_STYLUS = StylusProtocol.SERVER_SUPPORTS_STYLUS
         private const val FRAME_FLAG_KEYFRAME = 1
         private const val KEYFRAME_REQUEST_FLAG_FORCE = 1
         private const val PAIRING_TOKEN_SIZE = 32
+
+        internal fun readIntBE(
+            source: ByteArray,
+            offset: Int,
+        ): Int =
+            ((source[offset].toInt() and 0xFF) shl 24) or
+                ((source[offset + 1].toInt() and 0xFF) shl 16) or
+                ((source[offset + 2].toInt() and 0xFF) shl 8) or
+                (source[offset + 3].toInt() and 0xFF)
+
+        internal fun readLongBE(
+            source: ByteArray,
+            offset: Int,
+        ): Long =
+            ((source[offset].toLong() and 0xFFL) shl 56) or
+                ((source[offset + 1].toLong() and 0xFFL) shl 48) or
+                ((source[offset + 2].toLong() and 0xFFL) shl 40) or
+                ((source[offset + 3].toLong() and 0xFFL) shl 32) or
+                ((source[offset + 4].toLong() and 0xFFL) shl 24) or
+                ((source[offset + 5].toLong() and 0xFFL) shl 16) or
+                ((source[offset + 6].toLong() and 0xFFL) shl 8) or
+                (source[offset + 7].toLong() and 0xFFL)
+
+        internal fun decodeHostRefreshRateHz(
+            highByte: Int,
+            lowByte: Int,
+        ): Int? {
+            val raw = ((highByte and 0xFF) shl 8) or (lowByte and 0xFF)
+            return raw.takeIf { it in MIN_WIRE_REFRESH_RATE_HZ..MAX_WIRE_REFRESH_RATE_HZ }
+        }
 
         /**
          * Timeouts for one wireless connect attempt.

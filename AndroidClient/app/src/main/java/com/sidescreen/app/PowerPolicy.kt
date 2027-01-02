@@ -10,6 +10,8 @@ internal data class PowerPolicyInput(
     val maxRefreshRateHz: Float,
     /** Wireless streams are bounded at [WirelessFreshnessPolicy.TARGET_FRAME_RATE]. */
     val wireless: Boolean = false,
+    /** Refresh rate advertised by a capable host (Hz), used to avoid 120 Hz panel churn on 60 Hz streams. */
+    val hostRefreshRateHz: Float? = null,
 )
 
 /** The display and keep-awake requests that SideTab is allowed to make. */
@@ -73,15 +75,21 @@ internal object PowerPolicy {
             )
         }
 
+        val hostCapHz =
+            input.hostRefreshRateHz
+                ?.takeIf { it.isFinite() && it > 0f }
+                ?.coerceIn(BATTERY_REFRESH_RATE_HZ, HIGH_REFRESH_RATE_HZ)
         val maxRefreshRate =
             input.maxRefreshRateHz
                 .takeIf { it.isFinite() && it > 0f }
                 ?: BATTERY_REFRESH_RATE_HZ
+        val effectiveMaxRefreshRate =
+            if (hostCapHz != null) minOf(maxRefreshRate, hostCapHz) else maxRefreshRate
 
         if (input.wireless) {
             return PowerPolicyDecision(
                 requestedRefreshRateHz =
-                    minOf(WirelessFreshnessPolicy.TARGET_FRAME_RATE.toFloat(), maxRefreshRate),
+                    minOf(WirelessFreshnessPolicy.TARGET_FRAME_RATE.toFloat(), effectiveMaxRefreshRate),
                 keepScreenOn = true,
                 reason = "wireless",
                 seamlessOnly = true,
@@ -89,7 +97,7 @@ internal object PowerPolicy {
             )
         }
 
-        val poweredTarget = minOf(HIGH_REFRESH_RATE_HZ, maxRefreshRate)
+        val poweredTarget = minOf(HIGH_REFRESH_RATE_HZ, effectiveMaxRefreshRate)
         if (input.externallyPowered && poweredTarget >= 90f) {
             return PowerPolicyDecision(
                 requestedRefreshRateHz = poweredTarget,
@@ -98,10 +106,16 @@ internal object PowerPolicy {
             )
         }
 
+        val hostCapped = hostCapHz != null && hostCapHz < minOf(HIGH_REFRESH_RATE_HZ, maxRefreshRate)
         return PowerPolicyDecision(
-            requestedRefreshRateHz = minOf(BATTERY_REFRESH_RATE_HZ, maxRefreshRate),
+            requestedRefreshRateHz = minOf(BATTERY_REFRESH_RATE_HZ, effectiveMaxRefreshRate),
             keepScreenOn = true,
-            reason = if (input.powerSaveMode) "battery-saver" else "battery",
+            reason =
+                when {
+                    input.powerSaveMode -> "battery-saver"
+                    hostCapped && input.externallyPowered -> "powered-host-rate"
+                    else -> "battery"
+                },
         )
     }
 

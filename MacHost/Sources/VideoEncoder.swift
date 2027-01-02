@@ -830,8 +830,8 @@ class VideoEncoder {
             // media engine does the work asynchronously and reports through the
             // output callback below. The gap between this interval and
             // vtOutputCallback is the encoder's actual latency.
-            let encodeSignpost = FramePipelineSignpost.vtEncodeSubmit.beginInterval("submit")
-            defer { FramePipelineSignpost.vtEncodeSubmit.endInterval("submit", encodeSignpost) }
+            let encodeSignpost = FramePipelineSignpost.beginInterval(FramePipelineSignpost.vtEncodeSubmit, "submit")
+            defer { FramePipelineSignpost.endInterval(FramePipelineSignpost.vtEncodeSubmit, "submit", encodeSignpost) }
             let status = VTCompressionSessionEncodeFrame(
                 handle.session,
                 imageBuffer: image.value,
@@ -1340,9 +1340,8 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // actually show up if it exists at all.
     // VideoToolbox may deliver output callbacks concurrently, so this
     // interval needs a unique ID rather than the exclusive default.
-    let annexID = FramePipelineSignpost.vtOutputCallback.makeSignpostID()
-    let annexSignpost = FramePipelineSignpost.vtOutputCallback.beginInterval("annexb", id: annexID)
-    defer { FramePipelineSignpost.vtOutputCallback.endInterval("annexb", annexSignpost) }
+    let annexSignpost = FramePipelineSignpost.beginInterval(FramePipelineSignpost.vtOutputCallback, "annexb", uniqueID: true)
+    defer { FramePipelineSignpost.endInterval(FramePipelineSignpost.vtOutputCallback, "annexb", annexSignpost) }
 
     let encodeCompletedNs = DispatchTime.now().uptimeNanoseconds
     let timestamp = frameTimestampNanoseconds(sampleBuffer, nowNs: encodeCompletedNs)

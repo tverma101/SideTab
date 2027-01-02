@@ -477,6 +477,7 @@ class ControlChannel(
         // Reading 16 would strand the last host byte in the stream and the next
         // type byte read would be garbage.
         val pongBuffer = ByteArray(CONTROL_PONG_PAYLOAD_BYTES)
+        var lastPongLogNs = 0L
         try {
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), 4096))
             while (running && isTransportCurrent(s, generation)) {
@@ -499,15 +500,25 @@ class ControlChannel(
                         // Host clock read at send time: the only sample of the
                         // Mac's uptime clock on a path this app controls.
                         val offsetNs = clockOffsetEstimator.offer(clientTs, hostSendTs, arrival)
-                        diagLog {
-                            String.format(
-                                Locale.US,
-                                "PONG rtt=%.2fms appDelay=%.3fms transit=%.2fms mode=tcp hostSkewMs=%s",
-                                rtt,
-                                appDelay,
-                                rtt - appDelay,
-                                if (offsetNs == null) "n/a" else "%.0f".format(offsetNs / 1e6),
+                        if (BuildConfig.DEBUG &&
+                            DiagLog.shouldLogPeriodic(
+                                nowNs = arrival,
+                                lastLogNs = lastPongLogNs,
+                                force = rtt >= DiagLog.SLOW_PONG_THRESHOLD_MS,
                             )
+                        ) {
+                            lastPongLogNs = arrival
+                            diagLog {
+                                val skew = if (offsetNs == null) "n/a" else String.format(Locale.US, "%.0f", offsetNs / 1e6)
+                                String.format(
+                                    Locale.US,
+                                    "PONG rtt=%.2fms appDelay=%.3fms transit=%.2fms mode=tcp hostSkewMs=%s",
+                                    rtt,
+                                    appDelay,
+                                    rtt - appDelay,
+                                    skew,
+                                )
+                            }
                         }
                         onLatencyMeasured?.invoke(rtt)
                     }
@@ -929,7 +940,7 @@ class ControlChannel(
         const val CONNECT_TIMEOUT_MS = 2_000
         const val INITIAL_RETRY_MS = 250L
         const val MAX_RETRY_MS = 5_000L
-        const val HEALTH_POLL_MS = 1_000L
+        const val HEALTH_POLL_MS = 3_000L
         /** Backstop poll while backgrounded: probes are paused, so no timeout can fire. */
         const val PAUSED_HEALTH_POLL_MS = 5_000L
         const val MIN_STABLE_CONNECTION_NS = 2_000_000_000L

@@ -1301,8 +1301,8 @@ class ScreenCapture {
             guard sessionSnapshot.current else { return }
             // Spans the complete-frame callback, which is the only stage
             // this file owns. See FramePipelineSignpost for why.
-            let pipelineSignpost = FramePipelineSignpost.captureCallback.beginInterval("frame")
-            defer { FramePipelineSignpost.captureCallback.endInterval("frame", pipelineSignpost) }
+            let pipelineSignpost = FramePipelineSignpost.beginInterval(FramePipelineSignpost.captureCallback, "frame")
+            defer { FramePipelineSignpost.endInterval(FramePipelineSignpost.captureCallback, "frame", pipelineSignpost) }
 
             // Compute lock-free frame metadata up front so liveness, cadence,
             // dirty-rect accounting, and static-screen sampling all share a
@@ -1531,10 +1531,9 @@ class ScreenCapture {
             let queuedLeaseID = hdrLeaseID
             // The capture queue can begin the next hop before the encode
             // queue ends this one, so overlapping intervals need unique IDs.
-            let hopID = FramePipelineSignpost.encodeQueueHop.makeSignpostID()
-            let hopSignpost = FramePipelineSignpost.encodeQueueHop.beginInterval("hop", id: hopID)
+            let hopSignpost = FramePipelineSignpost.beginInterval(FramePipelineSignpost.encodeQueueHop, "hop", uniqueID: true)
             queue.async {
-                FramePipelineSignpost.encodeQueueHop.endInterval("hop", hopSignpost)
+                FramePipelineSignpost.endInterval(FramePipelineSignpost.encodeQueueHop, "hop", hopSignpost)
                 // Stamp before validating capture so a concurrently retired frame cannot adopt the next transport.
                 let transportGeneration = WirelessTransportPressure.currentGeneration
                 // Coalesce generation check, encoder lookup, and acceptingFrames

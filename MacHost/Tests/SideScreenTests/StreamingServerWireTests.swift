@@ -98,6 +98,38 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertEqual(WireMessage.clientSupportsHostIdle, 16)
         XCTAssertEqual(WireMessage.hostIdle, 17)
         XCTAssertEqual(WireMessage.hostActive, 18)
+        XCTAssertEqual(WireMessage.clientSupportsRefreshRate, 19)
+        XCTAssertEqual(WireMessage.hostRefreshRate, 20)
+    }
+
+    func testHostRefreshRatePayloadClampsAndEncodesBigEndian() {
+        XCTAssertEqual(
+            StreamingServer.hostRefreshRatePayload(hz: 60),
+            Data([WireMessage.hostRefreshRate, 0x00, 0x3C])
+        )
+        XCTAssertEqual(
+            StreamingServer.hostRefreshRatePayload(hz: 120),
+            Data([WireMessage.hostRefreshRate, 0x00, 0x78])
+        )
+        XCTAssertEqual(
+            StreamingServer.hostRefreshRatePayload(hz: 0),
+            Data([WireMessage.hostRefreshRate, 0x00, 0x01])
+        )
+        XCTAssertEqual(
+            StreamingServer.hostRefreshRatePayload(hz: 999),
+            Data([WireMessage.hostRefreshRate, 0x00, 0xF0])
+        )
+    }
+
+    func testFramePipelineSignpostOptInParsing() {
+        XCTAssertFalse(FramePipelineSignpost.isEnabled(environment: [:], defaultsValue: false))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: [:], defaultsValue: true))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "1"], defaultsValue: false))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "true"], defaultsValue: false))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": " YES \n"], defaultsValue: false))
+        XCTAssertFalse(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "0"], defaultsValue: true))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "   "], defaultsValue: true))
+        XCTAssertFalse(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": ""], defaultsValue: false))
     }
 
     /// Android builds from before the move to 15 still send decoder limits
