@@ -278,6 +278,32 @@ class PowerPolicyTest {
     }
 
     @Test
+    fun invalidOrUnboundedHostRefreshRateFallsBackOrClamps() {
+        val base =
+            PowerPolicyInput(
+                streaming = true,
+                foreground = true,
+                interactive = true,
+                externallyPowered = true,
+                powerSaveMode = false,
+                maxRefreshRateHz = 120f,
+            )
+        assertEquals(120f, PowerPolicy.decide(base.copy(hostRefreshRateHz = null)).requestedRefreshRateHz, 0f)
+        assertEquals(120f, PowerPolicy.decide(base.copy(hostRefreshRateHz = Float.NaN)).requestedRefreshRateHz, 0f)
+        assertEquals(120f, PowerPolicy.decide(base.copy(hostRefreshRateHz = Float.POSITIVE_INFINITY)).requestedRefreshRateHz, 0f)
+        assertEquals(120f, PowerPolicy.decide(base.copy(hostRefreshRateHz = 0f)).requestedRefreshRateHz, 0f)
+        assertEquals(120f, PowerPolicy.decide(base.copy(hostRefreshRateHz = 240f)).requestedRefreshRateHz, 0f)
+        assertEquals(
+            60f,
+            PowerPolicy.decide(base.copy(wireless = true, hostRefreshRateHz = 120f)).requestedRefreshRateHz,
+            0f,
+        )
+        val powerSaveCapped = PowerPolicy.decide(base.copy(powerSaveMode = true, hostRefreshRateHz = 60f))
+        assertEquals(60f, powerSaveCapped.requestedRefreshRateHz, 0f)
+        assertEquals("battery-saver", powerSaveCapped.reason)
+    }
+
+    @Test
     fun idleDisconnectKeepsTheConfiguredWindowOnExternalPower() {
         assertEquals(300, PowerPolicy.idleDisconnectSecs(300, externallyPowered = true))
     }

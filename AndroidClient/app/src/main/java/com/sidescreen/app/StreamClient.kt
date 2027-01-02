@@ -909,6 +909,13 @@ class StreamClient(
         }
         bytesReceived = 0L
         framesReceived = 0L
+        diagFrameCount = 0L
+        frameCallbackAccumNs = 0L
+        frameCallbackSamples = 0
+        hostCaptureSeen = false
+        hostCaptureSampleCount = 0L
+        hostCaptureAgeSumNs = 0L
+        hostCaptureAgeSamples = 0L
         lastStatsTimeNs = System.nanoTime()
         lastFrameStatsLogNs = 0L
         lastCaptureArrivalLogNs = 0L

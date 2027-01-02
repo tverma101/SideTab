@@ -27,7 +27,8 @@ import os
 /// so steady-state streaming pays a single static bool check per stage.
 ///
 /// Record a trace with:
-///   SIDESCREEN_SIGNPOSTS=1 xcrun xctrace record --template 'Time Profiler' \
+///   xcrun xctrace record --template 'Time Profiler' \
+///     --env SIDESCREEN_SIGNPOSTS=1 \
 ///     --launch -- /Applications/SideScreen.app/Contents/MacOS/SideScreen
 enum FramePipelineSignpost {
     private static let subsystem = "com.sidescreen.framepipeline"
@@ -37,7 +38,9 @@ enum FramePipelineSignpost {
     static func isEnabled(environment: [String: String], defaultsValue: Bool) -> Bool {
         if let raw = environment[environmentKey] {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return trimmed == "1" || trimmed == "true" || trimmed == "yes"
+            if !trimmed.isEmpty {
+                return trimmed == "1" || trimmed == "true" || trimmed == "yes"
+            }
         }
         return defaultsValue
     }

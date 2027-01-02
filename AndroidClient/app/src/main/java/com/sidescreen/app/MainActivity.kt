@@ -2606,16 +2606,23 @@ class MainActivity : AppCompatActivity() {
                 mainDiag { "onHostRefreshRate: ${hz}Hz" }
                 applyPowerPolicy()
                 val dec = videoDecoder
+                val inFlightRate =
+                    inFlightPipelineKey?.let { pending ->
+                        (pending.targetFrameRate?.toFloat() ?: DisplayRefreshPolicy.STREAM_INTENT_HZ)
+                            .coerceAtLeast(30f)
+                            .toInt()
+                    }
+                val currentRate = dec?.effectiveTargetFrameRate ?: inFlightRate
                 val desiredRate =
                     if (client.isWirelessSession) {
                         WirelessFreshnessPolicy.TARGET_FRAME_RATE
                     } else {
                         hz.coerceAtLeast(30)
                     }
-                if (dec != null && dec.effectiveTargetFrameRate != desiredRate) {
+                if (currentRate != null && currentRate != desiredRate) {
                     mainDiag(
                         "Host refresh rate changed to ${desiredRate}Hz — recreating decoder " +
-                            "(was ${dec.effectiveTargetFrameRate}Hz)",
+                            "(was ${currentRate}Hz)",
                     )
                     releaseVideoPipeline()
                     initializeDecoderForCurrentSurface()

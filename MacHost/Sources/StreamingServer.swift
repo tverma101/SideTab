@@ -378,6 +378,9 @@ class StreamingServer {
         /// teardown queued by a dying video session cannot kill a newer
         /// control connection installed before that block runs.
         var controlEpoch: UInt64 = 0
+        /// Incremented on every video-socket install so async updates queued
+        /// for a previous client cannot prematurely publish its replacement.
+        var videoConnectionEpoch: UInt64 = 0
         /// Mirrors `controlConnection != nil && controlAuthenticated` under
         /// the leaf lock so the main-actor status tick can read it without a
         /// synchronous hop onto controlQueue.
@@ -1210,6 +1213,7 @@ class StreamingServer {
         sessionState.withLock { state in
             state.connectionReady = false
             state.inputGeneration &+= 1
+            state.videoConnectionEpoch &+= 1
             state.clientSupportsFrameMetadata = false
             state.clientSupportsRefreshRate = false
             state.clientIsAvcOnly = false
@@ -2084,14 +2088,24 @@ class StreamingServer {
 
     func setHostRefreshRate(_ hz: Int) {
         let normalized = Self.normalizedRefreshRate(hz)
-        let shouldSend = sessionState.withLock { state -> Bool in
+        let expectedEpoch: UInt64? = sessionState.withLock { state in
             let changed = state.hostRefreshRateHz != normalized
             state.hostRefreshRateHz = normalized
-            return changed && state.startupPublished && state.clientSupportsRefreshRate && !state.stopped
+            guard changed, state.startupPublished, state.clientSupportsRefreshRate, !state.stopped else {
+                return nil
+            }
+            return state.videoConnectionEpoch
         }
-        guard shouldSend else { return }
+        guard let expectedEpoch else { return }
         networkQueue.async { [weak self] in
             guard let self, let conn = self.connection else { return }
+            let stillCurrent = self.sessionState.withLock { state in
+                state.videoConnectionEpoch == expectedEpoch
+                    && state.startupPublished
+                    && state.clientSupportsRefreshRate
+                    && !state.stopped
+            }
+            guard stillCurrent else { return }
             self.finishProtocolStartup(on: conn)
         }
     }

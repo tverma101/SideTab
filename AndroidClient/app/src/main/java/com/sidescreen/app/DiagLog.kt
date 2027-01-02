@@ -24,6 +24,7 @@ object DiagLog {
     private const val MAX_BATCH_LINES = 256
     private const val FLUSH_INTERVAL_NS = 5_000_000_000L
     private const val EXISTS_CHECK_BATCH_INTERVAL = 32
+    private const val EXISTS_CHECK_INTERVAL_NS = 5_000_000_000L
 
     /** Shared cadence for healthy periodic telemetry (matches MacHost's 15 s pipeline log). */
     const val PERIODIC_STATS_INTERVAL_NS = 15_000_000_000L
@@ -51,6 +52,7 @@ object DiagLog {
     private var openFileBytes = 0L
     private val drainBatch = ArrayList<String>(MAX_BATCH_LINES)
     private var batchesSinceExistsCheck = 0
+    private var lastExistsCheckNs = 0L
     private var lastFlushNs = 0L
 
     private val logExecutor =
@@ -104,6 +106,7 @@ object DiagLog {
     private fun drainLoop() {
         while (true) {
             drainBatch.clear()
+            val queueDrainedEmpty: Boolean
             synchronized(queueLock) {
                 if (pendingLines.isEmpty()) {
                     drainScheduled = false
@@ -111,6 +114,7 @@ object DiagLog {
                 }
                 val count = minOf(MAX_BATCH_LINES, pendingLines.size)
                 repeat(count) { drainBatch.add(pendingLines.removeFirst()) }
+                queueDrainedEmpty = pendingLines.isEmpty()
             }
 
             val file = logFile
@@ -121,15 +125,19 @@ object DiagLog {
             }
             try {
                 val batchSize = drainBatch.size
-                val writer = ensureWriter(file)
+                val nowNs = System.nanoTime()
+                val writer = ensureWriter(file, nowNs)
                 for (i in 0 until batchSize) {
                     val line = drainBatch[i]
                     writer.write(line)
                     openFileBytes += line.length.toLong()
                 }
-                val nowNs = System.nanoTime()
                 val shouldRotate = openFileBytes > MAX_LOG_SIZE
+                // Flush on idle (queue drained empty) so tail errors/state transitions
+                // are persisted promptly and never lost in BufferedWriter, while still
+                // batching up to MAX_BATCH_LINES during sustained bursts.
                 if (shouldRotate ||
+                    queueDrainedEmpty ||
                     batchSize >= MAX_BATCH_LINES ||
                     lastFlushNs == 0L ||
                     nowNs - lastFlushNs >= FLUSH_INTERVAL_NS
@@ -150,14 +158,17 @@ object DiagLog {
         }
     }
 
-    private fun ensureWriter(file: File): BufferedWriter {
+    private fun ensureWriter(file: File, nowNs: Long): BufferedWriter {
         val existing = openWriter
         if (existing != null && openFile == file) {
-            if (batchesSinceExistsCheck < EXISTS_CHECK_BATCH_INTERVAL) {
+            val withinBatchLimit = batchesSinceExistsCheck < EXISTS_CHECK_BATCH_INTERVAL
+            val withinTimeLimit = lastExistsCheckNs != 0L && nowNs - lastExistsCheckNs < EXISTS_CHECK_INTERVAL_NS
+            if (withinBatchLimit && withinTimeLimit) {
                 batchesSinceExistsCheck++
                 return existing
             }
             batchesSinceExistsCheck = 0
+            lastExistsCheckNs = nowNs
             if (file.exists()) {
                 return existing
             }
@@ -171,6 +182,7 @@ object DiagLog {
         openWriter = writer
         openFileBytes = if (file.exists()) file.length() else 0L
         batchesSinceExistsCheck = 0
+        lastExistsCheckNs = nowNs
         return writer
     }
 
@@ -180,6 +192,7 @@ object DiagLog {
         openFile = null
         openFileBytes = 0L
         batchesSinceExistsCheck = 0
+        lastExistsCheckNs = 0L
         lastFlushNs = 0L
     }
 

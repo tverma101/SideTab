@@ -126,7 +126,10 @@ final class StreamingServerWireTests: XCTestCase {
         XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: [:], defaultsValue: true))
         XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "1"], defaultsValue: false))
         XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "true"], defaultsValue: false))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": " YES \n"], defaultsValue: false))
         XCTAssertFalse(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "0"], defaultsValue: true))
+        XCTAssertTrue(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": "   "], defaultsValue: true))
+        XCTAssertFalse(FramePipelineSignpost.isEnabled(environment: ["SIDESCREEN_SIGNPOSTS": ""], defaultsValue: false))
     }
 
     /// Android builds from before the move to 15 still send decoder limits

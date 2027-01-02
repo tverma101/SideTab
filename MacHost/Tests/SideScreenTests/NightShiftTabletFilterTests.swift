@@ -82,37 +82,106 @@ final class NightShiftTabletFilterTests: XCTestCase {
     func testMonitorRelaxesFallbackPollWhenNotificationsAreAvailable() async throws {
         var reading = NightShiftReading(active: false, automaticScheduleEnabled: false, strength: 0.5, kelvin: 6_500)
         var emissions: [NightShiftTarget] = []
+        var probeCalls = 0
         var notifyHandler: (() -> Void)?
         var unregistered = false
+        let updated = expectation(description: "coalesced notification tick")
 
         let monitor = await MainActor.run {
             let monitor = NightShiftMonitor(
                 pollS: 2.0,
-                probe: { reading },
+                probe: {
+                    probeCalls += 1
+                    return reading
+                },
                 registerNotifications: { handler in
                     notifyHandler = handler
                     return { unregistered = true }
                 }
             )
-            monitor.onChange = { emissions.append($0) }
+            monitor.onChange = { target in
+                emissions.append(target)
+                if target == NightShiftTarget(enabled: true, level: 8) {
+                    updated.fulfill()
+                }
+            }
             monitor.start()
 
             XCTAssertEqual(monitor.activePollInterval, NightShiftMonitor.notificationFallbackPollS)
             XCTAssertEqual(emissions, [.off])
+            XCTAssertEqual(probeCalls, 1)
             XCTAssertNotNil(notifyHandler)
 
             reading = NightShiftReading(active: true, automaticScheduleEnabled: false, strength: 0.8, kelvin: 3_200)
             notifyHandler?()
-            // Burst notifications coalesce onto one main-actor tick.
+            // Burst notifications coalesce onto one main-actor probe call.
             notifyHandler?()
             return monitor
         }
 
-        try await Task.sleep(nanoseconds: 200_000_000)
+        await fulfillment(of: [updated], timeout: 1.0)
+        try await Task.sleep(nanoseconds: 100_000_000)
 
         await MainActor.run {
+            XCTAssertEqual(probeCalls, 2, "two burst notifications must coalesce into a single probe()")
             XCTAssertEqual(emissions, [.off, NightShiftTarget(enabled: true, level: 8)])
             monitor.stop()
+            XCTAssertTrue(unregistered)
+            XCTAssertEqual(monitor.activePollInterval, 0)
+        }
+    }
+
+    func testMonitorStopCancelsPendingNotificationAndDeinitUnregisters() async throws {
+        var probeCalls = 0
+        var notifyHandler: (() -> Void)?
+        var unregisteredCount = 0
+
+        await MainActor.run {
+            let monitor = NightShiftMonitor(
+                pollS: 2.0,
+                probe: {
+                    probeCalls += 1
+                    return NightShiftReading(active: false, automaticScheduleEnabled: false, strength: 0.5, kelvin: 6_500)
+                },
+                registerNotifications: { handler in
+                    notifyHandler = handler
+                    return { unregisteredCount += 1 }
+                }
+            )
+            monitor.start()
+            XCTAssertEqual(probeCalls, 1)
+            notifyHandler?()
+            monitor.stop()
+            XCTAssertEqual(unregisteredCount, 1)
+        }
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        await MainActor.run {
+            XCTAssertEqual(probeCalls, 1, "stop() must cancel queued notification ticks")
+        }
+
+        await MainActor.run {
+            var ephemeral: NightShiftMonitor? = NightShiftMonitor(
+                pollS: 2.0,
+                probe: { nil },
+                registerNotifications: { _ in { unregisteredCount += 1 } }
+            )
+            ephemeral?.start()
+            ephemeral = nil
+            XCTAssertEqual(unregisteredCount, 2, "deinit must unregister notifications if stop() was not called")
+        }
+    }
+
+    func testMonitorReentrantStopInInitialTickSkipsFallbackTimer() async {
+        await MainActor.run {
+            var unregistered = false
+            let monitor = NightShiftMonitor(
+                pollS: 2.0,
+                probe: { NightShiftReading(active: false, automaticScheduleEnabled: false, strength: 0.5, kelvin: 6_500) },
+                registerNotifications: { _ in { unregistered = true } }
+            )
+            monitor.onChange = { _ in monitor.stop() }
+            monitor.start()
             XCTAssertTrue(unregistered)
             XCTAssertEqual(monitor.activePollInterval, 0)
         }

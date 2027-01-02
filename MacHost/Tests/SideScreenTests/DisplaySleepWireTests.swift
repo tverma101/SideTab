@@ -397,6 +397,62 @@ final class DisplaySleepWireTests: XCTestCase {
         XCTAssertEqual(startup[4], WireMessage.displayConfig)
     }
 
+    func testLateRefreshRateAdvertDynamicUpdateAndLegacyReconnect() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        let negotiations = OSAllocatedUnfairLock(initialState: 0)
+        let connectedCount = OSAllocatedUnfairLock(initialState: 0)
+        server.onCodecNegotiated = { _ in negotiations.withLock { $0 += 1 } }
+        server.onClientConnected = { _ in connectedCount.withLock { $0 += 1 } }
+        server.setHostRefreshRate(60)
+        server.start()
+        defer { server.stop() }
+
+        // 1. Client connects without tag 19: must not receive tag 20.
+        let client1 = try await connect(to: server)
+        let legacyPreamble = Data([
+            WireMessage.clientSupportsHostIdle,
+            WireMessage.clientDecoderLimits, 0xC0, 0x80, 0xC0, 0x80,
+            WireMessage.clientSupportsStylus,
+            WireMessage.clientSupportsFrameMetadata,
+        ])
+        client1.send(content: legacyPreamble, completion: .contentProcessed { _ in })
+        let startup1 = try await receive(1 + 13, from: client1)
+        XCTAssertEqual(startup1[0], WireMessage.serverSupportsStylus)
+        XCTAssertEqual(startup1[1], WireMessage.displayConfig)
+
+        // 2. Late standalone tag 19 sends only hostRefreshRate (no duplicate displayConfig / negotiation).
+        // Because `ping` emits `pong` inside the loop while deferred startup runs at loop exit,
+        // verify tag 19 emits hostRefreshRate (3B) and a following ping replies with pong immediately.
+        let lateAdvert = Data([WireMessage.clientSupportsRefreshRate, WireMessage.ping, 1, 2, 3, 4, 5, 6, 7, 8])
+        client1.send(content: lateAdvert, completion: .contentProcessed { _ in })
+        let lateReply = try await receive(9 + 3, from: client1)
+        XCTAssertEqual(lateReply[0], WireMessage.pong)
+        XCTAssertEqual(Array(lateReply[9..<12]), [WireMessage.hostRefreshRate, 0x00, 0x3C])
+        XCTAssertEqual(negotiations.withLock { $0 }, 1)
+        XCTAssertEqual(connectedCount.withLock { $0 }, 1)
+
+        // 3. Dynamic rate update sends new tag 20 to the opted-in client.
+        server.setHostRefreshRate(120)
+        let dynamicRate = try await receive(3, from: client1)
+        XCTAssertEqual(Array(dynamicRate), [WireMessage.hostRefreshRate, 0x00, 0x78])
+
+        // 4. Reconnect with a legacy client (no tag 19): capability must reset so tag 20 is never sent.
+        client1.cancel()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let client2 = try await connect(to: server)
+        defer { client2.cancel() }
+        client2.send(content: legacyPreamble, completion: .contentProcessed { _ in })
+        let startup2 = try await receive(1 + 13, from: client2)
+        XCTAssertEqual(startup2[0], WireMessage.serverSupportsStylus)
+        XCTAssertEqual(startup2[1], WireMessage.displayConfig)
+        let ping2 = Data([WireMessage.ping, 9, 8, 7, 6, 5, 4, 3, 2])
+        client2.send(content: ping2, completion: .contentProcessed { _ in })
+        let pong2 = try await receive(9, from: client2)
+        XCTAssertEqual(pong2[0], WireMessage.pong)
+        XCTAssertEqual(Array(pong2[1..<9]), [9, 8, 7, 6, 5, 4, 3, 2])
+    }
+
     private func touchPacket(x: Float) -> Data {
         var result = Data([2, 1])
         for value in [x.bitPattern, Float(0.5).bitPattern, UInt32(0)] {

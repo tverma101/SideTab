@@ -323,6 +323,8 @@ class VideoDecoder(
         inputBufferWaitSumNs.set(0L)
         inputBufferWaitMaxNs.set(0L)
         inputBufferWaitTimeouts.set(0L)
+        lastDecodeStatsLogNs = 0L
+        lastOutputStatsLogNs = 0L
         val thread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY)
         decoderThread = thread
         try {

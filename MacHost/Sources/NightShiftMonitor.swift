@@ -55,6 +55,7 @@ struct NightShiftTarget: Equatable {
 ///
 /// Verified on macOS 27.2: `supportsBlueLightReduction` = 1,
 /// `getStrength:` = 0.883 and `getCCT:` = 3028 K while Night Shift is on.
+@MainActor
 final class BlueLightStatusProbe {
     /// Layout of the out-struct, matching the runtime type encoding
     /// `{?=BBBi{?={?=ii}{?=ii}}QB}` (40 bytes; checked with clang's sizeof).
@@ -81,8 +82,8 @@ final class BlueLightStatusProbe {
     private typealias BoolFn = @convention(c) (AnyObject, Selector) -> UInt8
     private typealias VoidFn = @convention(c) (AnyObject, Selector) -> Void
     private typealias OutParamFn = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer) -> UInt8
-    private typealias BlockFn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
     private typealias StatusNotificationBlock = @convention(block) (UnsafeMutableRawPointer?) -> Void
+    private typealias BlockFn = @convention(c) (AnyObject, Selector, StatusNotificationBlock?) -> Void
 
     private let client: NSObject
     private let statusSel = NSSelectorFromString("getBlueLightStatus:")
@@ -97,6 +98,7 @@ final class BlueLightStatusProbe {
     private let setNotificationBlockFn: BlockFn?
     private let enableNotificationsFn: VoidFn?
     private let disableNotificationsFn: VoidFn?
+    private var notificationBlock: StatusNotificationBlock?
     private var lastReading: NightShiftReading?
 
     init?() {
@@ -120,10 +122,6 @@ final class BlueLightStatusProbe {
         disableNotificationsFn = client.method(for: disableNotificationsSel).map { unsafeBitCast($0, to: VoidFn.self) }
     }
 
-    var supportsNotifications: Bool {
-        setNotificationBlockFn != nil && enableNotificationsFn != nil && disableNotificationsFn != nil
-    }
-
     /// Subscribe to CoreBrightness change callbacks so steady-state mirroring
     /// avoids polling `CBBlueLightClient` with synchronous XPC every 2 s.
     func startNotifications(handler: @escaping () -> Void) -> Bool {
@@ -131,7 +129,8 @@ final class BlueLightStatusProbe {
             return false
         }
         let block: StatusNotificationBlock = { _ in handler() }
-        setNotificationBlockFn(client, setNotificationBlockSel, unsafeBitCast(block, to: AnyObject.self))
+        notificationBlock = block
+        setNotificationBlockFn(client, setNotificationBlockSel, block)
         enableNotificationsFn(client, enableNotificationsSel)
         return true
     }
@@ -139,12 +138,14 @@ final class BlueLightStatusProbe {
     func stopNotifications() {
         disableNotificationsFn?(client, disableNotificationsSel)
         setNotificationBlockFn?(client, setNotificationBlockSel, nil)
+        notificationBlock = nil
+        lastReading = nil
     }
 
     /// The current state, or nil when the runtime refused the status read.
     /// A missing strength selector reads as 0 rather than dropping the sample.
     /// `getCCT:` is diagnostics-only, so skip that synchronous XPC call when
-    /// active/schedule/strength match the previous sample.
+    /// active/schedule/strength match the previous sample (unless kelvin was 0).
     func read() -> NightShiftReading? {
         var status = CBBlueLightStatus()
         let ok = withUnsafeMutablePointer(to: &status) {
@@ -156,6 +157,7 @@ final class BlueLightStatusProbe {
         let strength = readFloat(strengthFn, strengthSel)
         let kelvin: Float
         if let last = lastReading,
+           last.kelvin != 0,
            last.active == active,
            last.automaticScheduleEnabled == automaticScheduleEnabled,
            last.strength == strength {
@@ -199,17 +201,23 @@ final class NightShiftMonitor {
     var onChange: ((NightShiftTarget) -> Void)?
 
     private let pollS: TimeInterval
+    private let ownedProbe: BlueLightStatusProbe?
     private let probe: () -> NightShiftReading?
     private let registerNotifications: ((@escaping () -> Void) -> (() -> Void)?)?
+    private final class StopNotificationsBox: @unchecked Sendable {
+        let stop: () -> Void
+        init(_ stop: @escaping () -> Void) { self.stop = stop }
+    }
+
     private var timer: Timer?
-    private var stopNotifications: (() -> Void)?
+    private var isStarted = false
+    private var startGeneration: UInt64 = 0
+    private var stopNotifications: StopNotificationsBox?
     private var pendingNotificationWork: DispatchWorkItem?
     private var lastEmitted: NightShiftTarget?
     private var lastLogged: NightShiftReading?
     private var reportedUnavailable = false
     private(set) var activePollInterval: TimeInterval = 0
-
-    private static let sharedProbe = BlueLightStatusProbe()
 
     init(
         pollS: TimeInterval = 2.0,
@@ -217,15 +225,17 @@ final class NightShiftMonitor {
         registerNotifications: ((@escaping () -> Void) -> (() -> Void)?)? = nil
     ) {
         self.pollS = pollS
-        self.probe = probe ?? { NightShiftMonitor.sharedProbe?.read() }
+        let localProbe = probe == nil ? BlueLightStatusProbe() : nil
+        self.ownedProbe = localProbe
+        self.probe = probe ?? { [weak localProbe] in localProbe?.read() }
         if let registerNotifications {
             self.registerNotifications = registerNotifications
         } else if probe == nil {
-            self.registerNotifications = { handler in
-                guard let shared = NightShiftMonitor.sharedProbe,
-                      shared.startNotifications(handler: handler)
+            self.registerNotifications = { [weak localProbe] handler in
+                guard let localProbe,
+                      localProbe.startNotifications(handler: handler)
                 else { return nil }
-                return { shared.stopNotifications() }
+                return { [weak localProbe] in localProbe?.stopNotifications() }
             }
         } else {
             self.registerNotifications = nil
@@ -240,18 +250,24 @@ final class NightShiftMonitor {
     /// goes on the main run loop in `.common` mode so it keeps firing while a
     /// menu is open.
     func start() {
-        guard timer == nil else { return }
+        guard !isStarted else { return }
+        isStarted = true
+        startGeneration &+= 1
+        let gen = startGeneration
         stopNotifications = registerNotifications? { [weak self] in
             DispatchQueue.main.async {
                 self?.scheduleNotificationTick()
             }
-        }
+        }.map(StopNotificationsBox.init)
         let interval = Self.effectivePollInterval(
             requestedPollS: pollS,
             notificationsActive: stopNotifications != nil
         )
         activePollInterval = interval
         tick()
+        // `onChange` inside `tick()` may synchronously call `stop()`; avoid
+        // installing a dangling fallback timer in that re-entrant case.
+        guard isStarted, startGeneration == gen else { return }
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -261,12 +277,12 @@ final class NightShiftMonitor {
     }
 
     private func scheduleNotificationTick() {
-        guard timer != nil, pendingNotificationWork == nil else { return }
+        guard isStarted, pendingNotificationWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingNotificationWork = nil
-                guard self.timer != nil else { return }
+                guard self.isStarted else { return }
                 self.tick()
             }
         }
@@ -277,9 +293,11 @@ final class NightShiftMonitor {
     /// Stops watching and forgets the last value, so the next `start()`
     /// re-emits the current state even if it has not changed.
     func stop() {
+        isStarted = false
+        startGeneration &+= 1
         pendingNotificationWork?.cancel()
         pendingNotificationWork = nil
-        stopNotifications?()
+        stopNotifications?.stop()
         stopNotifications = nil
         timer?.invalidate()
         timer = nil
@@ -290,6 +308,13 @@ final class NightShiftMonitor {
     deinit {
         pendingNotificationWork?.cancel()
         timer?.invalidate()
+        if let box = stopNotifications {
+            if Thread.isMainThread {
+                box.stop()
+            } else {
+                DispatchQueue.main.async { box.stop() }
+            }
+        }
     }
 
     func tick() {

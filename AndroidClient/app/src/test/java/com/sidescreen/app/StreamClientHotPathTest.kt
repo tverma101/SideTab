@@ -76,22 +76,22 @@ class StreamClientHotPathTest {
         val bytes =
             byteArrayOf(
                 0x00,
-                0x01,
-                0x23,
+                0x81.toByte(),
+                0xFE.toByte(),
                 0x45,
                 0x01,
-                0x01,
+                0x81.toByte(),
                 0x02,
-                0x03,
+                0x93.toByte(),
                 0x04,
-                0x05,
+                0xA5.toByte(),
                 0x06,
-                0x07,
-                0x08,
+                0xF7.toByte(),
+                0xFF.toByte(),
             )
 
-        assertEquals(0x00012345, StreamClient.readIntBE(bytes, 0))
-        assertEquals(0x0102030405060708L, StreamClient.readLongBE(bytes, 5))
+        assertEquals(0x0081FE45, StreamClient.readIntBE(bytes, 0))
+        assertEquals(0x81029304A506F7FFUL.toLong(), StreamClient.readLongBE(bytes, 5))
     }
 
     @Test
@@ -100,9 +100,12 @@ class StreamClientHotPathTest {
         assertEquals(20, StreamClient.MESSAGE_HOST_REFRESH_RATE)
         assertEquals(60, StreamClient.decodeHostRefreshRateHz(0x00, 0x3C))
         assertEquals(120, StreamClient.decodeHostRefreshRateHz(0x00, 0x78))
+        assertEquals(128, StreamClient.decodeHostRefreshRateHz(0x00, 0x80))
         assertEquals(240, StreamClient.decodeHostRefreshRateHz(0x00, 0xF0))
         assertEquals(null, StreamClient.decodeHostRefreshRateHz(0x00, 0x00))
         assertEquals(null, StreamClient.decodeHostRefreshRateHz(0x00, 0xF1))
+        assertEquals(null, StreamClient.decodeHostRefreshRateHz(0x01, 0x00))
+        assertEquals(null, StreamClient.decodeHostRefreshRateHz(0xFF, 0xFF))
     }
 
     @Test
@@ -111,5 +114,8 @@ class StreamClientHotPathTest {
         assertFalse(DiagLog.shouldLogPeriodic(nowNs = 14_999_999_999L, lastLogNs = 1L))
         assertTrue(DiagLog.shouldLogPeriodic(nowNs = 15_000_000_001L, lastLogNs = 1L))
         assertTrue(DiagLog.shouldLogPeriodic(nowNs = 2_000L, lastLogNs = 1_000L, force = true))
+        // Negative/wrapping nanoTime origin must still measure elapsed interval cleanly.
+        assertFalse(DiagLog.shouldLogPeriodic(nowNs = -1L, lastLogNs = -10_000_000_000L))
+        assertTrue(DiagLog.shouldLogPeriodic(nowNs = 5_000_000_001L, lastLogNs = -10_000_000_000L))
     }
 }
