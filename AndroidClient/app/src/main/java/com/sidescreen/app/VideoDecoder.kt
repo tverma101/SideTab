@@ -84,6 +84,8 @@ class VideoDecoder(
     private var latencySumNs: Long = 0
     private var latencySamples: Int = 0
     private var latencyMaxNs: Long = 0
+    private var lastDecodeStatsLogNs: Long = 0L
+    private var lastOutputStatsLogNs: Long = 0L
 
 
     // Provision the decoder for the rate the host can send, not whatever
@@ -94,6 +96,8 @@ class VideoDecoder(
     // codec rejects the operating-rate hint.
     private val decoderTargetRate =
         (targetFrameRate?.toFloat() ?: DisplayRefreshPolicy.STREAM_INTENT_HZ).coerceAtLeast(30f)
+    internal val effectiveTargetFrameRate: Int
+        get() = decoderTargetRate.toInt()
     private val panelRefreshRate = display?.refreshRate ?: 60f
 
     @Volatile private var currentWidth = initialWidth
@@ -611,10 +615,15 @@ class VideoDecoder(
                     "keyframe=$isKeyframe, surface=$surface, valid=${surface.isValid}"
             }
         }
-        if (inputFrameCount % 60L == 0L) {
-            diagLog {
-                "Decode stats: input=$inputFrameCount, output=$outputFrameCount, " +
-                    "dropped=${droppedFrames.get()}, availBufs=${availableInputBuffers.size}"
+        if (BuildConfig.DEBUG && inputFrameCount % 60L == 0L) {
+            val nowNs = System.nanoTime()
+            val dropped = droppedFrames.get()
+            if (DiagLog.shouldLogPeriodic(nowNs, lastDecodeStatsLogNs, force = dropped > 0L)) {
+                lastDecodeStatsLogNs = nowNs
+                diagLog {
+                    "Decode stats: input=$inputFrameCount, output=$outputFrameCount, " +
+                        "dropped=$dropped, availBufs=${availableInputBuffers.size}"
+                }
             }
         }
         val generation = decoderGeneration.get()
@@ -1091,14 +1100,26 @@ class VideoDecoder(
 
     private fun logOutputStatsIfDue() {
         if (outputFrameCount % 60L != 0L) return
+        if (!BuildConfig.DEBUG) {
+            inputBufferWaitCount.set(0L)
+            inputBufferWaitSumNs.set(0L)
+            inputBufferWaitMaxNs.set(0L)
+            inputBufferWaitTimeouts.set(0L)
+            latencySumNs = 0
+            latencySamples = 0
+            latencyMaxNs = 0
+            return
+        }
         val dropped = droppedFrames.get()
+        val waitTimeoutsNow = inputBufferWaitTimeouts.get()
+        val nowNs = System.nanoTime()
+        val force = dropped > 0L || staleOutputDrops > 0L || waitTimeoutsNow > 0L
+        if (!DiagLog.shouldLogPeriodic(nowNs, lastOutputStatsLogNs, force = force)) return
+        lastOutputStatsLogNs = nowNs
         val waitCount = inputBufferWaitCount.getAndSet(0L)
         val waitSumNs = inputBufferWaitSumNs.getAndSet(0L)
         val waitMaxNs = inputBufferWaitMaxNs.getAndSet(0L)
         val waitTimeouts = inputBufferWaitTimeouts.getAndSet(0L)
-        // Formatting lives inside the lazy supplier: release builds skip the
-        // averages and String.format calls entirely, while the accumulator
-        // resets above run unconditionally.
         diagLog {
             val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
             val maxMs = latencyMaxNs / 1_000_000.0

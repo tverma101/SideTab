@@ -20,18 +20,32 @@ import os
 ///
 /// Cost when no trace is being recorded is not zero: on macOS 27 / Apple
 /// silicon `OSSignposter.isEnabled` is true by default, and one begin/end
-/// interval pair measures ~1 µs (~4 µs for the four intervals on a frame,
-/// ~0.02% of a 16.7 ms budget). The earlier "few nanoseconds / no-op" claim
-/// was wrong. Intervals whose begin and end can overlap (`encodeQueueHop`,
-/// `vtOutputCallback`) must pass a unique `OSSignpostID`: the default
-/// `.exclusive` ID is only valid when at most one interval with that name
-/// is in flight.
+/// interval pair measures ~1 µs (~5 µs across all five stages on a frame).
+/// These intervals are therefore gated behind an explicit launch-time opt-in
+/// (`SIDESCREEN_SIGNPOSTS=1` or
+/// `defaults write com.sidescreen.app SideScreen_exp_signposts -bool true`)
+/// so steady-state streaming pays a single static bool check per stage.
 ///
 /// Record a trace with:
-///   xcrun xctrace record --template 'Time Profiler' \
+///   SIDESCREEN_SIGNPOSTS=1 xcrun xctrace record --template 'Time Profiler' \
 ///     --launch -- /Applications/SideScreen.app/Contents/MacOS/SideScreen
 enum FramePipelineSignpost {
     private static let subsystem = "com.sidescreen.framepipeline"
+    static let defaultsKey = "SideScreen_exp_signposts"
+    static let environmentKey = "SIDESCREEN_SIGNPOSTS"
+
+    static func isEnabled(environment: [String: String], defaultsValue: Bool) -> Bool {
+        if let raw = environment[environmentKey] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed == "1" || trimmed == "true" || trimmed == "yes"
+        }
+        return defaultsValue
+    }
+
+    static let isEnabled: Bool = isEnabled(
+        environment: ProcessInfo.processInfo.environment,
+        defaultsValue: UserDefaults.standard.bool(forKey: defaultsKey)
+    )
 
     // Category names double as the stage labels Instruments displays. These are
     // string literals rather than an enum because `OSSignposter` takes a
@@ -43,4 +57,28 @@ enum FramePipelineSignpost {
     static let vtOutputCallback =
         OSSignposter(subsystem: subsystem, category: "VT output / Annex-B framing")
     static let socketSend = OSSignposter(subsystem: subsystem, category: "NWConnection send")
+
+    @inline(__always)
+    static func beginInterval(
+        _ signposter: OSSignposter,
+        _ name: StaticString,
+        uniqueID: Bool = false
+    ) -> OSSignpostIntervalState? {
+        guard isEnabled else { return nil }
+        if uniqueID {
+            let id = signposter.makeSignpostID()
+            return signposter.beginInterval(name, id: id)
+        }
+        return signposter.beginInterval(name)
+    }
+
+    @inline(__always)
+    static func endInterval(
+        _ signposter: OSSignposter,
+        _ name: StaticString,
+        _ state: OSSignpostIntervalState?
+    ) {
+        guard let state else { return }
+        signposter.endInterval(name, state)
+    }
 }

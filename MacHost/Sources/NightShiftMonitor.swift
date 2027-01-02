@@ -79,15 +79,25 @@ final class BlueLightStatusProbe {
     }
 
     private typealias BoolFn = @convention(c) (AnyObject, Selector) -> UInt8
+    private typealias VoidFn = @convention(c) (AnyObject, Selector) -> Void
     private typealias OutParamFn = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer) -> UInt8
+    private typealias BlockFn = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+    private typealias StatusNotificationBlock = @convention(block) (UnsafeMutableRawPointer?) -> Void
 
     private let client: NSObject
     private let statusSel = NSSelectorFromString("getBlueLightStatus:")
     private let strengthSel = NSSelectorFromString("getStrength:")
     private let cctSel = NSSelectorFromString("getCCT:")
+    private let setNotificationBlockSel = NSSelectorFromString("setStatusNotificationBlock:")
+    private let enableNotificationsSel = NSSelectorFromString("enableNotifications")
+    private let disableNotificationsSel = NSSelectorFromString("disableNotifications")
     private let statusFn: OutParamFn
     private let strengthFn: OutParamFn?
     private let cctFn: OutParamFn?
+    private let setNotificationBlockFn: BlockFn?
+    private let enableNotificationsFn: VoidFn?
+    private let disableNotificationsFn: VoidFn?
+    private var lastReading: NightShiftReading?
 
     init?() {
         guard Bundle(path: "/System/Library/PrivateFrameworks/CoreBrightness.framework")?.load() == true,
@@ -105,22 +115,62 @@ final class BlueLightStatusProbe {
         statusFn = unsafeBitCast(statusImp, to: OutParamFn.self)
         strengthFn = client.method(for: strengthSel).map { unsafeBitCast($0, to: OutParamFn.self) }
         cctFn = client.method(for: cctSel).map { unsafeBitCast($0, to: OutParamFn.self) }
+        setNotificationBlockFn = client.method(for: setNotificationBlockSel).map { unsafeBitCast($0, to: BlockFn.self) }
+        enableNotificationsFn = client.method(for: enableNotificationsSel).map { unsafeBitCast($0, to: VoidFn.self) }
+        disableNotificationsFn = client.method(for: disableNotificationsSel).map { unsafeBitCast($0, to: VoidFn.self) }
+    }
+
+    var supportsNotifications: Bool {
+        setNotificationBlockFn != nil && enableNotificationsFn != nil && disableNotificationsFn != nil
+    }
+
+    /// Subscribe to CoreBrightness change callbacks so steady-state mirroring
+    /// avoids polling `CBBlueLightClient` with synchronous XPC every 2 s.
+    func startNotifications(handler: @escaping () -> Void) -> Bool {
+        guard let setNotificationBlockFn, let enableNotificationsFn, disableNotificationsFn != nil else {
+            return false
+        }
+        let block: StatusNotificationBlock = { _ in handler() }
+        setNotificationBlockFn(client, setNotificationBlockSel, unsafeBitCast(block, to: AnyObject.self))
+        enableNotificationsFn(client, enableNotificationsSel)
+        return true
+    }
+
+    func stopNotifications() {
+        disableNotificationsFn?(client, disableNotificationsSel)
+        setNotificationBlockFn?(client, setNotificationBlockSel, nil)
     }
 
     /// The current state, or nil when the runtime refused the status read.
     /// A missing strength selector reads as 0 rather than dropping the sample.
+    /// `getCCT:` is diagnostics-only, so skip that synchronous XPC call when
+    /// active/schedule/strength match the previous sample.
     func read() -> NightShiftReading? {
         var status = CBBlueLightStatus()
         let ok = withUnsafeMutablePointer(to: &status) {
             statusFn(client, statusSel, UnsafeMutableRawPointer($0))
         }
         guard ok != 0 else { return nil }
-        return NightShiftReading(
-            active: status.enabled != 0,
-            automaticScheduleEnabled: status.automaticScheduleEnabled != 0,
-            strength: readFloat(strengthFn, strengthSel),
-            kelvin: readFloat(cctFn, cctSel)
+        let active = status.enabled != 0
+        let automaticScheduleEnabled = status.automaticScheduleEnabled != 0
+        let strength = readFloat(strengthFn, strengthSel)
+        let kelvin: Float
+        if let last = lastReading,
+           last.active == active,
+           last.automaticScheduleEnabled == automaticScheduleEnabled,
+           last.strength == strength {
+            kelvin = last.kelvin
+        } else {
+            kelvin = readFloat(cctFn, cctSel)
+        }
+        let reading = NightShiftReading(
+            active: active,
+            automaticScheduleEnabled: automaticScheduleEnabled,
+            strength: strength,
+            kelvin: kelvin
         )
+        lastReading = reading
+        return reading
     }
 
     private func readFloat(_ fn: OutParamFn?, _ sel: Selector) -> Float {
@@ -131,28 +181,59 @@ final class BlueLightStatusProbe {
     }
 }
 
-/// Polls Night Shift at ~0.5 Hz and reports a new `NightShiftTarget` only when
-/// it changes, so dragging the Mac's slider costs a handful of updates.
+/// Watches Night Shift via CoreBrightness notifications (with a relaxed
+/// fallback poll when notifications are available, or ~0.5 Hz polling if not)
+/// and reports a new `NightShiftTarget` only when it changes, so dragging the
+/// Mac's slider costs a handful of updates.
 ///
 /// ScreenCaptureKit captures before the display's color transforms, so the
 /// streamed picture stays neutral while the Mac's panels go warm. The tablet
 /// therefore has to warm itself; `NightShiftTabletFilter` does that.
 @MainActor
 final class NightShiftMonitor {
+    /// Slow safety poll while `CBBlueLightClient` notifications are active.
+    nonisolated static let notificationFallbackPollS: TimeInterval = 30.0
+    /// Coalesce rapid notification bursts (e.g., slider drags) on the main actor.
+    nonisolated static let notificationCoalesceS: TimeInterval = 0.05
+
     var onChange: ((NightShiftTarget) -> Void)?
 
     private let pollS: TimeInterval
     private let probe: () -> NightShiftReading?
+    private let registerNotifications: ((@escaping () -> Void) -> (() -> Void)?)?
     private var timer: Timer?
+    private var stopNotifications: (() -> Void)?
+    private var pendingNotificationWork: DispatchWorkItem?
     private var lastEmitted: NightShiftTarget?
     private var lastLogged: NightShiftReading?
     private var reportedUnavailable = false
+    private(set) var activePollInterval: TimeInterval = 0
 
     private static let sharedProbe = BlueLightStatusProbe()
 
-    init(pollS: TimeInterval = 2.0, probe: (() -> NightShiftReading?)? = nil) {
+    init(
+        pollS: TimeInterval = 2.0,
+        probe: (() -> NightShiftReading?)? = nil,
+        registerNotifications: ((@escaping () -> Void) -> (() -> Void)?)? = nil
+    ) {
         self.pollS = pollS
         self.probe = probe ?? { NightShiftMonitor.sharedProbe?.read() }
+        if let registerNotifications {
+            self.registerNotifications = registerNotifications
+        } else if probe == nil {
+            self.registerNotifications = { handler in
+                guard let shared = NightShiftMonitor.sharedProbe,
+                      shared.startNotifications(handler: handler)
+                else { return nil }
+                return { shared.stopNotifications() }
+            }
+        } else {
+            self.registerNotifications = nil
+        }
+    }
+
+    static func effectivePollInterval(requestedPollS: TimeInterval, notificationsActive: Bool) -> TimeInterval {
+        notificationsActive ? max(requestedPollS, notificationFallbackPollS) : requestedPollS
     }
 
     /// Emits the current state immediately, then on every change. The timer
@@ -160,24 +241,54 @@ final class NightShiftMonitor {
     /// menu is open.
     func start() {
         guard timer == nil else { return }
+        stopNotifications = registerNotifications? { [weak self] in
+            DispatchQueue.main.async {
+                self?.scheduleNotificationTick()
+            }
+        }
+        let interval = Self.effectivePollInterval(
+            requestedPollS: pollS,
+            notificationsActive: stopNotifications != nil
+        )
+        activePollInterval = interval
         tick()
-        let t = Timer(timeInterval: pollS, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        t.tolerance = pollS >= 2.0 ? 0.5 : pollS * 0.25
+        t.tolerance = interval >= 10.0 ? min(5.0, interval * 0.2) : (interval >= 2.0 ? 0.5 : interval * 0.25)
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
 
-    /// Stops polling and forgets the last value, so the next `start()`
+    private func scheduleNotificationTick() {
+        guard timer != nil, pendingNotificationWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingNotificationWork = nil
+                guard self.timer != nil else { return }
+                self.tick()
+            }
+        }
+        pendingNotificationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.notificationCoalesceS, execute: work)
+    }
+
+    /// Stops watching and forgets the last value, so the next `start()`
     /// re-emits the current state even if it has not changed.
     func stop() {
+        pendingNotificationWork?.cancel()
+        pendingNotificationWork = nil
+        stopNotifications?()
+        stopNotifications = nil
         timer?.invalidate()
         timer = nil
+        activePollInterval = 0
         lastEmitted = nil
     }
 
     deinit {
+        pendingNotificationWork?.cancel()
         timer?.invalidate()
     }
 

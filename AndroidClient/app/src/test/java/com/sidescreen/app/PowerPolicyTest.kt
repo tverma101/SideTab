@@ -213,6 +213,71 @@ class PowerPolicyTest {
     }
 
     @Test
+    fun poweredStreamingCapsRefreshRateToHost60Hz() {
+        val decision =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    hostRefreshRateHz = 60f,
+                ),
+            )
+
+        assertEquals(60f, decision.requestedRefreshRateHz, 0f)
+        assertTrue(decision.keepScreenOn)
+        assertFalse(decision.requestsHighRefreshRate)
+        assertEquals("powered-host-rate", decision.reason)
+    }
+
+    @Test
+    fun poweredStreamingHonorsHost90HzAnd120Hz() {
+        val ninety =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    hostRefreshRateHz = 90f,
+                ),
+            )
+        val oneTwenty =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    hostRefreshRateHz = 120f,
+                ),
+            )
+        val lowHost =
+            PowerPolicy.decide(
+                PowerPolicyInput(
+                    streaming = true,
+                    foreground = true,
+                    interactive = true,
+                    externallyPowered = true,
+                    powerSaveMode = false,
+                    maxRefreshRateHz = 120f,
+                    hostRefreshRateHz = 30f,
+                ),
+            )
+
+        assertEquals(90f, ninety.requestedRefreshRateHz, 0f)
+        assertEquals(120f, oneTwenty.requestedRefreshRateHz, 0f)
+        assertEquals(60f, lowHost.requestedRefreshRateHz, 0f)
+    }
+
+    @Test
     fun idleDisconnectKeepsTheConfiguredWindowOnExternalPower() {
         assertEquals(300, PowerPolicy.idleDisconnectSecs(300, externallyPowered = true))
     }

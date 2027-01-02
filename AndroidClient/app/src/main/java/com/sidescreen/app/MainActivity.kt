@@ -271,6 +271,7 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var hostVideoIdle = false
+    @Volatile private var hostRefreshRateHz: Int? = null
     // A server status is only learned from an explicit stream attempt. Keeping
     // this as a local last-known value prevents the idle checklist from opening
     // a socket every few seconds and looking like a reconnect loop.
@@ -695,6 +696,7 @@ class MainActivity : AppCompatActivity() {
                     powerSaveMode = powerSaveMode,
                     maxRefreshRateHz = panelMax,
                     wireless = streamClient?.isWirelessSession == true,
+                    hostRefreshRateHz = hostRefreshRateHz?.toFloat(),
                 ),
             )
 
@@ -1976,6 +1978,12 @@ class MainActivity : AppCompatActivity() {
                 vsrSharpness = prefs.vsrSharpness,
                 vsrEdgeThreshold = prefs.vsrEdgeThreshold,
                 wirelessSession = streamClient?.isWirelessSession == true,
+                targetFrameRate =
+                    if (streamClient?.isWirelessSession == true) {
+                        WirelessFreshnessPolicy.TARGET_FRAME_RATE
+                    } else {
+                        hostRefreshRateHz
+                    },
             )
         val key = request.key()
         if (key == inFlightPipelineKey) {
@@ -2048,6 +2056,7 @@ class MainActivity : AppCompatActivity() {
         val vsrSharpness: Float,
         val vsrEdgeThreshold: Float,
         val wirelessSession: Boolean,
+        val targetFrameRate: Int?,
     ) {
         fun key() =
             VideoPipelineKey(
@@ -2062,6 +2071,7 @@ class MainActivity : AppCompatActivity() {
                 vsrSharpness = vsrSharpness,
                 vsrEdgeThreshold = vsrEdgeThreshold,
                 wirelessSession = wirelessSession,
+                targetFrameRate = targetFrameRate,
             )
     }
 
@@ -2078,6 +2088,7 @@ class MainActivity : AppCompatActivity() {
         val vsrSharpness: Float,
         val vsrEdgeThreshold: Float,
         val wirelessSession: Boolean,
+        val targetFrameRate: Int?,
     )
 
     /**
@@ -2181,8 +2192,7 @@ class MainActivity : AppCompatActivity() {
                     request.mime,
                     bufferOutput = cfl != null,
                     wireless = request.wirelessSession,
-                    targetFrameRate =
-                        if (request.wirelessSession) WirelessFreshnessPolicy.TARGET_FRAME_RATE else null,
+                    targetFrameRate = request.targetFrameRate,
                 )
             } catch (e: Exception) {
                 // The renderers are not published yet, so this is the only
@@ -2422,6 +2432,7 @@ class MainActivity : AppCompatActivity() {
     private fun clearDroppedStreamUi() {
         isConnected = false
         hostVideoIdle = false
+        hostRefreshRateHz = null
         resetSessionMetrics()
         brightnessController.restore()
         binding.hostStandbyMessage.visibility = View.GONE
@@ -2584,6 +2595,31 @@ class MainActivity : AppCompatActivity() {
         client.onCodecSelected = { isHevc ->
             runOnUiThread {
                 if (isCurrentConnection(client, generation)) onStreamCodecSelected(isHevc)
+            }
+        }
+
+        client.onHostRefreshRate = { hz ->
+            runOnUiThread {
+                if (!isCurrentConnection(client, generation)) return@runOnUiThread
+                if (hostRefreshRateHz == hz) return@runOnUiThread
+                hostRefreshRateHz = hz
+                mainDiag { "onHostRefreshRate: ${hz}Hz" }
+                applyPowerPolicy()
+                val dec = videoDecoder
+                val desiredRate =
+                    if (client.isWirelessSession) {
+                        WirelessFreshnessPolicy.TARGET_FRAME_RATE
+                    } else {
+                        hz.coerceAtLeast(30)
+                    }
+                if (dec != null && dec.effectiveTargetFrameRate != desiredRate) {
+                    mainDiag(
+                        "Host refresh rate changed to ${desiredRate}Hz — recreating decoder " +
+                            "(was ${dec.effectiveTargetFrameRate}Hz)",
+                    )
+                    releaseVideoPipeline()
+                    initializeDecoderForCurrentSurface()
+                }
             }
         }
 
@@ -2971,6 +3007,7 @@ class MainActivity : AppCompatActivity() {
         releaseVideoPipeline()
         isConnected = false
         hostVideoIdle = false
+        hostRefreshRateHz = null
         resetSessionMetrics()
         brightnessController.restore()
         if (::binding.isInitialized) binding.hostStandbyMessage.visibility = View.GONE

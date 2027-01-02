@@ -22,6 +22,21 @@ object DiagLog {
     private const val MAX_LOG_SIZE = 1_048_576L // 1MB
     private const val MAX_PENDING_LINES = 1024
     private const val MAX_BATCH_LINES = 256
+    private const val FLUSH_INTERVAL_NS = 5_000_000_000L
+    private const val EXISTS_CHECK_BATCH_INTERVAL = 32
+
+    /** Shared cadence for healthy periodic telemetry (matches MacHost's 15 s pipeline log). */
+    const val PERIODIC_STATS_INTERVAL_NS = 15_000_000_000L
+
+    /** Log slow control/video pongs immediately even inside the periodic window. */
+    const val SLOW_PONG_THRESHOLD_MS = 25.0
+
+    internal fun shouldLogPeriodic(
+        nowNs: Long,
+        lastLogNs: Long,
+        intervalNs: Long = PERIODIC_STATS_INTERVAL_NS,
+        force: Boolean = false,
+    ): Boolean = force || lastLogNs == 0L || nowNs - lastLogNs >= intervalNs
 
     @Volatile
     private var logFile: File? = null
@@ -34,6 +49,9 @@ object DiagLog {
     private var openFile: File? = null
     private var openWriter: BufferedWriter? = null
     private var openFileBytes = 0L
+    private val drainBatch = ArrayList<String>(MAX_BATCH_LINES)
+    private var batchesSinceExistsCheck = 0
+    private var lastFlushNs = 0L
 
     private val logExecutor =
         Executors.newSingleThreadExecutor { runnable ->
@@ -85,45 +103,64 @@ object DiagLog {
 
     private fun drainLoop() {
         while (true) {
-            val batch =
-                synchronized(queueLock) {
-                    if (pendingLines.isEmpty()) {
-                        drainScheduled = false
-                        return
-                    }
-                    val count = minOf(MAX_BATCH_LINES, pendingLines.size)
-                    ArrayList<String>(count).also { lines ->
-                        repeat(count) { lines.add(pendingLines.removeFirst()) }
-                    }
+            drainBatch.clear()
+            synchronized(queueLock) {
+                if (pendingLines.isEmpty()) {
+                    drainScheduled = false
+                    return
                 }
+                val count = minOf(MAX_BATCH_LINES, pendingLines.size)
+                repeat(count) { drainBatch.add(pendingLines.removeFirst()) }
+            }
 
             val file = logFile
             if (file == null) {
+                drainBatch.clear()
                 closeWriter()
                 continue
             }
             try {
+                val batchSize = drainBatch.size
                 val writer = ensureWriter(file)
-                for (line in batch) {
+                for (i in 0 until batchSize) {
+                    val line = drainBatch[i]
                     writer.write(line)
                     openFileBytes += line.length.toLong()
                 }
-                writer.flush()
-                if (openFileBytes > MAX_LOG_SIZE) {
+                val nowNs = System.nanoTime()
+                val shouldRotate = openFileBytes > MAX_LOG_SIZE
+                if (shouldRotate ||
+                    batchSize >= MAX_BATCH_LINES ||
+                    lastFlushNs == 0L ||
+                    nowNs - lastFlushNs >= FLUSH_INTERVAL_NS
+                ) {
+                    writer.flush()
+                    lastFlushNs = nowNs
+                }
+                if (shouldRotate) {
                     closeWriter()
                     rotateFile(file)
                 }
             } catch (_: Exception) {
                 // Diagnostics are best-effort and must never affect streaming.
                 closeWriter()
+            } finally {
+                drainBatch.clear()
             }
         }
     }
 
     private fun ensureWriter(file: File): BufferedWriter {
         val existing = openWriter
-        if (existing != null && openFile == file && file.exists()) {
-            return existing
+        if (existing != null && openFile == file) {
+            if (batchesSinceExistsCheck < EXISTS_CHECK_BATCH_INTERVAL) {
+                batchesSinceExistsCheck++
+                return existing
+            }
+            batchesSinceExistsCheck = 0
+            if (file.exists()) {
+                return existing
+            }
         }
         closeWriter()
         if (file.exists() && file.length() > MAX_LOG_SIZE) {
@@ -133,6 +170,7 @@ object DiagLog {
         openFile = file
         openWriter = writer
         openFileBytes = if (file.exists()) file.length() else 0L
+        batchesSinceExistsCheck = 0
         return writer
     }
 
@@ -141,6 +179,8 @@ object DiagLog {
         openWriter = null
         openFile = null
         openFileBytes = 0L
+        batchesSinceExistsCheck = 0
+        lastFlushNs = 0L
     }
 
     private fun rotateFile(file: File) {

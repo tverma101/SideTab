@@ -70,4 +70,46 @@ class StreamClientHotPathTest {
             ),
         )
     }
+
+    @Test
+    fun frameHeaderBigEndianHelpersDecodeSizeAndTimestamp() {
+        val bytes =
+            byteArrayOf(
+                0x00,
+                0x01,
+                0x23,
+                0x45,
+                0x01,
+                0x01,
+                0x02,
+                0x03,
+                0x04,
+                0x05,
+                0x06,
+                0x07,
+                0x08,
+            )
+
+        assertEquals(0x00012345, StreamClient.readIntBE(bytes, 0))
+        assertEquals(0x0102030405060708L, StreamClient.readLongBE(bytes, 5))
+    }
+
+    @Test
+    fun decodeHostRefreshRateValidatesWireBounds() {
+        assertEquals(19, StreamClient.MESSAGE_CLIENT_SUPPORTS_REFRESH_RATE)
+        assertEquals(20, StreamClient.MESSAGE_HOST_REFRESH_RATE)
+        assertEquals(60, StreamClient.decodeHostRefreshRateHz(0x00, 0x3C))
+        assertEquals(120, StreamClient.decodeHostRefreshRateHz(0x00, 0x78))
+        assertEquals(240, StreamClient.decodeHostRefreshRateHz(0x00, 0xF0))
+        assertEquals(null, StreamClient.decodeHostRefreshRateHz(0x00, 0x00))
+        assertEquals(null, StreamClient.decodeHostRefreshRateHz(0x00, 0xF1))
+    }
+
+    @Test
+    fun periodicDiagLogGateRespectsIntervalAndForce() {
+        assertTrue(DiagLog.shouldLogPeriodic(nowNs = 1_000L, lastLogNs = 0L))
+        assertFalse(DiagLog.shouldLogPeriodic(nowNs = 14_999_999_999L, lastLogNs = 1L))
+        assertTrue(DiagLog.shouldLogPeriodic(nowNs = 15_000_000_001L, lastLogNs = 1L))
+        assertTrue(DiagLog.shouldLogPeriodic(nowNs = 2_000L, lastLogNs = 1_000L, force = true))
+    }
 }

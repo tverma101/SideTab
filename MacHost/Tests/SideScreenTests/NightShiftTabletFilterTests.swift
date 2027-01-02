@@ -79,6 +79,58 @@ final class NightShiftTabletFilterTests: XCTestCase {
         }
     }
 
+    func testMonitorRelaxesFallbackPollWhenNotificationsAreAvailable() async throws {
+        var reading = NightShiftReading(active: false, automaticScheduleEnabled: false, strength: 0.5, kelvin: 6_500)
+        var emissions: [NightShiftTarget] = []
+        var notifyHandler: (() -> Void)?
+        var unregistered = false
+
+        let monitor = await MainActor.run {
+            let monitor = NightShiftMonitor(
+                pollS: 2.0,
+                probe: { reading },
+                registerNotifications: { handler in
+                    notifyHandler = handler
+                    return { unregistered = true }
+                }
+            )
+            monitor.onChange = { emissions.append($0) }
+            monitor.start()
+
+            XCTAssertEqual(monitor.activePollInterval, NightShiftMonitor.notificationFallbackPollS)
+            XCTAssertEqual(emissions, [.off])
+            XCTAssertNotNil(notifyHandler)
+
+            reading = NightShiftReading(active: true, automaticScheduleEnabled: false, strength: 0.8, kelvin: 3_200)
+            notifyHandler?()
+            // Burst notifications coalesce onto one main-actor tick.
+            notifyHandler?()
+            return monitor
+        }
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        await MainActor.run {
+            XCTAssertEqual(emissions, [.off, NightShiftTarget(enabled: true, level: 8)])
+            monitor.stop()
+            XCTAssertTrue(unregistered)
+            XCTAssertEqual(monitor.activePollInterval, 0)
+        }
+    }
+
+    func testMonitorKeepsFastPollWhenNotificationsAreUnavailable() async {
+        await MainActor.run {
+            let monitor = NightShiftMonitor(
+                pollS: 2.0,
+                probe: { nil },
+                registerNotifications: { _ in nil }
+            )
+            monitor.start()
+            XCTAssertEqual(monitor.activePollInterval, 2.0)
+            monitor.stop()
+        }
+    }
+
     // MARK: - Planning
 
     func testShowSwitchesToAlwaysOnWithTheSwitchesLast() {

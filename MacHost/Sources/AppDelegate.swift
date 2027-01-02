@@ -1392,6 +1392,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let transform = config.transform
             server.setDisplaySize(width: size.width, height: size.height, rotation: transform.rotation, flipHorizontal: transform.flipHorizontal, flipVertical: transform.flipVertical)
+            server.setHostRefreshRate(sessionFrameRate)
             // Publish the server AND its callback authority in one main-actor
             // step, and only while this attempt still owns the start latch.
             // Publishing first and checking afterwards let a cancelled attempt

@@ -372,6 +372,31 @@ final class DisplaySleepWireTests: XCTestCase {
         XCTAssertEqual(negotiated.withLock { $0 }, [.h264])
     }
 
+    func testCoalescedRefreshRatePreambleSendsHostRefreshRateBeforeDisplayConfig() async throws {
+        let server = StreamingServer(port: 0, controlPort: 0)
+        server.setHostRefreshRate(60)
+        server.start()
+        defer { server.stop() }
+
+        let client = try await connect(to: server)
+        defer { client.cancel() }
+
+        let preamble = Data([
+            WireMessage.clientSupportsHostIdle,
+            WireMessage.clientDecoderLimits, 0xC0, 0x80, 0xC0, 0x80,
+            WireMessage.clientSupportsStylus,
+            WireMessage.clientSupportsFrameMetadata,
+            WireMessage.clientSupportsRefreshRate,
+        ])
+        client.send(content: preamble, completion: .contentProcessed { _ in })
+
+        // Expect: stylus ack (1B) + hostRefreshRate 60Hz (3B) + displayConfig (13B).
+        let startup = try await receive(1 + 3 + 13, from: client)
+        XCTAssertEqual(startup[0], WireMessage.serverSupportsStylus)
+        XCTAssertEqual(Array(startup[1..<4]), [WireMessage.hostRefreshRate, 0x00, 0x3C])
+        XCTAssertEqual(startup[4], WireMessage.displayConfig)
+    }
+
     private func touchPacket(x: Float) -> Data {
         var result = Data([2, 1])
         for value in [x.bitPattern, Float(0.5).bitPattern, UInt32(0)] {

@@ -48,6 +48,14 @@ enum WireMessage {
     static let clientSupportsHostIdle: UInt8 = 16
     static let hostIdle: UInt8 = 17
     static let hostActive: UInt8 = 18
+    /// Client→server, payload-free capability: "I understand hostRefreshRate
+    /// (type 20)". Old hosts consume this unknown type as one byte, so sending
+    /// it unsolicited is safe.
+    static let clientSupportsRefreshRate: UInt8 = 19
+    /// Server→client, 2-byte big-endian UInt16 refresh rate in Hz (1...240).
+    /// Sent ONLY to clients that advertised `clientSupportsRefreshRate` so
+    /// older clients never see an unknown server message.
+    static let hostRefreshRate: UInt8 = 20
     /// Client→server decoder limits as sent by Android builds from before the
     /// move to 15: the same 4-byte payload under the old tag. Without this an
     /// un-updated tablet's report is skipped a byte at a time and the input
@@ -63,7 +71,8 @@ enum WireMessage {
         ping, pong, videoFrameWithMetadata, keyframeRequest,
         clientSupportsFrameMetadata, clientAvcOnly, codecSelected, bright,
         clientSupportsStylus, serverSupportsStylus, stylusEvent,
-        clientDecoderLimits, clientSupportsHostIdle, hostIdle, hostActive
+        clientDecoderLimits, clientSupportsHostIdle, hostIdle, hostActive,
+        clientSupportsRefreshRate, hostRefreshRate
     ]
 }
 
@@ -337,6 +346,7 @@ class StreamingServer {
         var connectionReady = false
         var touchEnabled = true
         var clientSupportsFrameMetadata = false
+        var clientSupportsRefreshRate = false
         var clientIsAvcOnly = false
         /// SESSION-scoped, not per-connection: the client advertises it on
         /// whichever socket is up, and a video-socket reconnect must not erase
@@ -353,6 +363,7 @@ class StreamingServer {
         var startupPublished = false
         var publishedMetadataSupport: Bool?
         var publishedDecodeLimits: (width: Int, height: Int)?
+        var publishedRefreshRateHz: Int?
         /// Last instant the *client* sent us a byte on either socket. Seeded
         /// when the session goes live so a client that authenticates and then
         /// goes quiet is still ended on schedule. Read by the session watchdog
@@ -375,6 +386,7 @@ class StreamingServer {
         var inputGeneration: UInt64 = 0
         var displayWidth = 1920
         var displayHeight = 1080
+        var hostRefreshRateHz = 60
         var rotation = 0
         var flipHorizontal = false
         var flipVertical = false
@@ -1199,6 +1211,7 @@ class StreamingServer {
             state.connectionReady = false
             state.inputGeneration &+= 1
             state.clientSupportsFrameMetadata = false
+            state.clientSupportsRefreshRate = false
             state.clientIsAvcOnly = false
             state.stylusAckSentOnVideo = false
             state.clientDecodeLimits = nil
@@ -1207,6 +1220,7 @@ class StreamingServer {
             state.startupPublished = false
             state.publishedMetadataSupport = nil
             state.publishedDecodeLimits = nil
+            state.publishedRefreshRateHz = nil
         }
         inputBuffer.removeAll(keepingCapacity: true)
         inputOffset = 0
@@ -1764,6 +1778,9 @@ class StreamingServer {
         /// Only an AVC-only client (which opted in with clientAvcOnly) is told.
         let sendCodecSelected: Bool
         let firstPublish: Bool
+        let configChanged: Bool
+        let sendHostRefreshRate: Bool
+        let hostRefreshRateHz: Int
     }
 
     /// Decide — atomically — what the caller must publish, or nil when the wire
@@ -1779,21 +1796,31 @@ class StreamingServer {
             guard !state.stopped, connection === conn else { return nil }
             let codec: StreamCodec = state.clientIsAvcOnly ? .h264 : .hevc
             let firstPublish = !state.startupPublished
-            let changed = firstPublish
+            let configChanged = firstPublish
                 || state.selectedCodec != codec
                 || state.publishedMetadataSupport != state.clientSupportsFrameMetadata
                 || !limitsMatch(state.publishedDecodeLimits, state.clientDecodeLimits)
-            guard changed else { return nil }
+            let sendHostRefreshRate = state.clientSupportsRefreshRate
+                && state.publishedRefreshRateHz != state.hostRefreshRateHz
+            guard configChanged || sendHostRefreshRate else { return nil }
             let plan = StartupPlan(
                 codec: codec,
-                sendCodecSelected: codec == .h264 && !state.codecSelectedSent,
-                firstPublish: firstPublish
+                sendCodecSelected: configChanged && codec == .h264 && !state.codecSelectedSent,
+                firstPublish: firstPublish,
+                configChanged: configChanged,
+                sendHostRefreshRate: sendHostRefreshRate,
+                hostRefreshRateHz: state.hostRefreshRateHz
             )
-            state.selectedCodec = codec
-            state.codecSelectedSent = state.codecSelectedSent || plan.sendCodecSelected
-            state.startupPublished = true
-            state.publishedMetadataSupport = state.clientSupportsFrameMetadata
-            state.publishedDecodeLimits = state.clientDecodeLimits
+            if configChanged {
+                state.selectedCodec = codec
+                state.codecSelectedSent = state.codecSelectedSent || plan.sendCodecSelected
+                state.startupPublished = true
+                state.publishedMetadataSupport = state.clientSupportsFrameMetadata
+                state.publishedDecodeLimits = state.clientDecodeLimits
+            }
+            if sendHostRefreshRate {
+                state.publishedRefreshRateHz = state.hostRefreshRateHz
+            }
             return plan
         }
     }
@@ -1821,6 +1848,16 @@ class StreamingServer {
             conn.send(content: msg, completion: .contentProcessed { _ in })
             debugLog("Sent codecSelected: H.264")
         }
+        if plan.sendHostRefreshRate {
+            // Send before displayConfig so capable clients construct their
+            // decoder and request panel refresh rate once at the host rate.
+            conn.send(
+                content: Self.hostRefreshRatePayload(hz: plan.hostRefreshRateHz),
+                completion: .contentProcessed { _ in }
+            )
+            debugLog("Sent hostRefreshRate: \(plan.hostRefreshRateHz)Hz")
+        }
+        guard plan.configChanged else { return }
         // Synchronous, before sendDisplaySize(): the handler switches the
         // encoder AND updates displayWidth/Height (clamped for H.264) so the
         // display config below carries decoder-safe dimensions. It is
@@ -2029,6 +2066,36 @@ class StreamingServer {
         return data
     }
 
+    static let minWireRefreshRate = 1
+    static let maxWireRefreshRate = 240
+
+    static func normalizedRefreshRate(_ hz: Int) -> Int {
+        min(max(hz, minWireRefreshRate), maxWireRefreshRate)
+    }
+
+    static func hostRefreshRatePayload(hz: Int) -> Data {
+        let clamped = UInt16(normalizedRefreshRate(hz))
+        return Data([
+            WireMessage.hostRefreshRate,
+            UInt8((clamped >> 8) & 0xFF),
+            UInt8(clamped & 0xFF),
+        ])
+    }
+
+    func setHostRefreshRate(_ hz: Int) {
+        let normalized = Self.normalizedRefreshRate(hz)
+        let shouldSend = sessionState.withLock { state -> Bool in
+            let changed = state.hostRefreshRateHz != normalized
+            state.hostRefreshRateHz = normalized
+            return changed && state.startupPublished && state.clientSupportsRefreshRate && !state.stopped
+        }
+        guard shouldSend else { return }
+        networkQueue.async { [weak self] in
+            guard let self, let conn = self.connection else { return }
+            self.finishProtocolStartup(on: conn)
+        }
+    }
+
     func setDisplaySize(width: Int, height: Int, rotation: Int = 0, flipHorizontal: Bool = false, flipVertical: Bool = false) {
         let size = Self.clampedDisplaySize(width: width, height: height)
         let snapped = Self.normalizedRotation(rotation)
@@ -2228,6 +2295,18 @@ class StreamingServer {
             case WireMessage.clientSupportsHostIdle:
                 consumeInputBytes(1)
                 advertiseHostIdleSupport(on: connection)
+
+            case WireMessage.clientSupportsRefreshRate:
+                consumeInputBytes(1)
+                let firstAdvert = !sessionState.withLock { state -> Bool in
+                    let wasSupported = state.clientSupportsRefreshRate
+                    state.clientSupportsRefreshRate = true
+                    return wasSupported
+                }
+                if firstAdvert {
+                    debugLog("Client supports host refresh rate negotiation")
+                }
+                needsProtocolStartup = true
 
             case WireMessage.clientDecoderLimits, WireMessage.legacyClientDecoderLimits:
                 guard inputAvailableBytes >= 5 else { return }
@@ -2547,8 +2626,8 @@ class StreamingServer {
 
         // Category carries the stage; the frame's byte count is already reported
         // by updateStats, so it is not repeated as a per-frame interval name.
-        let sendSignpost = FramePipelineSignpost.socketSend.beginInterval("send")
-        defer { FramePipelineSignpost.socketSend.endInterval("send", sendSignpost) }
+        let sendSignpost = FramePipelineSignpost.beginInterval(FramePipelineSignpost.socketSend, "send")
+        defer { FramePipelineSignpost.endInterval(FramePipelineSignpost.socketSend, "send", sendSignpost) }
         submitted = true
 
         let completion: NWConnection.SendCompletion = .contentProcessed { [weak self, weak connection] error in
